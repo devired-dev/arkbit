@@ -1,11 +1,12 @@
 ---
+import { url } from '../lib/url';
 import { GROUPS, getV8Parts } from '../data/v8';
 import { PARTS, getLessons } from '../data/maglev';
 const path = Astro.url.pathname;
 const [parts, track] = [await getV8Parts(), await getLessons()];
 const areas = [
-  { name: 'V8', href: '/v8/', sections: GROUPS.map((g, i) => ({ title: g.title, items: parts.filter((p) => p.part === i + 1) })) },
-  { name: 'Maglev', href: '/v8/maglev/', sections: PARTS.map((g, i) => ({ title: g.title, items: track.filter((l) => l.part === i + 1) })) },
+  { name: 'V8', href: url('/v8/'), sections: GROUPS.map((g, i) => ({ title: g.title, items: parts.filter((p) => p.part === i + 1) })) },
+  { name: 'Maglev', href: url('/v8/maglev/'), sections: PARTS.map((g, i) => ({ title: g.title, items: track.filter((l) => l.part === i + 1) })) },
 ];
 ---
 <dialog class="menu" aria-label="Índice">

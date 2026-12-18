@@ -1,10 +1,11 @@
 ---
+import { url } from '../../../lib/url';
 import Base from '../../../layouts/Base.astro';
 import { PARTS, V8_COMMIT, getLessons } from '../../../data/maglev';
 import { inline } from '../../../lib/inline';
 const lessons = await getLessons();
 ---
-<Base title="Maglev por dentro | arkbit" description="Trilha sobre o Maglev, o compilador otimizador rápido do V8: de fundamentos de compiladores até uma otimização real." crumbs={[{ label: 'v8', href: '/v8/' }, { label: 'maglev' }]}>
+<Base title="Maglev por dentro | arkbit" description="Trilha sobre o Maglev, o compilador otimizador rápido do V8: de fundamentos de compiladores até uma otimização real." crumbs={[{ label: 'v8', href: url('/v8/') }, { label: 'maglev' }]}>
   <main id="conteudo" class="overview">
     <header class="overview-head">
       <h1>Maglev por dentro</h1>

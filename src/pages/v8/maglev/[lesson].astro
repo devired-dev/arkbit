@@ -1,4 +1,5 @@
 ---
+import { url } from '../../../lib/url';
 import Lesson from '../../../layouts/Lesson.astro';
 import { PARTS, getLessons, type Lesson as LessonData } from '../../../data/maglev';
 export async function getStaticPaths() {
@@ -7,4 +8,4 @@ export async function getStaticPaths() {
 interface Props { lesson: LessonData }
 const { lesson } = Astro.props;
 ---
-<Lesson lesson={lesson} area="Maglev" up={{ label: PARTS[lesson.part - 1].title, href: '/v8/maglev/' }} crumbs={[{ label: 'v8', href: '/v8/' }, { label: 'maglev', href: '/v8/maglev/' }, { label: lesson.title }]} />
+<Lesson lesson={lesson} area="Maglev" up={{ label: PARTS[lesson.part - 1].title, href: url('/v8/maglev/') }} crumbs={[{ label: 'v8', href: url('/v8/') }, { label: 'maglev', href: url('/v8/maglev/') }, { label: lesson.title }]} />

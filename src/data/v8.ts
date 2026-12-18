@@ -1,3 +1,4 @@
+import { url } from '../lib/url';
 import { getCollection } from 'astro:content';
 import { getLessons, type Lesson } from './maglev';
 
@@ -14,9 +15,9 @@ export async function getV8Parts(): Promise<V8Part[]> {
   const track = await getLessons();
   const own = (await getCollection('lessons')).filter((l) => l.id.startsWith('v8/')).map((entry): V8Part => {
     const slug = entry.id.split('/')[1];
-    return { entry, slug, href: `/v8/${slug}/`, minutes: Math.max(2, Math.round((entry.body ?? '').split(/\s+/).length / 180)), ...entry.data };
+    return { entry, slug, href: url(`/v8/${slug}/`), minutes: Math.max(2, Math.round((entry.body ?? '').split(/\s+/).length / 180)), ...entry.data };
   });
-  const maglev: V8Part = { ...track[0], slug: 'maglev', href: '/v8/maglev/', title: 'Maglev', description: 'O compilador que otimiza com pressa. Uma trilha inteira, do que é um compilador até uma otimização seguida linha a linha.', part: 2, order: 5, lessons: track.length };
+  const maglev: V8Part = { ...track[0], slug: 'maglev', href: url('/v8/maglev/'), title: 'Maglev', description: 'O compilador que otimiza com pressa. Uma trilha inteira, do que é um compilador até uma otimização seguida linha a linha.', part: 2, order: 5, lessons: track.length };
   return [...own, maglev].sort((a, b) => a.order - b.order);
 }
 

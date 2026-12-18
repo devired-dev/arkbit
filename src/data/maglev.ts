@@ -1,3 +1,4 @@
+import { url } from '../lib/url';
 import { getCollection } from 'astro:content';
 
 export { V8_COMMIT, v8Url } from '../lib/v8-source.mjs';
@@ -14,7 +15,7 @@ export async function getLessons() {
   return all.sort((a, b) => a.data.order - b.data.order).map((entry) => {
     const slug = entry.id.split('/')[1];
     const words = (entry.body ?? '').split(/\s+/).length;
-    return { entry, slug, href: `/v8/maglev/${slug}/`, minutes: Math.max(2, Math.round(words / 180)), ...entry.data };
+    return { entry, slug, href: url(`/v8/maglev/${slug}/`), minutes: Math.max(2, Math.round(words / 180)), ...entry.data };
   });
 }
 export type Lesson = Awaited<ReturnType<typeof getLessons>>[number];

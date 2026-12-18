@@ -1,4 +1,6 @@
 ---
+import { url } from '../lib/url';
+import Link from '../components/Link.astro';
 import { render } from 'astro:content';
 import Base, { type Crumb } from './Base.astro';
 import Quiz from '../components/Quiz.astro';
@@ -25,7 +27,7 @@ const { lesson, area, up, crumbs } = Astro.props;
 const { prev, next } = await getNeighbors(lesson.href);
 const { Content, headings } = await render(lesson.entry);
 const toc = [...headings.filter((h) => h.depth === 2), { slug: 'confira', text: 'Pergunta' }];
-const components = { code: InlineCode, Where, Note, Src, Sources, Terms, Term, Pair, Side, Diagram, Layers, Simulator, DeoptLab, CallStack };
+const components = { a: Link, code: InlineCode, Where, Note, Src, Sources, Terms, Term, Pair, Side, Diagram, Layers, Simulator, DeoptLab, CallStack };
 ---
 <Base title={`${lesson.title} | ${area} | arkbit`} description={lesson.description.replaceAll('`', '')} crumbs={crumbs}>
   <div class="read" slot="progress" data-read></div>
@@ -42,7 +44,7 @@ const components = { code: InlineCode, Where, Note, Src, Sources, Terms, Term, P
     </section>
     {next
       ? <a class="next" href={next.href} rel="next">Próxima lição<span class="big">{next.title}</span></a>
-      : <a class="next" href="/v8/">Fim do V8, por enquanto<span class="big">Rever as partes</span></a>}
+      : <a class="next" href={url('/v8/')}>Fim do V8, por enquanto<span class="big">Rever as partes</span></a>}
     {prev && <a class="prev" href={prev.href} rel="prev">Lição anterior: {prev.title}</a>}
   </main>
   <footer class="status">
