@@ -1,0 +1,127 @@
+---
+title: "O primeiro acesso"
+part: 4
+order: 16
+description: "Como o compilador troca “procure `x` neste objeto” por “leia este endereço”."
+quiz:
+  question: "Depois do `CheckMaps`, por que basta uma instrução para ler `p.x`?"
+  options:
+    - text: "Porque o valor de `x` foi guardado durante a compilação."
+      correct: false
+      why: "O compilador conhece a posição de `x`, não o valor. Cada `Ponto` tem o seu."
+    - text: "Porque o Ignition já deixou o valor num registrador."
+      correct: false
+      why: "O código otimizado não depende de o Ignition ter executado antes."
+    - text: "Porque o map diz em que posição do objeto `x` está."
+      correct: true
+      why: "Objetos com o mesmo map têm o mesmo layout, então a posição é uma constante no código gerado."
+---
+
+## Passo 6: VisitGetNamedProperty
+
+<Where p="maglev/maglev-graph-builder.cc#L6509" />
+
+O primeiro bytecode quer a propriedade `x` do que estiver em `a0`. Repare na forma do método: primeiro uma tentativa esperta, e na última linha a busca genérica, que funciona sempre.
+
+```cpp v8="maglev/maglev-graph-builder.cc:6509,6511,6512,6514,6515,0,6519,6521" {5}
+ReduceResult MaglevGraphBuilder::VisitGetNamedProperty() {
+  ValueNode* object = LoadRegister(0);                       // n1, o nó de p
+  compiler::NameRef name = GetRefOperand<Name>(1);           // "x"
+  compiler::FeedbackSource feedback_source{feedback(), slot}; // slot [2]
+  PROCESS_AND_RETURN_IF_DONE(TryBuildLoadNamedProperty(object, name, feedback_source), SetAccumulator);
+  // se nada deu certo: busca genérica
+  return SetAccumulator(AddNewNode<LoadNamedGeneric>({context, object}, name, feedback_source));
+}
+```
+
+A tentativa esperta é `TryBuildLoadNamedProperty`. Ela consulta o slot (pelo broker, claro) e segue conforme o que achar:
+
+```cpp v8="maglev/maglev-graph-builder.cc:6471,6472,6474,6475,6476" {4,5}
+case ProcessedFeedback::kInsufficient:                        // nunca executou
+  return reducer_.EmitUnconditionalDeopt(...);
+case ProcessedFeedback::kNamedAccess:                         // o nosso caso
+  RETURN_IF_DONE(TryReuseKnownPropertyLoad(lookup_start_object, name));   // já foi lido?
+  return TryBuildNamedAccess(receiver, lookup_start_object, ...);
+```
+
+`TryReuseKnownPropertyLoad` vai ser a estrela da próxima lição. Por ora ninguém leu nada de `p`, ela volta de mãos vazias e caímos em `TryBuildNamedAccess`.
+
+<Sources>
+<Src p="maglev/maglev-graph-builder.cc#L6509-L6523">VisitGetNamedProperty</Src>
+<Src p="maglev/maglev-graph-builder.cc#L6463-L6495">TryBuildLoadNamedProperty</Src>
+</Sources>
+
+## Passo 7: TryBuildNamedAccess
+
+<Where p="maglev/maglev-graph-builder.cc#L4682" />
+
+O feedback trouxe um ou mais maps. Para cada um, o compilador pede ao broker um **PropertyAccessInfo**, que diz onde a propriedade está, em que formato e em qual objeto da cadeia de protótipos.
+
+```cpp v8="maglev/maglev-graph-builder.cc:4794,4795,4806,4807,4808,4809,0,4830,4836" {4,7,8}
+for (compiler::MapRef map : inferred_maps) {
+  if (map.is_deprecated()) continue;
+  compiler::PropertyAccessInfo access_info =
+      broker()->GetPropertyAccessInfo(map, feedback.name(), access_mode, handler);
+  access_infos_for_feedback.push_back(access_info);
+}
+// um único caso: verifica o map e acessa direto
+RETURN_IF_ABORT(BuildCheckMaps(lookup_start_object, maps, ...));
+return TryBuildPropertyAccess(receiver, lookup_start_object, feedback.name(), access_info, ...);
+```
+
+Para `Ponto`, vem a resposta que todo mundo quer: `x` está no próprio objeto, em posição fixa, e até hoje sempre foi um Smi. A busca pelo nome se encerra neste ponto, com o programa ainda sendo compilado, e o código gerado nunca vai saber que a propriedade se chamava “x”.
+
+<Sources>
+<Src p="maglev/maglev-graph-builder.cc#L4682-L4816">TryBuildNamedAccess</Src>
+</Sources>
+
+## Passo 8: BuildCheckMaps
+
+<Where p="maglev/maglev-reducer-inl.h#L2486" />
+
+Só que essa posição vale para objetos com aquele map, e nada impede alguém de chamar `norma2` com outra coisa. Entra o guard:
+
+```cpp v8="maglev/maglev-reducer-inl.h:0,2493,0,0,2512,0,2516" {2,5}
+// dá para provar sem emitir nada?
+RETURN_IF_DONE(TryFoldCheckMaps(object, nullptr, maps, merger));
+...
+// não deu: emite o check
+RETURN_IF_ABORT(AddNewNode<CheckMaps>({object}, merger.intersect_set(), GetCheckType(known_info->type())));
+...
+merger.UpdateKnownNodeAspects(object, known_node_aspects());   // e anota o que ficou provado
+```
+
+Sobre `p` ainda não se sabe nada, então não há o que provar, e `n2 = CheckMaps(n1)` vai para o grafo. Ele falha tanto para um objeto de outro layout quanto para um `p` que nem objeto é.
+
+<Note>
+Não passe batido pela última linha. Ela anota nos known node aspects que `n1` tem o map de `Ponto`, e os três acessos que faltam vão se aproveitar disso.
+</Note>
+
+<Sources>
+<Src p="maglev/maglev-reducer-inl.h#L2486-L2527">BuildCheckMaps</Src>
+<Src p="maglev/maglev-ir.h#L7131-L7162">class CheckMaps</Src>
+</Sources>
+
+## Passo 9: BuildLoadField
+
+<Where p="maglev/maglev-graph-builder.cc#L4513" />
+
+Agora, sim, a leitura:
+
+```cpp v8="maglev/maglev-graph-builder.cc:0,4530,4531,4533,4536" {3}
+// dentro de TryBuildPropertyLoad
+ValueNode* result;
+GET_VALUE_OR_ABORT(result, BuildLoadField(access_info, lookup_start_object, name));
+reducer_.RecordKnownProperty(lookup_start_object, name, result, ...);   // guarda para depois
+return result;
+```
+
+`BuildLoadField` emite `n3 = LoadTaggedField(n1, posição de x)`. O map também registra que `x` sempre foi Smi, e o nó já nasce sabendo disso, o que vai poupar um teste de tipo na multiplicação.
+
+Por fim, `RecordKnownProperty` faz a segunda anotação: a propriedade `x` de `n1` é `n3`.
+
+<Sources>
+<Src p="maglev/maglev-graph-builder.cc#L4513-L4545">TryBuildPropertyLoad</Src>
+<Src p="maglev/maglev-graph-builder.cc#L4205-L4282">BuildLoadField</Src>
+<Src p="maglev/maglev-ir.h#L8729">class LoadTaggedField</Src>
+</Sources>

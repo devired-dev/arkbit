@@ -1,0 +1,90 @@
+---
+title: "Ignition"
+part: 1
+order: 2
+description: "O interpretador do V8. A árvore vira bytecode, e cada instrução sabe saltar sozinha para a próxima."
+quiz:
+  question: "Como o Ignition passa de um bytecode para o seguinte?"
+  options:
+    - text: "Volta a um laço central, que escolhe o próximo com um `switch`."
+      correct: false
+      why: "Não existe laço central. Cada handler termina escolhendo o próximo sozinho."
+    - text: "O handler atual lê o próximo opcode e salta para o handler dele."
+      correct: true
+      why: "É o que `Dispatch` faz: busca o endereço na tabela e salta, sem voltar a lugar nenhum."
+    - text: "O bytecode guarda o endereço do próximo handler."
+      correct: false
+      why: "O bytecode guarda só o opcode. O endereço vem da tabela de dispatch."
+---
+
+## Da árvore ao bytecode
+
+Com a árvore na mão, o `BytecodeGenerator` desce por ela emitindo instruções para uma máquina que não existe. Ela tem quantos registradores a função precisar, mais um especial, o **acumulador**, onde quase toda instrução deixa o resultado.
+
+```js
+function dobra(x) { return x * 2 + 1; }
+```
+
+```ir
+Ldar a0              // acumulador = x
+MulSmi [2], [1]      // acumulador = acumulador * 2
+AddSmi [1], [0]      // acumulador = acumulador + 1
+Return               // devolve o acumulador
+```
+
+Tudo isso ocupa 9 bytes. Cabe em tão pouco porque o acumulador fica subentendido: `AddSmi` não precisa dizer de onde lê nem onde escreve. A árvore, a essa altura, já pode ir embora.
+
+Dá para espiar o bytecode de qualquer função sua:
+
+```sh
+node --print-bytecode --print-bytecode-filter=dobra arquivo.js
+```
+
+<Sources>
+<Src p="interpreter/bytecode-generator.cc#L1842-L1867">BytecodeGenerator::GenerateBytecodeBody</Src>
+<Src p="interpreter/bytecode-generator.cc#L8385-L8455">BytecodeGenerator::VisitArithmeticExpression</Src>
+</Sources>
+
+## Um handler por instrução
+
+Cada bytecode tem seu **handler**, um pedaço de código de máquina que faz o que aquela instrução manda. O do `AddSmi` cabe em três linhas, já que a parte difícil (somar e anotar o tipo) é dividida com outros handlers:
+
+```cpp v8="interpreter/interpreter-generator.cc:1135,1136,1137"
+IGNITION_HANDLER(AddSmi, InterpreterBinaryOpAssembler) {
+  BinaryOpSmiWithEmbeddedFeedback(&BinaryOpAssembler::Generate_AddWithFeedback);
+}
+```
+
+Cuidado ao ler isto como C++ comum. Esse código roda quando alguém **compila o V8**, e o que ele produz é o handler em código de máquina, que já vai pronto dentro do `node` ou do Chrome que você instalou.
+
+<Sources>
+<Src p="interpreter/interpreter-generator.cc#L1135-L1137">AddSmi</Src>
+</Sources>
+
+## O salto para o próximo
+
+Se você já escreveu um interpretador, provavelmente fez um `while` com um `switch` gigante dentro. No Ignition esse laço não existe. O que existe é o `Dispatch`, no fim de cada handler:
+
+```cpp v8="interpreter/interpreter-assembler.cc:1398,0,1401,1402,1403,1404" {3,4,5}
+void InterpreterAssembler::Dispatch() {
+  // ...
+  TNode<IntPtrT> target_offset = Advance();
+  TNode<WordT> target_bytecode = LoadBytecode(target_offset);
+  DispatchToBytecodeWithOptionalStarLookahead(target_bytecode);
+}
+```
+
+Ele anda até a próxima instrução, lê o opcode, procura o endereço do handler na **tabela de dispatch** e salta para lá. Ninguém retorna para ninguém; a execução vai pulando de handler em handler até achar um `Return`.
+
+Há um ganho escondido nisso. A CPU tenta adivinhar o destino de cada salto pelo histórico daquele endereço, e um `switch` central concentraria todos os saltos do programa num ponto só, o que deixa o palpite bem mais difícil.
+
+<Sources>
+<Src p="interpreter/interpreter-assembler.cc#L1398-L1404">InterpreterAssembler::Dispatch</Src>
+<Src p="interpreter/interpreter-assembler.cc#L1414-L1420">InterpreterAssembler::DispatchToBytecode</Src>
+</Sources>
+
+## Anotar para depois
+
+Faltou explicar os números no fim de `MulSmi [2], [1]` e `AddSmi [1], [0]`. São slots de **feedback**. Toda vez que executa uma dessas operações, o Ignition anota no slot que tipos viu passar, e mais tarde os compiladores usam essas anotações para decidir no que apostar.
+
+Manter essas notas custa memória, então a função só ganha o vetor de feedback depois de algumas chamadas (8, por padrão). Muita função roda uma vez na vida e nunca chega lá. O uso que os compiladores fazem das anotações está em [Bytecode e feedback](/v8/maglev/bytecode-e-feedback/).

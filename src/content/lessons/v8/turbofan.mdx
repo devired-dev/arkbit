@@ -1,0 +1,98 @@
+---
+title: "TurboFan"
+part: 2
+order: 6
+description: "O último compilador da fila, que se dá ao luxo de pensar no programa antes de gerar código."
+quiz:
+  question: "Por que o TurboFan pode remover o teste de `-0` em `x * 2 + 1`?"
+  options:
+    - text: "Porque `x` é sempre positivo."
+      correct: false
+      why: "O feedback diz que `x` é um Smi, e Smis podem ser negativos."
+    - text: "Porque o resultado da multiplicação só é usado numa soma com 1, que dá o mesmo para `0` e `-0`."
+      correct: true
+      why: "O TurboFan olha quem usa o valor. Como ninguém percebe a diferença, o teste não serve para nada."
+    - text: "Porque a CPU não tem `-0`."
+      correct: false
+      why: "Inteiros não têm, mas doubles têm. É justamente por isso que o teste existe."
+---
+
+## Dez vezes mais lento, de propósito
+
+Uma função só chega ao TurboFan depois de rodar bastante, normalmente já na versão do Maglev. Ele demora, então compila em outra thread, e o programa segue com o código que já tinha até o novo ficar pronto.
+
+Quanto ele demora? Para a função `dobra`, no Node 24, o Maglev levou **0,06 ms** e o TurboFan, **0,62 ms**. O número exato muda a cada execução, mas a proporção dá uma ideia de por que o V8 mantém os dois. Para medir as suas funções:
+
+```sh
+node --trace-opt arquivo.js
+```
+
+<Sources>
+<Src p="execution/tiering-manager.cc#L447-L491">TieringManager::ShouldOptimize</Src>
+</Sources>
+
+## Um grafo, muitas passadas
+
+Enquanto o Maglev decide quase tudo lendo o bytecode uma vez, o TurboFan monta o grafo e depois volta nele quantas vezes precisar, sempre procurando uma coisa diferente. Estas são algumas das passadas, na ordem em que `OptimizeTurbofanGraph` as chama:
+
+| Passada | O que procura |
+| --- | --- |
+| `TyperPhase` | que valores cada nó pode ter |
+| `TypedLoweringPhase` | operações genéricas que podem virar simples |
+| `LoadEliminationPhase` | leituras de memória repetidas |
+| `EscapeAnalysisPhase` | objetos que nunca saem da função e nem precisam ser alocados |
+| `SimplifiedLoweringPhase` | se cada número pode ser inteiro ou double na CPU |
+
+Terminadas essas, o grafo é convertido para outra representação, o **Turboshaft**, onde acontece a segunda metade do trabalho, que inclui laços, memória e a escolha das instruções da CPU.
+
+<Sources>
+<Src p="compiler/pipeline.cc#L1850-L1882">PipelineImpl::CreateGraph</Src>
+<Src p="compiler/pipeline.cc#L1884-L1992">PipelineImpl::OptimizeTurbofanGraph</Src>
+</Sources>
+
+## O teste que sumiu
+
+Com `x` sempre inteiro pequeno, é isto que cada um gera para `x * 2 + 1`:
+
+<Pair>
+<Side title="Maglev">
+
+```ir
+imul eax, ecx     // x * 2
+jo   deopt
+cmp  eax, 0       // pode ser -0?
+jnz  soma
+or   edx, ecx
+cmp  edx, 0
+jl   deopt
+soma:
+add  eax, 1
+jo   deopt
+```
+
+</Side>
+<Side title="TurboFan">
+
+```ir
+mov  edi, ecx
+add  edi, ecx     // x + x
+jo   deopt
+add  edi, 1
+jo   deopt
+```
+
+</Side>
+</Pair>
+
+Aquele monte de `cmp` do lado do Maglev existe por causa do `-0`. Em JavaScript, zero vezes um número negativo dá `-0`, e um inteiro de 32 bits não tem como representar isso. O Maglev confere na hora. Já o TurboFan vai olhar quem usa o resultado, descobre que é só uma soma com 1 e conclui que tanto faz: `0 + 1` e `-0 + 1` dão `1`. O teste vai embora, e no embalo `x * 2` vira `x + x`, que a CPU faz mais rápido.
+
+Os testes de tipo e de overflow ele não pode tirar. Quando um deles falha, a função volta para o Ignition, e essa volta tem uma lição própria: [Especulação e deopt](/v8/maglev/especulacao-e-deopt/).
+
+## O que vem por aí
+
+No commit que usamos aqui existe uma flag chamada `turbolev`, desligada por padrão. Com ela, o Maglev monta o grafo e entrega direto para o Turboshaft, e o grafo original do TurboFan fica de fora. O próprio código descreve a flag como “Maglev + Turboshaft combinados como o 4º tier”.
+
+<Sources>
+<Src p="flags/flag-definitions.h#L1770-L1772">A flag turbolev</Src>
+<Src p="compiler/pipeline.cc#L802-L826">Onde os dois caminhos se separam</Src>
+</Sources>

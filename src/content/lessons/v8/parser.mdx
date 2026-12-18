@@ -1,0 +1,97 @@
+---
+title: "Parser"
+part: 1
+order: 1
+description: "Como o texto vira uma árvore, e por que o V8 passa os olhos em muita função sem guardar quase nada dela."
+quiz:
+  question: "Uma função declarada no arquivo, mas nunca chamada, custa o quê?"
+  options:
+    - text: "Nada: o V8 pula até a chave que fecha."
+      correct: false
+      why: "Ele precisa achar erros de sintaxe e descobrir quais variáveis de fora a função usa. Para isso, tem de ler o corpo."
+    - text: "Uma leitura rápida, sem árvore e sem bytecode."
+      correct: true
+      why: "É o trabalho do preparser. A árvore e o bytecode só são feitos na primeira chamada."
+    - text: "O mesmo que uma função chamada."
+      correct: false
+      why: "A função chamada é lida outra vez, agora com árvore, e ainda passa pelo gerador de bytecode."
+---
+
+## Do texto aos tokens
+
+Um arquivo `.js` chega ao V8 como uma tripa de caracteres. Quem mexe nela primeiro é o **scanner**, que vai juntando caracteres até formar **tokens**: um nome, um número, um `return`, um ponto e vírgula.
+
+```js
+return x * 2 + 1;
+```
+
+```ir
+RETURN  IDENTIFIER(x)  MUL  SMI(2)  ADD  SMI(1)  SEMICOLON
+```
+
+Daí em diante ninguém mais olha caractere. O parser pede o próximo token com `Next()` e, quando fica em dúvida sobre o que está lendo, espia o seguinte.
+
+<Sources>
+<Src p="parsing/scanner.h#L364">Scanner::Next</Src>
+</Sources>
+
+## Dos tokens à árvore
+
+A técnica é a mesma que se ensina em qualquer curso de compiladores, a **descida recursiva**: cada construção da linguagem tem uma função C++ que sabe lê-la, e uma vai chamando a outra. Para ler `x * 2 + 1`, `ParseAssignmentExpression` cai na função de expressões binárias, que cai na de operandos, até chegar no `x`.
+
+Na volta dessas chamadas a árvore vai sendo montada. É a **AST**, e nela a precedência dos operadores já aparece no desenho:
+
+```tree
+BinaryOperation  +
+├─ BinaryOperation  *
+│  ├─ VariableProxy  x
+│  └─ Literal  2
+└─ Literal  1
+```
+
+Como a multiplicação está pendurada dentro da soma, ela tem de ser calculada antes. Os parênteses que você escreveu (ou deixou de escrever) já cumpriram seu papel e somem aqui.
+
+<Sources>
+<Src p="parsing/parser-base.h#L2347">ParseAssignmentExpression</Src>
+</Sources>
+
+## Ler sem guardar
+
+Boa parte do JavaScript que uma página baixa nunca chega a executar. Montar a árvore disso tudo seria tempo e memória jogados fora, e é por isso que o V8 tem dois leitores. O **parser** é o que monta a árvore. O **preparser** lê a mesma gramática e reclama dos mesmos erros de sintaxe, mas só anota quais variáveis de fora cada função usa e segue em frente.
+
+Quem escolhe entre os dois é `ParseFunctionLiteral`:
+
+```cpp v8="parsing/parser.cc:2960,2961" {2}
+  const bool should_preparse =
+      can_preparse && (is_lazy || should_post_parallel_task);
+```
+
+Um arquivo com três funções já mostra a diferença:
+
+```js
+function usada() { return 1; }
+function nuncaChamada() { return 2; }
+(function imediata() { return 3; })();
+usada();
+```
+
+Rodando o Node com `--log-function-events`, e cortando o que não interessa, sai isto:
+
+```ir
+preparse     usada
+preparse     nuncaChamada
+full-parse   imediata        // parêntese antes de function
+full-parse   usada           // na hora da chamada
+```
+
+Repare que `usada` foi lida duas vezes, uma por alto e outra para valer, quando alguém a chamou. Com `imediata` o V8 nem tentou economizar: um parêntese antes de `function` quase sempre quer dizer que ela será chamada ali mesmo, então ele vai direto ao parser completo.
+
+<Note>
+Por que não pular de vez uma função que ninguém chamou? Porque a linguagem manda acusar erro de sintaxe quando o arquivo carrega, e para isso alguém precisa ler o corpo dela.
+</Note>
+
+<Sources>
+<Src p="parsing/parser.cc#L2842-L3079">Parser::ParseFunctionLiteral</Src>
+<Src p="parsing/parser.cc#L3081-L3202">Parser::SkipFunction</Src>
+<Src p="parsing/preparser.cc#L98-L242">PreParser::PreParseFunction</Src>
+</Sources>

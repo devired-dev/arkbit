@@ -1,0 +1,75 @@
+---
+title: "Builtins e Torque"
+part: 4
+order: 8
+description: "Onde moram `Math.max` e `Array.prototype.map`, e por que o V8 inventou uma linguagem só para escrevê-los."
+quiz:
+  question: "O que acontece se a função passada ao `map` muda o array no meio do percurso?"
+  options:
+    - text: "O V8 lança um erro."
+      correct: false
+      why: "A especificação permite isso, então o V8 precisa dar o resultado certo."
+    - text: "O caminho rápido percebe e entrega o resto ao caminho lento."
+      correct: true
+      why: "`Recheck` roda a cada volta. Se algo mudou, o `map` continua de onde parou, pelo caminho que aceita qualquer caso."
+    - text: "O resultado sai errado, mas rápido."
+      correct: false
+      why: "Nenhuma otimização do V8 pode mudar o resultado do programa."
+---
+
+## Funções que já vêm prontas
+
+Você chama `Math.max` e `Array.prototype.map` sem nunca ter escrito nenhum dos dois. Eles são **builtins**, código de máquina que já vem dentro do binário do V8. A lista vai bem além da biblioteca padrão: os handlers do Ignition e as rotinas que o Sparkplug chama também entram nela.
+
+Curiosamente, quem compila a maioria deles é o back end do TurboFan. Só que isso acontece quando o V8 é construído, muito antes de chegar à sua máquina. Sobram alguns poucos em C++ ou em assembly escrito à mão.
+
+<Sources>
+<Src p="builtins/builtins-definitions.h#L47-L60">Os tipos de builtin</Src>
+</Sources>
+
+## Torque
+
+Manter centenas dessas funções em assembly, uma versão para cada CPU, seria um pesadelo. C++ resolveria, mas sair do JavaScript para o C++ e voltar tem custo, e esse custo apareceria em toda chamada. O V8 acabou criando uma linguagem própria, o **Torque**. Parece TypeScript e foi pensada para acompanhar a especificação quase linha a linha. O `Math.max` inteiro é isto:
+
+```ts v8="builtins/math.tq:134,135,136,137,138,139,140,141,142,143"
+transitioning javascript builtin MathMax(
+    js-implicit context: NativeContext)(...arguments): Number {
+  let result: float64 = MINUS_V8_INFINITY;
+  const argCount = arguments.length;
+  for (let i: intptr = 0; i < argCount; i++) {
+    const doubleValue = TruncateTaggedToFloat64(arguments[i]);
+    result = Float64Max(result, doubleValue);
+  }
+  return Convert<Number>(result);
+}
+```
+
+De brinde, o código explica uma esquisitice conhecida: `Math.max()` sem argumentos devolve `-Infinity` porque o laço não roda nenhuma vez e sobra o valor inicial.
+
+Aquele `transitioning` na primeira linha é um aviso de que a função pode acabar rodando código seu. Converter um argumento para número às vezes chama um `valueOf`, que pode fazer qualquer coisa, inclusive mudar o map de um objeto que o builtin já tinha conferido.
+
+<Sources>
+<Src p="builtins/math.tq#L134-L143">MathMax</Src>
+</Sources>
+
+## O caminho rápido e o outro
+
+Os builtins de array costumam ter duas versões. A rápida só aceita o caso comum, um array simples e sem surpresas. No `map`, ela percorre os elementos e confere a cada volta se o array continua comportado:
+
+```ts v8="builtins/array-map.tq:232,233,0,241,242,243" {2}
+    for (; k < len; k++) {
+      fastOW.Recheck() otherwise goto PrepareBailout(k);
+      // ...
+      const result: JSAny =
+          Call(context, callbackfn, thisArg, value, k, fastOW.Get());
+      vector.StoreResult(k, result);
+```
+
+Precisa conferir sempre porque `Call` executa a sua função, e ela pode ter mexido no array. Se `Recheck` reclama, o `otherwise` desvia para `PrepareBailout`, que pega o que já foi calculado e entrega ao laço genérico, a partir do mesmo `k`. Quem chamou nem fica sabendo.
+
+Os compiladores fazem algo bem parecido quando especulam sobre tipos; lá a volta se chama [deopt](/v8/maglev/especulacao-e-deopt/).
+
+<Sources>
+<Src p="builtins/array-map.tq#L221-L256">FastArrayMap</Src>
+<Src p="builtins/array-map.tq#L259-L301">ArrayMap</Src>
+</Sources>

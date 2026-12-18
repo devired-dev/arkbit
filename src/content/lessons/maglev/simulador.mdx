@@ -1,0 +1,26 @@
+---
+title: "Simulador: do bytecode ao grafo"
+part: 3
+order: 13
+description: "O graph builder em câmera lenta, um nó de cada vez."
+quiz:
+  question: "O código tem quatro acessos a propriedade. Por que o grafo tem um único `CheckMaps`?"
+  options:
+    - text: "Porque o Maglev agrupa os checks no fim do bloco."
+      correct: false
+      why: "O check precisa vir antes da primeira leitura. É ele que garante que a leitura é segura."
+    - text: "Porque, depois do primeiro, o map de `p` já é conhecido."
+      correct: true
+      why: "O known node aspects guarda o fato, e nada entre os acessos poderia ter mudado o objeto."
+    - text: "Porque `x` e `y` usam o mesmo slot de feedback."
+      correct: false
+      why: "Cada propriedade tem seu slot. O que eles têm em comum é o map que registraram."
+---
+
+## O graph builder lendo `norma2`
+
+A função é a mesma `p.x * p.x + p.y * p.y` que vamos destrinchar no estudo de caso. Em cada passo, olhe para o bytecode em destaque, para o que mudou no interpreter frame e para o nó que apareceu (ou não apareceu) no grafo. Os botões funcionam, e as setas ← e → também, com o simulador em foco.
+
+<Simulator />
+
+O bytecode foi impresso pelo V8 13.6. Os nós seguem o que o código do graph builder faz com um `Ponto` de campos inteiros.

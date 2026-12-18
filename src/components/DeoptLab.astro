@@ -1,0 +1,37 @@
+---
+import { CASES } from '../data/deopt-lab';
+---
+<ark-deopt-lab class="lab">
+  <div class="lab-ops" role="group" aria-label="Próxima chamada">
+    {CASES.map((c, i) => <button type="button" data-case={i} aria-pressed={i === 0 ? 'true' : 'false'}><code>{c.op}</code></button>)}
+  </div>
+  <div class="lab-run" data-run aria-live="polite"></div>
+</ark-deopt-lab>
+<script>
+  import { CASES } from '../data/deopt-lab';
+  customElements.define('ark-deopt-lab', class extends HTMLElement {
+    connectedCallback() {
+      this.addEventListener('click', (e) => {
+        const b = (e.target as HTMLElement).closest<HTMLElement>('[data-case]');
+        if (b) this.show(Number(b.dataset.case));
+      });
+      this.show(0);
+    }
+    show(i: number) {
+      this.querySelectorAll<HTMLElement>('[data-case]').forEach((b) => b.setAttribute('aria-pressed', String(Number(b.dataset.case) === i)));
+      const c = CASES[i], ok = c.end === 'ok', at = ['dep', 'map', 'overflow', 'ok'].indexOf(c.end);
+      const step = (k: number, name: string, pass: string, fail: string) => {
+        const state = at > k ? 'pass' : at === k ? 'fail' : 'missed';
+        return `<li class="${state}"><strong>${name}</strong><span>${state === 'pass' ? pass : state === 'fail' ? fail : 'Não chega a executar.'}</span></li>`;
+      };
+      this.querySelector('[data-run]')!.innerHTML = `
+        <p class="lab-why">${c.text}</p>
+        <ol>
+          ${step(0, 'Dependências', 'O código continua válido.', 'O código foi invalidado.')}
+          ${step(1, 'CheckMaps', 'O map é o de Ponto.', 'O map é outro. Eager deopt: wrong map.')}
+          ${step(2, 'x * x + y * y', 'Cabe em 32 bits.', 'Passou de 32 bits. Eager deopt: overflow.')}
+        </ol>
+        <p class="lab-result ${ok ? 'pass' : 'fail'}"><strong>Resultado: <code>${c.result}</code></strong> ${ok ? 'calculado pelo código otimizado.' : 'calculado pelo Ignition. O programa continua certo, só mais devagar.'}</p>`;
+    }
+  });
+</script>

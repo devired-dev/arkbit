@@ -1,0 +1,61 @@
+---
+title: "Especulação e deopt"
+part: 2
+order: 6
+description: "O Maglev aposta que o futuro vai ser parecido com o passado. Aqui está o que ele faz quando perde."
+quiz:
+  question: "Por que o deoptimizer precisa de uma tabela dizendo onde está cada registrador do Ignition?"
+  options:
+    - text: "Para reconstruir o frame do interpretador no ponto em que o código otimizado parou."
+      correct: true
+      why: "No código otimizado os valores estão em registradores da CPU ou na pilha, muitas vezes sem tag. A tabela permite devolvê-los ao formato que o Ignition espera."
+    - text: "Para repetir a função desde o começo."
+      correct: false
+      why: "Repetir do começo duplicaria efeitos colaterais. A execução continua no bytecode em que o guard falhou."
+    - text: "Para escolher qual guard remover na próxima compilação."
+      correct: false
+      why: "Quem influencia a próxima compilação é o slot de feedback, não essa tabela."
+---
+
+## Especulação e guards
+
+**Especular** é gerar código que só está certo se o futuro repetir o que o feedback mostrou. Como nada garante isso, cada aposta vem acompanhada de um **guard** (ou check): um teste que, se falhar, desvia para o deopt.
+
+```js
+// a + b com feedback "só Smis": o que o Maglev gera, em pseudo-código
+if (!isSmi(a)) deopt(NotASmi);        // guard
+if (!isSmi(b)) deopt(NotASmi);        // guard
+r = untag(a) + untag(b);              // soma de inteiros de 32 bits
+if (overflow) deopt(Overflow);        // guard
+```
+
+Parece muita conferência para uma soma, mas sai barato. Cada guard é uma comparação e um salto que quase nunca acontece, e a CPU é ótima em prever saltos assim. Há também um efeito cumulativo: passado o guard, o compilador **sabe** que a condição vale e não pergunta de novo nas operações seguintes.
+
+No [estudo de caso](/v8/maglev/primeiro-acesso/), que compila `p.x * p.x + p.y * p.y`, aparecem dois:
+
+- `CheckMaps(p, {map})` confere se o objeto tem o layout de sempre. Se tiver, `x` e `y` estão em posições conhecidas.
+- `Int32MultiplyWithOverflow` e `Int32AddWithOverflow` conferem, depois da conta, se o resultado ainda cabe em 32 bits.
+
+## Deopt
+
+Se o guard falha, não dá para seguir adiante, porque tudo que vem depois foi gerado contando com aquela condição. A **deoptimização** pega a execução no meio da função e a entrega ao Ignition, no bytecode correspondente:
+
+1. O código salta para um **deopt exit**, um trechinho que existe para cada ponto capaz de deoptar.
+2. De lá ele chama o **deoptimizer** com um índice. O índice aponta para uma tabela feita na compilação (a *translation*), que diz em que bytecode estamos e onde foi parar cada registrador do Ignition: num registrador da CPU, na pilha, ou numa constante.
+3. O deoptimizer monta um frame de interpretador com esses valores. O que estava em formato cru, como um Int32, volta a ser valor JavaScript, e às vezes isso exige alocar um HeapNumber.
+4. Se houver um slot de feedback ligado ao ponto, ele é atualizado, e o Ignition continua dali.
+
+<Diagram id="deopt">
+O que acontece quando `norma2` recebe um objeto com outro layout. O `CheckMaps` falha, o frame do Ignition é remontado, e o interpretador segue em frente, anotando o map novo no slot.
+</Diagram>
+
+<Pair>
+<Side title="Eager deopt">
+O guard falha e o deopt acontece na hora, antes da operação que ele protegia. Um `CheckMaps` que não bate é um desses.
+</Side>
+<Side title="Lazy deopt">
+O problema veio de fora. Uma função chamada mexeu, por exemplo, num map do qual o código dependia. O código é marcado como inválido, e cada frame dele que estiver na pilha deopta quando a chamada em andamento retornar.
+</Side>
+</Pair>
+
+O pior cenário é o **deopt loop**: otimizar, errar, deoptar, otimizar de novo com a mesma suposição, errar outra vez. O programa fica mais lento do que se ninguém tivesse tentado ajudar. Quem quebra o ciclo é o feedback. Num acesso a propriedade, por exemplo, o Ignition anota o map novo, e a próxima compilação já aceita os dois. O que cada guard carrega para essa volta dar certo está em [Como nasce um nó](/v8/maglev/nascimento-de-um-no/).

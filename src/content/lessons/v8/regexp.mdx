@@ -1,0 +1,72 @@
+---
+title: "Irregexp"
+part: 4
+order: 9
+description: "Toda regex é um programinha, e o V8 tem um compilador separado só para elas."
+quiz:
+  question: "Por que `/(a+)+b/` trava com uma sequência longa de letras “a”?"
+  options:
+    - text: "O texto é grande demais para a memória."
+      correct: false
+      why: "Com 28 letras já demora segundos. O problema é a quantidade de tentativas."
+    - text: "Há muitos jeitos de dividir os “a” entre os dois `+`, e o motor tenta todos."
+      correct: true
+      why: "Como falta o `b`, toda tentativa falha, e cada letra a mais multiplica o número de divisões possíveis."
+    - text: "O V8 interpreta essa regex em vez de compilar."
+      correct: false
+      why: "Código nativo também faria todas as tentativas, só que cada uma mais rápido."
+---
+
+## Uma linguagem dentro da outra
+
+Dentro do V8 mora um segundo compilador, que só entende expressões regulares. Chama-se **Irregexp** e tem parser, grafo e gerador de código próprios. O caminho é este:
+
+1. O parser transforma `/(\d+)-(\d+)/` numa árvore.
+2. A árvore vira um grafo de nós, e cada nó é um estado da busca.
+3. O grafo vira bytecode próprio ou código de máquina.
+
+Nem sempre ele é necessário. Em `/erro/` não há nada para interpretar, é busca de texto pura, e `RegExp::Compile` percebe. Padrões assim costumam virar um **atom**, que usa a mesma busca de strings do resto do motor.
+
+<Sources>
+<Src p="regexp/regexp.cc#L386-L493">RegExp::Compile</Src>
+<Src p="regexp/regexp-compiler.cc#L111-L193">O desenho do Irregexp, em comentários</Src>
+</Sources>
+
+## Interpretar ou compilar
+
+Regex também sobe de tier. O Irregexp sabe gerar um bytecode compacto, com um interpretador só dele, e sabe gerar código nativo. No Node 24 a primeira execução usa o bytecode, e na segunda ele já compila:
+
+```sh
+node --trace-regexp-tier-up arquivo.js
+```
+
+```ir
+JSRegExp data object bytecode size: 384
+JSRegExp object needs tier-up compilation
+JSRegExp data object native code size: 88
+```
+
+No commit destas lições, que é mais novo, `regexp_tier_up_ticks` vale 0 por padrão, e a regex vai para código nativo já na primeira execução.
+
+<Sources>
+<Src p="flags/flag-definitions.h#L3500-L3507">regexp_tier_up e regexp_tier_up_ticks</Src>
+</Sources>
+
+## Tentar, falhar, voltar
+
+O Irregexp trabalha por **backtracking**. Sempre que o padrão dá mais de uma opção (um `*`, um `+`, um `|`), ele empilha a posição em que está e tenta uma. Não deu? Desempilha e tenta a próxima.
+
+Na maioria dos padrões você nunca vai notar. Em alguns, o número de caminhos explode:
+
+```js
+/(a+)+b/.test('a'.repeat(24));   // 0,1 segundo
+/(a+)+b/.test('a'.repeat(28));   // 2,3 segundos
+```
+
+Com quatro letras a mais, o tempo ficou 17 vezes maior. O motor está tentando todas as maneiras de repartir os “a” entre o `+` de dentro e o de fora, e como não há um `b` no fim, nenhuma serve. Um padrão desses recebendo texto de usuário é uma falha de segurança com nome próprio, **ReDoS**.
+
+Existe no V8 um segundo motor que não cai nessa, porque avança por todos os caminhos ao mesmo tempo. Ele é experimental, vem desligado e não aceita tudo: referência a grupo (`\1`), por exemplo, fica de fora.
+
+<Sources>
+<Src p="regexp/experimental/experimental.h#L15-L26">regexp/experimental: o motor de tempo linear</Src>
+</Sources>

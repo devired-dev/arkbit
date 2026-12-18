@@ -1,0 +1,6 @@
+---
+import { v8Url } from '../data/maglev';
+const { p } = Astro.props;
+const [file, lines] = p.split('#');
+---
+<li><a href={v8Url(p)} target="_blank" rel="noopener"><span><slot /></span><small>{file.split('/').pop().split('?')[0]}{lines && ':' + lines.replaceAll('L', '')}</small></a></li>

@@ -1,0 +1,40 @@
+---
+title: "Threads, broker e dependências"
+part: 2
+order: 8
+description: "Compilar numa thread enquanto o programa, na outra, muda os objetos que você está lendo."
+quiz:
+  question: "Qual é a vantagem de uma dependência sobre um check em runtime?"
+  options:
+    - text: "Ela funciona mesmo quando a condição já é falsa."
+      correct: false
+      why: "Se a condição já foi violada, o código é descartado antes de ser instalado."
+    - text: "Ela evita que o garbage collector mova o objeto."
+      correct: false
+      why: "Dependências não fixam objetos na memória."
+    - text: "O código não executa verificação nenhuma."
+      correct: true
+      why: "O V8 invalida o código se a condição mudar. Enquanto ela vale, o custo em runtime é zero."
+---
+
+## Compilação em outra thread e o JSHeapBroker
+
+O Maglev normalmente compila numa **thread de fundo**, com o JavaScript rodando solto na principal. É ótimo para a fluidez da página e péssimo para quem escreve o compilador: os objetos que ele consulta podem mudar no meio da leitura, e o garbage collector pode até trocá-los de endereço.
+
+Para não se perder, o compilador nunca lê o heap direto. Ele pergunta ao **JSHeapBroker**, que responde com **refs** (`JSObjectRef`, `MapRef`, `JSFunctionRef` e por aí vai). Uma ref sabe ler os campos do objeto sem tropeçar no GC nem nas outras threads. O que fazer com a resposta depende do campo:
+
+- Se ele é **imutável**, vale como fato. O tipo de instância de um map, por exemplo, foi decidido quando ele nasceu.
+- Se ele é **mutável**, como uma propriedade qualquer do seu objeto, a resposta já pode estar velha quando o código executar. Ou ela é conferida de novo em runtime, ou vira uma dependência, como veremos a seguir.
+
+## Dependências e protectors
+
+Há condições que o compilador prefere não testar. Ele registra uma **dependência de compilação**, que funciona como um pedido ao V8: “este código conta com isto, me avise se mudar”. Se mudar, o V8 invalida o código (é o lazy deopt). Enquanto não muda, o programa não gasta uma instrução sequer com o assunto.
+
+- **Stable map:** um map do qual não sai nenhuma transição. Quando um objeto constante tem um map assim, o `CheckMaps` dele pode virar um `DependOnStableMap`. Se já sai alguma transição, o check é emitido mesmo.
+- **Protectors:** células globais que dizem se uma regra ainda vale para o programa todo. O *PromiseThenProtector* diz que ninguém mexeu no `then` de `Promise.prototype`. Enquanto isso valer, o V8 pode lidar com promises comuns sem procurar o `then` a cada vez.
+
+Elas vão se acumulando em `broker()->dependencies()` e são confirmadas na última fase. Se alguma caiu enquanto o compilador trabalhava, o código vai para o lixo sem nunca ter sido instalado.
+
+<Sources>
+<Src p="maglev/maglev-reducer-inl.h#L2399-L2410">TryFoldCheckConstantMaps: onde o CheckMaps pode virar dependência</Src>
+</Sources>

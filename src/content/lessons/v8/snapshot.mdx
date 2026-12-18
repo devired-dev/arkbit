@@ -1,0 +1,87 @@
+---
+title: "Snapshot e cache de código"
+part: 4
+order: 11
+description: "Centenas de objetos precisam existir antes da sua primeira linha. O V8 os traz prontos, numa cópia da memória."
+quiz:
+  question: "O que pode invalidar um cache de código?"
+  options:
+    - text: "Executar o script muitas vezes."
+      correct: false
+      why: "O cache continua válido. Ele até pode ficar mais completo, se for gerado depois da execução."
+    - text: "Trocar a versão do V8."
+      correct: true
+      why: "O bytecode muda entre versões. O V8 confere versão, flags e código-fonte antes de aceitar o cache."
+    - text: "Rodar com dados de entrada diferentes."
+      correct: false
+      why: "O cache guarda funções compiladas, não resultados."
+---
+
+## Tudo que existe antes do seu código
+
+Quando o seu programa começa, `Array`, `Promise`, `JSON` e centenas de outros objetos já estão lá, com protótipo e métodos no lugar. Alguém teve de criar tudo isso. Se fosse na hora, o custo se repetiria em cada aba, cada iframe, cada `node` que você roda no terminal.
+
+Então o V8 faz esse trabalho uma vez só, quando é **construído**. Um programa chamado `mksnapshot` sobe o motor, espera a heap ficar arrumada e salva uma cópia dela em disco, o **snapshot**.
+
+<Diagram id="snapshot">
+A linha de cima acontece uma vez, na construção do V8. A de baixo, toda vez que ele inicia.
+</Diagram>
+
+<Sources>
+<Src p="snapshot/mksnapshot.cc#L225">mksnapshot</Src>
+</Sources>
+
+## Iniciar é copiar
+
+Na sua máquina, o que sobra é ler esse arquivo e recriar os objetos na memória. `Snapshot::Initialize` confere a versão e passa os dados para o **isolate**, que é como o V8 chama uma instância do motor:
+
+```cpp v8="snapshot/snapshot.cc:202,203,204" {1}
+  return isolate->InitWithSnapshot(
+      &startup_snapshot_data, &read_only_snapshot_data,
+      &shared_heap_snapshot_data, ExtractRehashability(blob));
+```
+
+O isolate guarda o que é comum a todos. Por cima dele, cada página ou iframe recebe um **context**, com `globalThis` e `Array` só seus, também tirados do snapshot. Se você já viu um array vindo de um iframe falhar em `instanceof Array`, o motivo é esse: o `Array` de lá é outro objeto.
+
+<Sources>
+<Src p="snapshot/snapshot.cc#L180-L205">Snapshot::Initialize</Src>
+<Src p="snapshot/snapshot.cc#L207-L222">Snapshot::NewContextFromSnapshot</Src>
+</Sources>
+
+## O seu código também pode vir pronto
+
+O **cache de código** aplica a receita aos scripts. Depois de compilar um arquivo, o V8 pode gravar o bytecode e carregá-lo na próxima vez sem passar pelo parser. O Chrome faz isso por conta própria nos sites que você visita bastante. No Node dá para fazer à mão:
+
+```js
+const script = new vm.Script(fonte);
+script.runInThisContext();
+const dados = script.createCachedData();
+
+// em outra execução
+new vm.Script(fonte, { cachedData: dados });
+```
+
+Num teste com 3 mil funções no Node 24, compilar e executar o arquivo caiu de **cerca de 18 ms para pouco mais de 1 ms**. Uma dica: gere o cache *depois* de executar o script, como no exemplo. Assim ele leva junto as funções que só foram compiladas durante a execução.
+
+<Sources>
+<Src p="snapshot/code-serializer.cc#L87-L139">CodeSerializer::Serialize</Src>
+<Src p="snapshot/code-serializer.cc#L529-L610">CodeSerializer::Deserialize</Src>
+</Sources>
+
+## Quando o cache não serve
+
+Bytecode de uma versão não funciona em outra, e o estrago seria difícil de diagnosticar. Por isso o V8 compara o cabeçalho do cache com a situação atual antes de confiar nele:
+
+```tree
+SerializedCodeData::SanityCheck
+├─ kVersionMismatch  outra versão do V8
+├─ kFlagsMismatch  flags diferentes
+├─ kReadOnlySnapshotChecksumMismatch  outro snapshot
+└─ kSourceMismatch  o código-fonte mudou
+```
+
+Basta um desses falhar para o cache ser ignorado e o script, compilado do zero. Nada quebra, só fica lento, então vale olhar `script.cachedDataRejected` se você depende disso.
+
+<Sources>
+<Src p="snapshot/code-serializer.cc#L827-L834">SerializedCodeData::SanityCheck</Src>
+</Sources>

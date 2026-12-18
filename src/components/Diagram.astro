@@ -1,0 +1,13 @@
+---
+import Graph from './Graph.astro';
+import Legend from './Legend.astro';
+import { SPECS } from '../data/diagrams';
+const { id } = Astro.props;
+const spec = SPECS[id];
+if (!spec) throw new Error(`Diagrama desconhecido: ${id}`);
+---
+<figure class="diagram" data-reveal>
+  <Graph id={id} spec={spec} label={`Diagrama: ${spec.nodes.map((n) => n.t).join(', ')}`} />
+  {id === 'acessos' && <Legend />}
+  <figcaption><slot /></figcaption>
+</figure>

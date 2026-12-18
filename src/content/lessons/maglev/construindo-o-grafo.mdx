@@ -1,0 +1,68 @@
+---
+title: "Construindo o grafo"
+part: 4
+order: 15
+description: "Dentro do compilador: o bloco inicial, o laço que lê o bytecode e o que acontece a cada volta."
+quiz:
+  question: "Antes de visitar o primeiro bytecode, o que o builder sabe sobre `p`?"
+  options:
+    - text: "Que ele é um `Ponto`."
+      correct: false
+      why: "O feedback sugere isso, mas nada foi verificado ainda. `p` pode ser qualquer valor."
+    - text: "Só que ele chegou como parâmetro."
+      correct: true
+      why: "`n1 = InitialValue(a0)` é um valor tagged qualquer. O primeiro fato sobre ele só aparece com o `CheckMaps`."
+    - text: "Que `x` e `y` são inteiros."
+      correct: false
+      why: "Essa informação vem do map, que ainda não foi conferido."
+---
+
+## Passo 3: MaglevCompiler::Compile
+
+<Where p="maglev/maglev-concurrent-dispatcher.cc#L147 maglev/maglev-compiler.cc#L90" note="pode ser thread de fundo" />
+
+A compilação começa de fato aqui. `MaglevCompilationJob::ExecuteJobImpl` chama esta função, e ela roda todas as fases do Maglev, uma depois da outra:
+
+```cpp v8="maglev/maglev-compiler.cc:165,167,0,0" {2}
+MaglevGraphBuilder graph_builder(local_isolate, compilation_info->toplevel_compilation_unit(), graph);
+if (!graph_builder.Build()) return false;     // todo o estudo de caso acontece aqui dentro
+// depois: Inlining → Truncation → PhiUntagging → DeadCodeMarking → NodeProcessing
+//         → RegisterAllocation → CodeAssembly → CodeGeneration → CommittingDependencies
+```
+
+<Sources>
+<Src p="maglev/maglev-concurrent-dispatcher.cc#L147-L160">ExecuteJobImpl</Src>
+<Src p="maglev/maglev-compiler.cc#L160-L170">chamada a Build()</Src>
+</Sources>
+
+## Passo 4: Build e BuildBody
+
+<Where p="maglev/maglev-graph-builder.cc#L17100" />
+
+Antes de ler qualquer bytecode, `Build()` monta o bloco inicial, com um `InitialValue` para cada parâmetro e um nó para o contexto. `norma2` só tem o `p`, que vira `n1 = InitialValue(a0)`. Feito isso, `BuildBody()` entra no laço:
+
+```cpp v8="maglev/maglev-graph-builder.cc:17110,17114,17123,17126" {3}
+for (iterator_.SetOffset(entrypoint_); !iterator_.done(); iterator_.Advance()) {
+  if (IsLoopHeader(offset)) BuildLoopHeader(offset);
+  if (VisitSingleBytecode().IsDoneWithAbort()) MarkBytecodeDead();
+}
+```
+
+Lembra do `DoneWithAbort`, que ia subindo de função em função? A viagem dele acaba nesse `if`. O que sobrou do bloco é marcado como inalcançável.
+
+<Sources>
+<Src p="maglev/maglev-graph-builder.cc#L16815-L16876">Build()</Src>
+<Src p="maglev/maglev-graph-builder.cc#L17100-L17128">BuildBody()</Src>
+</Sources>
+
+## Passo 5: VisitSingleBytecode
+
+<Where p="maglev/maglev-graph-builder.cc#L17560" />
+
+Cada volta começa perguntando se outro caminho chega neste offset, ou seja, se ele é um **merge point**. Se for, o bloco atual é fechado com um `Jump`, o frame é combinado com o `MergePointInterpreterFrameState` (é aqui que nascem os Phis) e um bloco novo se abre. Resolvido isso, um `switch` no opcode leva ao `Visit<Bytecode>()` certo.
+
+Dá para assistir a tudo com `--trace-maglev-graph-building`, que imprime cada bytecode visitado e os nós que saíram dele.
+
+<Sources>
+<Src p="maglev/maglev-graph-builder.cc#L17560-L17649">VisitSingleBytecode()</Src>
+</Sources>

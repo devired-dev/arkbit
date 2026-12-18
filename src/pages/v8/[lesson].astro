@@ -1,0 +1,10 @@
+---
+import Lesson from '../../layouts/Lesson.astro';
+import { GROUPS, getV8Parts, type V8Part } from '../../data/v8';
+export async function getStaticPaths() {
+  return (await getV8Parts()).filter((p) => !p.lessons).map((lesson) => ({ params: { lesson: lesson.slug }, props: { lesson } }));
+}
+interface Props { lesson: V8Part }
+const { lesson } = Astro.props;
+---
+<Lesson lesson={lesson} area="V8" up={{ label: GROUPS[lesson.part - 1].title, href: '/v8/' }} crumbs={[{ label: 'v8', href: '/v8/' }, { label: lesson.title }]} />

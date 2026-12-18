@@ -1,0 +1,95 @@
+---
+title: "O runtime pede uma compilação"
+part: 4
+order: 14
+description: "Seguimos `norma2` desde o bytecode até alguém decidir que ela merece ser compilada."
+quiz:
+  question: "Os dois `p.x` do bytecode usam o mesmo slot de feedback. O que isso quer dizer?"
+  options:
+    - text: "Que o valor de `p.x` fica guardado no slot."
+      correct: false
+      why: "O slot guarda o map visto e onde `x` fica nele, nunca o valor."
+    - text: "Que o Ignition lê a memória uma vez só."
+      correct: false
+      why: "O Ignition executa os dois `GetNamedProperty`. Quem elimina a segunda leitura é o Maglev."
+    - text: "Que os dois acessos compartilham o que foi observado sobre `p`."
+      correct: true
+      why: "São acessos à mesma propriedade da mesma variável, então o gerador de bytecode reaproveita o slot."
+---
+
+Se você abrir qualquer programa em JavaScript, vai achar mais acessos a propriedade do que qualquer outra coisa. É neles que o Maglev mais se paga, e por isso vamos passar as próximas lições dentro de uma função só:
+
+```js
+class Ponto { constructor(x, y) { this.x = x; this.y = y; } }
+
+function norma2(p) { return p.x * p.x + p.y * p.y; }
+```
+
+São quatro acessos. Fazendo tudo o que a especificação manda, cada um teria de descobrir que objeto é `p`, procurar o nome nele e, se não achasse, subir a cadeia de protótipos. Adiantando o final: no código que o Maglev gera sobram **uma verificação e duas leituras de memória**.
+
+## Passo 0: O JS e o bytecode
+
+É isto que o Ignition executa, segundo o V8 13.6 com `node --print-bytecode --print-bytecode-filter=norma2`:
+
+```ir {1,3}
+GetNamedProperty a0, [x], [2]     ; acc = p.x
+Star r0
+GetNamedProperty a0, [x], [2]     ; acc = p.x, de novo
+Mul r0, [1]                       ; acc = r0 * acc
+Star r0
+GetNamedProperty a0, [y], [5]     ; acc = p.y
+Star r1
+GetNamedProperty a0, [y], [5]
+Mul r1, [4]
+Add r0, [0]                       ; acc = r0 + acc
+Return
+```
+
+<Note>
+Fique de olho no slot `[2]`. Depois de algumas chamadas com objetos `Ponto`, ele guarda o map deles e onde fica o `x`. Como só viu um map, é monomórfico, e melhor que isso não fica. Um aviso para quem for comparar com o código: nas versões mais novas do V8, como a dos links desta trilha, o feedback das contas passou a ficar dentro do próprio bytecode. O das propriedades continua em slots.
+</Note>
+
+## Passo 1: Quem pede o Maglev
+
+<Where p="runtime/runtime-compiler.cc#L381" note="thread principal" />
+
+- **Na vida real:** cada função tem um orçamento para gastar no Ignition. Quando acaba, o `TieringManager` olha quanto ela já executou e, se achar que compensa, deixa uma marca. Na chamada seguinte um builtin de tiering vê a marca e chama `Runtime_StartMaglevOptimizeJob`, que dispara uma compilação **concorrente**.
+- **Em testes:** `%OptimizeFunctionOnNextCall(norma2)` põe a marca na hora. A chamada seguinte passa por `Runtime_OptimizeMaglevEager`, que é **síncrona**, e o JavaScript fica parado até o código sair.
+
+```cpp v8="runtime/runtime-compiler.cc:381,0,386,389"
+RUNTIME_FUNCTION(Runtime_OptimizeMaglevEager) {
+  ...
+  CompileOptimized(function, ConcurrencyMode::kSynchronous, CodeKind::MAGLEV, isolate);
+}
+```
+
+<Sources>
+<Src p="runtime/runtime-compiler.cc#L381-L388">Runtime\_OptimizeMaglevEager</Src>
+<Src p="runtime/runtime-compiler.cc#L360-L368">Runtime\_StartMaglevOptimizeJob</Src>
+<Src p="execution/tiering-manager.cc#L602">TieringManager::OnInterruptTick</Src>
+</Sources>
+
+## Passo 2: CompileOptimized e CompileMaglev
+
+<Where p="codegen/compiler.cc#L1237" note="thread principal" />
+
+`Compiler::CompileOptimized` passa a bola para `GetOrCompileOptimized`. Essa função olha primeiro num cache, porque o código pode já existir. Se não existe, o `code_kind` decide entre TurboFan e Maglev. No nosso caso chegamos a `CompileMaglev`, que cria um **job**:
+
+```cpp v8="codegen/compiler.cc:1262,1277,1281,1283,1296,1299"
+auto job = maglev::MaglevCompilationJob::New(isolate, function, osr_offset);
+job->PrepareJob(isolate);                     // thread principal: cria broker e compilation info
+if (IsSynchronous(mode)) {
+  job->ExecuteJob(...);                        // compila nesta thread
+  Compiler::FinalizeMaglevCompilationJob(job.get(), isolate);
+}                                                // senão, o job vai para a fila do dispatcher concorrente
+```
+
+<Note>
+Os jobs do V8 têm sempre três fases. **Prepare** e **Finalize** rodam na thread principal: uma junta o que o compilador vai precisar, a outra instala o código na função. No meio fica o **Execute**, em que o grafo é construído e o código gerado, e que pode ir para outra thread. Como o JavaScript continua rodando nesse meio-tempo, tudo que o Execute quer saber do heap ele pergunta ao broker.
+</Note>
+
+<Sources>
+<Src p="codegen/compiler.cc#L3491-L3520">Compiler::CompileOptimized</Src>
+<Src p="codegen/compiler.cc#L1317">GetOrCompileOptimized</Src>
+<Src p="codegen/compiler.cc#L1237-L1300">CompileMaglev</Src>
+</Sources>

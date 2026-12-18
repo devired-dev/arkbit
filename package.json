@@ -1,0 +1,23 @@
+{
+  "name": "arkbit",
+  "type": "module",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "dev": "astro dev",
+    "build": "astro build",
+    "preview": "astro preview",
+    "check": "astro check"
+  },
+  "dependencies": {
+    "@astrojs/mdx": "^8.2.0",
+    "@fontsource-variable/geist-mono": "^5.3.1",
+    "@fontsource/geist-pixel": "^5.3.1",
+    "astro": "^7.5.2"
+  },
+  "devDependencies": {
+    "@astrojs/check": "^0.9.12",
+    "@shikijs/transformers": "^4.6.1",
+    "typescript": "^6.0.3"
+  }
+}

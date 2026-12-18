@@ -1,0 +1,47 @@
+---
+title: "O compilador e sua IR"
+part: 1
+order: 1
+description: "O que acontece entre o seu código e o `add` da CPU, e a estrutura que o compilador usa para pensar no meio do caminho."
+quiz:
+  question: "Por que o compilador otimiza a IR, e não o texto do código-fonte?"
+  options:
+    - text: "Porque a IR ocupa menos memória que o texto."
+      correct: false
+      why: "Tamanho não é o motivo. A IR costuma ocupar mais memória que o texto."
+    - text: "Porque a IR deixa explícitas operações que a sintaxe esconde."
+      correct: true
+      why: "Um `a.b` pode ser leitura de campo, getter ou busca no protótipo. Na IR cada possibilidade vira uma operação separada, que dá para analisar."
+    - text: "Porque a CPU executa a IR diretamente."
+      correct: false
+      why: "A CPU só executa código de máquina. A IR existe apenas dentro do compilador."
+---
+
+## O que um compilador faz
+
+Um compilador pega um programa escrito numa linguagem e devolve outro, equivalente, em outra linguagem. Quase sempre o destino é **código de máquina**, as instruções que a CPU executa (`mov`, `add`, `cmp`, `jne`…). “Equivalente” aqui tem um sentido bem estrito: para qualquer entrada, quem olha de fora não pode notar diferença no resultado.
+
+Por dentro, a divisão de trabalho costuma ser esta:
+
+- **Front end:** lê o texto, reclama se ele estiver errado e monta uma estrutura que representa o programa, normalmente uma árvore (a AST, abstract syntax tree).
+- **Middle end:** converte o programa para uma **representação intermediária** (IR) e o reescreve para gastar menos instruções e menos memória sem mudar o que ele faz. É a parte que chamamos de otimizar.
+- **Back end:** traduz a IR para uma CPU específica (x64, arm64…), escolhe em que registrador fica cada valor e escreve os bytes.
+
+<Diagram id="pipeline">
+Em cima, as partes de um compilador. Embaixo, quem faz esse papel no caminho do JavaScript até o Maglev. O front end fica com o parser e o gerador de bytecode do V8, e o Maglev já recebe bytecode.
+</Diagram>
+
+O `gcc` e o `clang` compilam tudo antes de o programa rodar, o que se chama **ahead-of-time** (AOT). O Maglev é um **just-in-time** (JIT): ele compila com o programa já em andamento. Isso traz um aperto e uma vantagem. O aperto é que cada milissegundo compilando ou atrasa o programa ou ocupa uma thread. A vantagem é poder olhar o que o programa andou fazendo e gerar código sob medida para aquilo.
+
+## Representação intermediária (IR)
+
+Enquanto trabalha, o compilador guarda o programa numa estrutura própria, a IR. Por que não usar logo o código-fonte, ou já ir direto ao código de máquina? Porque os dois são ruins de otimizar, cada um por um motivo:
+
+- o código-fonte esconde coisas. Um `a.b` em JS pode ler um campo, chamar um getter ou sair procurando na cadeia de protótipos, e nada na sintaxe avisa qual dos três. Além disso ele vem cheio de parênteses e açúcar sintático que não mudam nada;
+- o código de máquina já se comprometeu com registradores e modos de endereçamento, e no caminho perdeu informações boas, como “este valor é sempre um inteiro”.
+
+A IR fica no meio. Nela cada operação aparece separada e dá para saber de onde veio cada valor. Muitas IRs modernas são **grafos**, em que os nós são as operações e as arestas dizem quem usa o resultado de quem e o que executa depois do quê. O Maglev usa um grafo. O TurboFan também, organizado de outro jeito.
+
+Abaixo está `return a + 1` em quatro níveis. Clique numa etapa e acompanhe a mesma operação descendo do código-fonte até a CPU:
+
+<Layers />

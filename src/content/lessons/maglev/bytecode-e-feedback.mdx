@@ -1,0 +1,47 @@
+---
+title: "Bytecode e feedback"
+part: 2
+order: 5
+description: "A máquina imaginária que executa o seu código, e as anotações que ela deixa para quem vier compilar depois."
+quiz:
+  question: "O que o Maglev faz ao encontrar uma operação cujo slot de feedback está vazio?"
+  options:
+    - text: "Gera uma versão genérica que aceita qualquer tipo."
+      correct: false
+      why: "Isso gastaria tempo e código com um caso que nunca foi observado."
+    - text: "Supõe que os operandos são Smis."
+      correct: false
+      why: "Sem feedback não há base para essa suposição."
+    - text: "Emite um deopt incondicional naquele ponto."
+      correct: true
+      why: "Se a execução chegar lá, ela volta ao Ignition, que então registra o feedback que faltava."
+---
+
+## Bytecode e registradores do Ignition
+
+Bytecode é uma lista de instruções simples, cada uma com um opcode e uns poucos operandos. Para ler uma listagem do V8 você precisa conhecer quatro lugares onde os valores ficam:
+
+- **Registradores virtuais** (`r0`, `r1`, …): apesar do nome, são posições na pilha, dentro do frame da função. O gerador de bytecode decide quantos ela vai ter.
+- O **acumulador**: um registrador que quase toda instrução usa sem dizer. `LdaNull` põe `null` nele, `Star r2` copia o que está nele para `r2`, e `Add r1, [0]` soma `r1` com ele e deixa o resultado lá mesmo.
+- Os **parâmetros** (`a0`, `a1`, …) e o `this`, acessíveis como registradores.
+- O **contexto**: o objeto `Context` onde moram as variáveis capturadas por closures.
+
+Guarde esse desenho, porque o Maglev depende dele o tempo todo. Ele lê o bytecode em ordem e mantém uma tabela de qual nó da IR está em cada um desses registradores. E quando uma aposta falha e é preciso voltar ao Ignition, alguém tem de devolver o valor de cada registrador como se o interpretador nunca tivesse saído dali. Por isso todo nó que pode deoptar carrega essa informação consigo.
+
+<Sources>
+<Src p="interpreter/bytecodes.h#L60">src/interpreter/bytecodes.h: a lista de bytecodes</Src>
+</Sources>
+
+## Feedback
+
+Volte ao número entre colchetes no fim das instruções. Operações que dependem do tipo do que recebem (soma, comparação, acesso a propriedade, chamada) ganham um **slot de feedback**, e o número é o índice dele: `GetNamedProperty a0, [x], [2]` usa o slot 2. Os slots de uma função ficam juntos num `FeedbackVector`, um por closure.
+
+Cada vez que a operação executa, no Ignition ou no Sparkplug, o slot é atualizado. O que se anota varia:
+
+- numa soma, os tipos que já apareceram (Smi, Number, String, BigInt ou “de tudo um pouco”);
+- num acesso `obj.x`, os maps que o objeto já teve e onde `x` fica em cada um;
+- numa chamada, que função foi chamada e quantas vezes.
+
+Se o slot só viu um caso, dizemos que é **monomórfico**. Com alguns (até 4, em acessos a propriedade) ele é **polimórfico**, e daí para cima vira **megamórfico** e para de anotar detalhes. Para o compilador, quanto menos casos, melhor.
+
+E um slot vazio? Significa que aquela operação nunca executou. Em vez de gastar código com um caso que ninguém viu, o Maglev planta ali um deopt incondicional. Se um dia a execução passar por lá, ela cai no Ignition, que executa e finalmente preenche o slot.

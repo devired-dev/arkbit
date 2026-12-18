@@ -1,0 +1,5 @@
+---
+import { v8Url } from '../data/maglev';
+const { p, note } = Astro.props;
+---
+<div class="where">{p.split(' ').map((x: string, i: number) => <>{i > 0 && ' → '}<a href={v8Url(x)} target="_blank" rel="noopener">{x.replace('#L', ':')}</a></>)}{note && ` · ${note}`}</div>

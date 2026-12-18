@@ -1,0 +1,77 @@
+---
+title: "Sparkplug"
+part: 2
+order: 4
+description: "O compilador que não otimiza nada, de propósito."
+quiz:
+  question: "De onde vem o ganho do Sparkplug sobre o Ignition?"
+  options:
+    - text: "Ele usa o feedback para tirar testes de tipo."
+      correct: false
+      why: "Isso é trabalho do Maglev e do TurboFan. O Sparkplug chama os mesmos builtins genéricos."
+    - text: "Ele elimina a leitura e o dispatch de cada bytecode."
+      correct: true
+      why: "As operações são as mesmas. O que some é o custo de descobrir qual é a próxima."
+    - text: "Ele guarda variáveis em registradores da CPU."
+      correct: false
+      why: "Os valores continuam no frame, no mesmo lugar em que o Ignition os deixa."
+---
+
+## Uma passada e pronto
+
+Compilador costuma montar uma representação do programa, analisar, transformar e só então gerar código. O Sparkplug pula quase tudo isso. Ele lê o bytecode do começo ao fim e, para cada instrução, cospe o código de máquina equivalente:
+
+```cpp v8="baseline/baseline-compiler.cc:366,367,368,369" {2}
+    for (; !iterator_.done(); iterator_.Advance()) {
+      VisitSingleBytecode();
+      AddPosition();
+    }
+```
+
+O único preparo é uma passada rápida antes desse laço, para descobrir onde os saltos caem. Grafo, alocação de registradores, otimização entre instruções: nada disso está aqui.
+
+<Sources>
+<Src p="baseline/baseline-compiler.cc#L333-L371">BaselineCompiler::GenerateCode</Src>
+<Src p="baseline/baseline-compiler.cc#L889-L992">BaselineCompiler::VisitSingleBytecode</Src>
+</Sources>
+
+## O que ele gera
+
+Para `x * 2 + 1` sai o seguinte, com os endereços trocados por nomes:
+
+```ir
+mov  rax, [rbp+0x18]          // Ldar a0
+mov  rdx, Smi(2)
+mov  rbx, 1                   // slot de feedback
+call MultiplySmi_Baseline     // MulSmi
+mov  rdx, Smi(1)
+xor  rbx, rbx                 // slot 0
+call AddSmi_Baseline          // AddSmi
+jmp  BaselineLeaveFrame       // Return
+```
+
+O bytecode original continua reconhecível ali dentro. Só que agora cada operação é um `call` para um **builtin** pronto, o mesmo tipo de rotina genérica que aceita qualquer valor e segue anotando feedback. Multiplicar e somar custam o mesmo que antes; o que o programa deixou de pagar é a leitura do opcode, a procura do handler e o salto.
+
+<Sources>
+<Src p="baseline/baseline-compiler.cc#L1811-L1814">BaselineCompiler::VisitAddSmi</Src>
+</Sources>
+
+## O mesmo frame do Ignition
+
+Na pilha, o Sparkplug guarda `a0`, `r0` e companhia exatamente onde o Ignition guardaria. Parece detalhe, mas é o que permite trocar de um para o outro com a função em andamento, até no meio de um laço, quase sem converter nada. O depurador e o tratamento de exceções agradecem, porque não precisam conhecer um segundo formato.
+
+## Compilar em lotes
+
+Gerar o código sai barato. Caro é pedir permissão para escrever em memória executável, um custo que se paga igual para uma função ou para vinte. Então o V8 pode ir juntando funções numa fila e compilar o lote quando o tamanho estimado passa de um limite (4 KB, por padrão):
+
+```cpp v8="baseline/baseline-batch-compiler.cc:411,412,0,420,421" {1,2}
+  if (estimated_instruction_size_ >=
+      v8_flags.baseline_batch_compilation_threshold) {
+    // ...
+    return true;
+  }
+```
+
+<Sources>
+<Src p="baseline/baseline-batch-compiler.cc#L383-L423">BaselineBatchCompiler::ShouldCompileBatch</Src>
+</Sources>

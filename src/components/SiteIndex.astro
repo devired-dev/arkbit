@@ -1,0 +1,45 @@
+---
+import { GROUPS, getV8Parts } from '../data/v8';
+import { PARTS, getLessons } from '../data/maglev';
+const path = Astro.url.pathname;
+const [parts, track] = [await getV8Parts(), await getLessons()];
+const areas = [
+  { name: 'V8', href: '/v8/', sections: GROUPS.map((g, i) => ({ title: g.title, items: parts.filter((p) => p.part === i + 1) })) },
+  { name: 'Maglev', href: '/v8/maglev/', sections: PARTS.map((g, i) => ({ title: g.title, items: track.filter((l) => l.part === i + 1) })) },
+];
+---
+<dialog class="menu" aria-label="Índice">
+  <div class="menu-bar"><input type="search" placeholder="Buscar lição" aria-label="Buscar lição" autocomplete="off" spellcheck="false" /><button type="button" data-menu-close>Fechar</button></div>
+  {areas.map((a) => (
+    <section class="area">
+      <h2><a href={a.href} aria-current={path === a.href ? 'page' : undefined}>{a.name}</a></h2>
+      <div class="lesson-nav">{a.sections.map((s) => (
+        <div class="group"><h3>{s.title}</h3><ol>
+          {s.items.map((l) => <li data-lesson={l.slug} data-find={`${l.title} ${l.description} ${s.title}`}><a href={l.href} aria-current={path === l.href ? 'page' : undefined}>{l.title}<span class="sr done-label" hidden> (concluída)</span></a></li>)}
+        </ol></div>
+      ))}</div>
+    </section>
+  ))}
+  <p class="menu-none" hidden>Nenhuma lição com esse nome.</p>
+</dialog>
+<script>
+  const menu = document.querySelector<HTMLDialogElement>('.menu')!, input = menu.querySelector('input')!;
+  const items = [...menu.querySelectorAll<HTMLElement>('[data-find]')];
+  const flat = (s: string) => s.normalize('NFD').replace(/[\u0300-\u036f`]/g, '').toLowerCase();
+  const keys = items.map((li) => flat(li.dataset.find!));
+  const filter = () => {
+    const words = flat(input.value).split(/\s+/).filter(Boolean);
+    items.forEach((li, i) => { li.hidden = !words.every((w) => keys[i].includes(w)); });
+    menu.querySelectorAll<HTMLElement>('.group, .area').forEach((g) => { g.hidden = !g.querySelector('[data-find]:not([hidden])'); });
+    menu.querySelector<HTMLElement>('.menu-none')!.hidden = items.some((li) => !li.hidden);
+  };
+  const open = () => { input.value = ''; filter(); menu.showModal(); input.focus(); };
+  document.querySelector('[data-menu-open]')!.addEventListener('click', open);
+  menu.querySelector('[data-menu-close]')!.addEventListener('click', () => menu.close());
+  input.addEventListener('input', filter);
+  input.addEventListener('keydown', (e) => { if (e.key === 'Enter' && input.value.trim()) items.find((li) => !li.hidden)?.querySelector('a')?.click(); });
+  addEventListener('keydown', (e) => {
+    if (e.key !== '/' || e.ctrlKey || e.metaKey || e.altKey || menu.open || (e.target as HTMLElement).closest('input, textarea')) return;
+    e.preventDefault(); open();
+  });
+</script>

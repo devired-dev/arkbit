@@ -1,0 +1,73 @@
+---
+title: "Como nasce um nó"
+part: 3
+order: 10
+description: "Antes de entrar no grafo, cada nó recebe o necessário para desfazer a aposta se ela der errado."
+quiz:
+  question: "Um guard falhou. Como o deoptimizer sabe o que havia em cada registrador do Ignition?"
+  options:
+    - text: "O frame foi anotado na deopt info quando o nó entrou no grafo."
+      correct: true
+      why: "O DeoptFrame diz qual nó estava em cada registrador naquele ponto. Depois da alocação de registradores, isso vira a tabela que o deoptimizer lê."
+    - text: "O deoptimizer executa o bytecode de novo até chegar ao ponto."
+      correct: false
+      why: "Isso repetiria efeitos colaterais. A informação já está na deopt info do nó."
+    - text: "O código otimizado mantém uma cópia do frame na memória."
+      correct: false
+      why: "Manter essa cópia em dia custaria escritas o tempo todo, até quando nada falha."
+---
+
+## OpProperties: o que cada tipo de nó pode fazer
+
+Cada tipo de nó traz uma espécie de ficha, a constante `kProperties`, dizendo o que ele é capaz de fazer:
+
+- `EagerDeopt`: pode deoptar antes de executar, como todo check;
+- `LazyDeopt`: pode deoptar quando volta de uma chamada que ele fez;
+- `CanRead` / `CanWrite`: mexe na memória, lendo ou escrevendo;
+- e mais algumas, como `CanAllocate`, `Call` e `CanThrow`.
+
+```cpp v8="maglev/maglev-ir.h:7131,7142,7143,7144,7145,0" {3}
+class CheckMaps : public FixedInputNodeT<1, CheckMaps> {
+  static constexpr OpProperties kProperties =
+      OpProperties::EagerDeopt() | OpProperties::CanRead();
+  DECLARE_INPUTS(Receiver)
+  DECLARE_INPUT_TYPES(Tagged)
+  ...
+```
+
+O resto do Maglev quase nunca pergunta “que nó é este?”. Pergunta o que ele pode fazer, e age conforme a ficha. Um nó sem efeito e sem uso pode sumir. Um `CanWrite` faz o builder esquecer campos que tinha em cache. Um que faz chamada obriga a salvar registradores.
+
+<Sources>
+<Src p="maglev/maglev-ir.h#L1207">class OpProperties</Src>
+<Src p="maglev/maglev-ir.h#L7131-L7162">class CheckMaps</Src>
+</Sources>
+
+## Como um nó entra no grafo
+
+Para criar um nó usa-se `AddNewNode<Tipo>({inputs}, parâmetros)`. O nó é alocado na Zone, os inputs são ligados, e então `AttachExtraInfoAndAddToGraph` lê a ficha e pendura nele o que faltar:
+
+```cpp v8="maglev/maglev-reducer-inl.h:453,454,455,456,457,458,459,0,466" {3}
+NodeT* AttachExtraInfoAndAddToGraph(NodeT* node) {
+  AttachDeoptCheckpoint(node);
+  AttachEagerDeoptInfo(node);       // se kProperties.can_eager_deopt()
+  AttachLazyDeoptInfo(node);        // se kProperties.can_lazy_deopt()
+  AttachExceptionHandlerInfo(node);
+  AddInitializedNodeToGraph(node);  // adiciona ao fim do bloco atual
+  MarkPossibleSideEffect(node);     // se escreve na memória, descarta valores conhecidos
+  ...
+}
+```
+
+Para um nó que pode deoptar, o mais importante é a **deopt info**, com duas partes:
+
+- um **DeoptFrame**, que guarda o offset do bytecode e qual `ValueNode` está em cada registrador do Ignition naquele ponto. Mais tarde, com os registradores da CPU já escolhidos, ele vira a tabela que o deoptimizer lê;
+- o **feedback** ligado à operação, quando há um, para que o slot dela possa ser atualizado se o nó falhar.
+
+<Note>
+Guardar um frame inteiro por nó parece caro, mas quase tudo é compartilhado. O DeoptFrame só aponta para nós que já estão no grafo, e pesa muito pouco no caminho normal. O trabalho de remontar os valores fica todo para o dia em que o guard falhar.
+</Note>
+
+<Sources>
+<Src p="maglev/maglev-reducer-inl.h#L452-L487">AttachExtraInfoAndAddToGraph</Src>
+<Src p="maglev/maglev-ir.h#L1820-L1885">DeoptInfo / EagerDeoptInfo</Src>
+</Sources>

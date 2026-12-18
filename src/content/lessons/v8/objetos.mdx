@@ -1,0 +1,92 @@
+---
+title: "Objetos e inline caches"
+part: 3
+order: 3
+description: "O truque que o V8 usa para não procurar `x` pelo nome a cada `p.x`."
+quiz:
+  question: "Qual par de objetos compartilha o mesmo map?"
+  options:
+    - text: "`{x: 1, y: 2}` e `{y: 2, x: 1}`"
+      correct: false
+      why: "A ordem de criação é diferente, então o caminho de transições também é."
+    - text: "`{x: 1, y: 2}` e `{x: 5, y: 6}`"
+      correct: true
+      why: "Mesmas propriedades, na mesma ordem e com o mesmo tipo de valor. O conteúdo não importa."
+    - text: "`{x: 1}` e `{x: 1, y: 2}`"
+      correct: false
+      why: "O segundo tem uma propriedade a mais, então está um passo adiante na árvore de transições."
+---
+
+## O formato fica fora do objeto
+
+Imagine mil pontos na memória, cada um carregando sua própria cópia dos nomes “x” e “y”. Seria um desperdício, e o V8 resolve isso separando as duas coisas: os valores ficam no objeto, e o formato (quais propriedades existem, em que posição está cada uma) fica no **map**, que é compartilhado.
+
+```js
+const a = {}; a.x = 1; a.y = 2;
+const b = {}; b.x = 5; b.y = 6;
+const c = {}; c.y = 1; c.x = 2;
+
+%HaveSameMap(a, b)   // true
+%HaveSameMap(a, c)   // false: outra ordem
+```
+
+Para repetir isso aí, rode com `node --allow-natives-syntax`. As funções com `%` são internas do V8 e, sem a flag, nem passam pelo parser.
+
+## Cada propriedade é um passo
+
+Acrescentar uma propriedade faz o objeto trocar de map. A troca fica registrada como uma **transição**, e o próximo objeto montado na mesma ordem encontra o caminho pronto:
+
+<Diagram id="transicoes">
+`a` e `b` seguem a linha de cima. `c` começa por `y` e vai parar em outro map, embora tenha as mesmas propriedades.
+</Diagram>
+
+Quem cuida disso é `TransitionToDataProperty`. Ela procura uma transição que já exista e só cria um map novo se não achar. Se o objeto acumulou propriedades demais, ela larga mão do formato rápido e o coloca em **modo dicionário**, que é uma tabela hash comum.
+
+O `delete` também pode levar para lá, quando a propriedade apagada não foi a última a entrar:
+
+```js
+delete b.x;
+%HasFastProperties(b)   // false
+```
+
+<Sources>
+<Src p="objects/map.h#L170-L253">O layout de um Map</Src>
+<Src p="objects/map.cc#L2111-L2166">Map::TransitionToDataProperty</Src>
+</Sources>
+
+## A resposta fica anotada no lugar da leitura
+
+O map diz onde está `x`, mas consultá-lo ainda é uma busca. O **inline cache** (IC) serve para não repetir essa busca. Cada `p.x` do seu programa tem um slot de feedback próprio, e nele ficam o último map visto e um **handler**, a receita para chegar ao valor.
+
+Na leitura seguinte a pergunta fica bem mais barata:
+
+```cpp v8="ic/accessor-assembler.cc:92,0,94,95,96" {1}
+  GotoIfNot(TaggedEqual(feedback, weak_lookup_start_object_map), if_miss);
+
+  TNode<MaybeObject> handler = UncheckedCast<MaybeObject>(
+      Load(MachineType::AnyTagged(), vector,
+           IntPtrAdd(offset, IntPtrConstant(header_size + kTaggedSize))));
+```
+
+Se o map é o mesmo da outra vez, o handler guardado serve. Se mudou, o V8 faz a busca completa e aproveita para atualizar o slot.
+
+<Sources>
+<Src p="ic/accessor-assembler.cc#L70-L101">AccessorAssembler::TryMonomorphicCase</Src>
+<Src p="ic/ic.cc#L429-L504">LoadIC::Load</Src>
+</Sources>
+
+## Quantos formatos já passaram aqui
+
+Conforme aparecem maps diferentes, o slot vai mudando de estado:
+
+<Terms>
+<Term name="Monomórfico">Só viu um map até hoje. Uma comparação resolve.</Term>
+<Term name="Polimórfico">Viu de 2 a 4 maps, e o V8 compara um por um.</Term>
+<Term name="Megamórfico">Passou disso. O slot para de listar e recorre a um cache global, disputado com o resto do programa.</Term>
+</Terms>
+
+Vem daí o conselho de criar objetos sempre do mesmo jeito. Os compiladores leem esse mesmo slot, então a bagunça feita aqui cobra de novo lá na frente. Em [O primeiro acesso](/v8/maglev/primeiro-acesso/) dá para ver o caso bom: um `p.x` monomórfico vira uma leitura de memória no Maglev.
+
+<Sources>
+<Src p="ic/ic.cc#L956-L1011">IC::SetCache</Src>
+</Sources>

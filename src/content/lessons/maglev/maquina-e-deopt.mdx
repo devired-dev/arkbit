@@ -1,0 +1,74 @@
+---
+title: "Do grafo à máquina"
+part: 4
+order: 18
+description: "As instruções que a CPU recebe no fim de tudo, e um laboratório para você tentar quebrá-las."
+quiz:
+  question: "`norma2(new Ponto(50000, 1))` tem o map certo. Por que causa deopt?"
+  options:
+    - text: "Porque 50000 não é um Smi."
+      correct: false
+      why: "50000 cabe num Smi com folga. A leitura de `x` funciona normalmente."
+    - text: "Porque 50000 × 50000 não cabe em 32 bits."
+      correct: true
+      why: "O `imull` sinaliza overflow e o `jo` salta para o deopt. O Ignition então calcula 2500000001 como double."
+    - text: "Porque o map muda quando o número é grande."
+      correct: false
+      why: "O map só mudaria se o campo deixasse de guardar Smis."
+---
+
+## Passo 13: O retorno
+
+O `Add` repete a história do `Mul` e vira `n9 = Int32AddWithOverflow(n5, n8)`. No `Return` há um detalhe: quem chamou espera um valor JavaScript, e `n9` é um inteiro cru. O builder põe a tag de volta com `n10 = Int32ToNumber(n9)` e fecha o bloco com `Return(n10)`.
+
+E assim termina o grafo. Onze bytecodes viraram onze nós, o que parece pouco ganho até você ver o tamanho de cada um em código de máquina.
+
+<Sources>
+<Src p="maglev/maglev-graph-builder.cc#L15887-L15911">VisitReturn</Src>
+</Sources>
+
+## Passo 14: O código de máquina
+
+Foi isto que o V8 13.6 imprimiu para `norma2` em x64, com `node --print-maglev-code`. Cortei o prólogo, o epílogo, o contador de execução e os testes de `-0` para caber na tela:
+
+```ir {5,8,13}
+movq rax, [rbp+0x18]       // n1: p
+test al, 0x1               // n2: p é um objeto?
+jz   deopt_0
+movq r10, <Map>            // o map de Ponto, fixo no código
+cmpq [rax-0x1], r10        // n2: o map é o de Ponto?
+jnz  deopt_0
+
+movq rcx, [rax+0x17]       // n3: lê p.x
+shrq rcx, 32               // n4: remove a tag
+imull rcx, rcx             // n5: x * x
+jo   deopt_1
+
+movq rdx, [rax+0x1f]       // n6: lê p.y
+shrq rdx, 32               // n7
+imull rdx, rdx             // n8: y * y
+jo   deopt_2
+
+addl rcx, rdx              // n9
+jo   deopt_3
+movq rax, rcx
+shlq rax, 32               // n10: devolve a tag
+ret
+```
+
+Tente casar cada linha com um nó. O map aparece uma vez só. Os campos também, lidos direto em `0x17` e `0x1f`, sem sinal dos nomes `x` e `y`.
+
+<Note>
+Sobre os testes de `-0` que ficaram de fora: em JavaScript `-1 * 0` dá `-0`, que um inteiro não representa, e por isso toda multiplicação inteira precisa conferir esse caso. Um quadrado, porém, nunca dá `-0`. As versões mais novas do V8 notam quando os dois operandos são o mesmo nó e pulam o teste. Aqui eles só são o mesmo nó porque o passo 10 reaproveitou a leitura.
+</Note>
+
+<Sources>
+<Src p="maglev/maglev-ir.cc#L2707">CheckMaps::GenerateCode</Src>
+<Src p="maglev/x64/maglev-ir-x64.cc#L486-L504">Int32MultiplyWithOverflow::GenerateCode</Src>
+</Sources>
+
+## Laboratório: tente quebrar
+
+`norma2` foi compilada tendo visto só `Ponto(3, 4)`. Escolha a próxima chamada, tente adivinhar o que acontece e confira. Os resultados foram medidos no V8.
+
+<DeoptLab />

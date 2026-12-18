@@ -1,0 +1,55 @@
+---
+title: "Fluxo, SSA e Phi"
+part: 1
+order: 2
+description: "De onde vem cada valor, por onde a execução pode passar e o que fazer quando dois caminhos se encontram."
+quiz:
+  question: "Em `if (c) x = 1; else x = 2; return x;`, o que o nó Phi representa?"
+  options:
+    - text: "Uma instrução que a CPU executa para escolher entre 1 e 2."
+      correct: false
+      why: "O Phi não vira instrução. O alocador de registradores coloca o valor certo no mesmo lugar em cada caminho."
+    - text: "Uma segunda avaliação da condição `c`."
+      correct: false
+      why: "A condição é avaliada uma vez, antes do desvio. O Phi só depende de por onde a execução chegou."
+    - text: "O valor de `x` depois da junção, conforme o caminho percorrido."
+      correct: true
+      why: "Em SSA cada valor tem uma definição só, e o Phi é a definição única de `x` depois que os caminhos se juntam."
+---
+
+## Fluxo de dados e fluxo de controle
+
+Duas operações podem depender uma da outra por motivos diferentes, e um grafo de compilador precisa dar conta de ambos:
+
+- **Dependência de dados:** uma operação usa o valor que a outra produziu. Em `x = a + b; y = x * 2`, a multiplicação precisa da soma, e no grafo isso vira uma aresta da soma para a multiplicação. Juntas, essas arestas formam o **grafo de fluxo de dados**.
+- **Dependência de controle:** a operação só acontece se o programa passar por ali. Em `if (c) y = 1; else y = 2;`, quem manda nas duas atribuições é o `c`. Isso vai para o **grafo de fluxo de controle** (CFG, control-flow graph), assunto de [Blocos, frame e Phis](/v8/maglev/blocos-frame-e-phis/).
+
+Sobra um terceiro caso, o dos **efeitos colaterais**. Duas escritas no mesmo endereço não podem trocar de lugar, mesmo que ninguém use o resultado de nenhuma delas, e o mesmo vale para chamadas de função e exceções. O Maglev resolve isso sem sofisticação: cada bloco é uma lista ordenada de nós, a ordem da lista é a ordem de execução, e quem tem efeito fica onde o bytecode o colocou.
+
+<Diagram id="dataflow">
+Fluxo de dados de `y = (a + b) * (a + b)` depois de eliminar a subexpressão comum. A soma aparece uma vez só, e a multiplicação a usa duas vezes. As setas vão de quem produz para quem consome.
+</Diagram>
+
+## SSA e Phi
+
+**SSA** (static single assignment) é uma regra que muitos compiladores impõem à própria IR: **cada valor é definido uma vez** e nunca mais muda. Se o seu código reatribui uma variável, a IR inventa um nome novo a cada atribuição:
+
+```ir
+// código-fonte          // SSA
+x = 1;                   x1 = 1
+x = x + 2;               x2 = x1 + 2
+y = x * 3;               y1 = x2 * 3
+```
+
+O que se ganha com isso? Um nome passa a ter uma origem só, e para descobri-la basta seguir uma aresta. Se `x1` é a constante 1, pode-se trocar todo uso de `x1` por 1 sem pensar duas vezes. Com variáveis comuns seria preciso provar que ninguém mexeu em `x` no meio do caminho.
+
+Só que o código desvia e depois se junta, e aí a regra aperta:
+
+```js
+if (c) x = 1; else x = 2;
+return x;     // qual x? depende de qual caminho foi executado
+```
+
+Para isso existe o nó **Phi**. No ponto em que os caminhos se encontram, `x3 = Phi(x1, x2)` quer dizer “x3 é x1 se viemos pelo primeiro caminho e x2 se viemos pelo segundo”. A CPU não tem instrução nenhuma para isso, nem precisa. Quem resolve é o alocador de registradores, lá no back end, cuidando para que o valor certo esteja no mesmo registrador quando os dois lados chegarem à junção.
+
+Em loops acontece igual. No começo do corpo, uma variável pode ter vindo de antes do loop ou da volta anterior, e quem junta as duas versões é um Phi.

@@ -1,0 +1,110 @@
+---
+title: "Coletor de lixo"
+part: 3
+order: 7
+description: "Criar objeto sai quase de graça no V8. Caro é o objeto que não morre."
+quiz:
+  question: "Quase todos os objetos de uma região morreram. O que define o custo do Scavenger?"
+  options:
+    - text: "A quantidade de objetos mortos."
+      correct: false
+      why: "Ninguém visita os mortos. O espaço deles é reaproveitado inteiro."
+    - text: "A quantidade de objetos vivos."
+      correct: true
+      why: "Só os vivos são encontrados e copiados. Com poucos vivos, a coleta é curta."
+    - text: "O tamanho total da heap."
+      correct: false
+      why: "O Scavenger só olha a geração jovem. A heap inteira é assunto do Mark-Compact."
+---
+
+## A maioria morre jovem
+
+O resultado de um `map`, o objeto de opções que você passa numa chamada, a string de um log: quase tudo que um programa aloca deixa de servir instantes depois. O V8 conta com isso. Ele separa a memória numa **geração jovem**, pequena e limpa o tempo todo, e numa **geração velha**, bem maior, em que se mexe pouco.
+
+São dois coletores:
+
+<Terms>
+<Term name="Scavenger">Fica com a geração jovem. Copia quem está vivo para outro lugar e dá o resto por perdido.</Term>
+<Term name="Mark-Compact">Fica com a heap inteira. Marca os vivos, libera os buracos e arruma as páginas que ficaram esburacadas demais.</Term>
+</Terms>
+
+## Mudança de casa
+
+A geração jovem é dividida ao meio, e só uma das metades recebe objetos novos. Quando ela enche, o Scavenger procura quem ainda está em uso e copia para a outra. Os mortos ficam para trás sem que ninguém precise visitá-los, e a metade antiga volta a ser espaço livre.
+
+<Diagram id="scavenger">
+Na primeira coleta, o objeto vivo muda de metade. Se continuar vivo na segunda, é promovido para a geração velha.
+</Diagram>
+
+Para onde vai cada sobrevivente é decidido em `EvacuateObjectDefault`:
+
+```cpp v8="heap/scavenger.cc:2130,2133,2134,2135,2136,2137,0,2142" {1,2}
+  if (!ShouldBePromoted(object.address())) {
+    if (SemiSpaceCopyObject(map, slot, object, object_size, object_fields))
+        [[likely]] {
+      return RememberedSetEntryNeeded(heap_, slot);
+    }
+  }
+  // ...
+  if (PromoteObject(map, slot, object, object_size, object_fields)) [[likely]] {
+```
+
+`ShouldBePromoted` quer saber se o objeto já passou por uma coleta antes. Se passou, vai para a geração velha.
+
+<Sources>
+<Src p="heap/scavenger.cc#L2116-L2153">Scavenger::EvacuateObjectDefault</Src>
+<Src p="heap/scavenger.cc#L1628-L1906">ScavengerCollector::CollectGarbage</Src>
+</Sources>
+
+## A heap inteira
+
+Uma hora a geração velha também enche, e aí é a vez do Mark-Compact. Tirando os detalhes, o trabalho dele cabe em três chamadas:
+
+```cpp v8="heap/mark-compact.cc:532,0,551,552" {1,3,4}
+  MarkLiveObjects();
+  // ...
+  Sweep();
+  Evacuate();
+```
+
+A marcação começa pelas raízes (a pilha, os globais) e segue cada ponteiro que encontra; quem não foi alcançado está morto. `Sweep` devolve o espaço dos mortos para uso, e `Evacuate` tira os vivos das páginas fragmentadas demais para que elas possam ser liberadas.
+
+Fazer isso tudo com o programa parado daria travadas visíveis na página. Por isso a maior parte da marcação costuma correr antes, em outras threads, com o JavaScript rodando normalmente, e a pausa fica só para o acabamento.
+
+<Sources>
+<Src p="heap/mark-compact.cc#L525-L554">MarkCompactCollector::CollectGarbage</Src>
+<Src p="heap/mark-compact.cc#L2507-L2591">MarkCompactCollector::MarkLiveObjects</Src>
+</Sources>
+
+## O preço de cada escrita
+
+Falta um problema. Se um objeto velho aponta para um novo e o Scavenger não sabe disso, ele joga fora algo que está em uso. Varrer a geração velha atrás desses ponteiros resolveria, mas aí a coleta rápida deixaria de ser rápida.
+
+A saída foi anotar na hora da escrita. Cada `velho.campo = novo` roda junto um trechinho chamado **write barrier**, que põe o endereço numa lista, o **remembered set**. Quando o Scavenger começa, essa lista já diz a ele onde olhar.
+
+<Sources>
+<Src p="heap/WRITE_BARRIER.md?plain=1#L18-L24">heap/WRITE_BARRIER.md: quando ela pode ser omitida</Src>
+</Sources>
+
+## Na prática
+
+```sh
+node --trace-gc arquivo.js
+```
+
+Um laço que cria 3 milhões de objetos e guarda um a cada 50 produz uma sequência disto:
+
+```ir
+Scavenge 4.7 (5.8) -> 3.8 (6.8) MB, 0.32 ms
+Scavenge 4.7 (6.8) -> 3.8 (6.8) MB, 0.15 ms
+Scavenge 4.8 (6.8) -> 3.9 (6.8) MB, 0.09 ms
+```
+
+Se ele guardar todos, muda de figura. As coletas demoram e o outro coletor precisa entrar:
+
+```ir
+Scavenge 100.5 (155.0) -> 90.6 (155.5) MB, 16.65 ms
+Mark-Compact 113.2 (177.9) -> 101.0 (229.9) MB, 32.29 ms
+```
+
+Os números fora dos parênteses são a memória em uso, antes e depois. No primeiro teste, milhões de objetos foram criados e cada coleta levou décimos de milissegundo. No segundo aparece uma de 16 ms, porque quase tudo continuava vivo e teve de ser copiado.

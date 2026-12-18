@@ -1,0 +1,98 @@
+---
+title: "O segundo sai de graça"
+part: 4
+order: 17
+description: "O segundo `p.x` não vira instrução nenhuma. Quem se lembra do primeiro, e o que faz essa memória se perder."
+quiz:
+  question: "Em `p.x + f() + p.x`, por que o Maglev pode ter de ler `x` de novo?"
+  options:
+    - text: "Porque `f` pode ter alterado `p`."
+      correct: true
+      why: "Uma chamada pode escrever em qualquer objeto, então as leituras mutáveis anotadas são descartadas."
+    - text: "Porque cada bytecode só enxerga o próprio slot."
+      correct: false
+      why: "Os known node aspects valem para o ponto atual do programa, seja qual for o bytecode."
+    - text: "Porque o resultado de `f` ocupa o registrador de `x`."
+      correct: false
+      why: "Registradores só são escolhidos depois que o grafo está pronto."
+---
+
+## Passo 10: TryReuseKnownPropertyLoad
+
+<Where p="maglev/maglev-reducer-inl.h#L5757" />
+
+O terceiro bytecode é igualzinho ao primeiro, `GetNamedProperty a0, [x], [2]`, e percorre o mesmo caminho até aquela função que antes tinha voltado de mãos vazias. Desta vez ela acha alguma coisa:
+
+```cpp v8="maglev/maglev-reducer-inl.h:5759,5763,5764,5765,5769,5770,5771" {1,2,4}
+if (ValueNode* property = known_node_aspects().TryFindLoadedProperty(lookup_start_object, name)) {
+  return property;
+}
+if (ValueNode* property = known_node_aspects().TryFindLoadedConstantProperty(lookup_start_object, name)) {
+  return property;
+}
+return {};
+```
+
+É a anotação do passo 9. O acumulador passa a apontar para `n3` e acabou: o segundo `p.x` não deixa nem um nó no grafo.
+
+Por que procurar em duas tabelas? O V8 acompanha se cada campo já foi reatribuído depois da criação do objeto. Enquanto não foi, trata o campo como constante e põe a anotação na segunda tabela, onde ela sobrevive até a chamadas de função. O preço é uma dependência: no dia em que alguém reatribuir `x`, este código é invalidado.
+
+<Sources>
+<Src p="maglev/maglev-reducer-inl.h#L5757-L5773">TryReuseKnownPropertyLoad</Src>
+<Src p="maglev/maglev-reducer-inl.h#L5775-L5815">RecordKnownProperty</Src>
+</Sources>
+
+### O que faz o builder esquecer
+
+A memória do builder é boa, mas ele precisa ser desconfiado. Duas situações o fazem esquecer leituras mutáveis:
+
+- **Uma chamada para uma função desconhecida**, ou qualquer operação que possa escrever em qualquer lugar. `ClearUnstableNodeAspects` apaga todas de uma vez.
+- **Uma escrita numa propriedade de mesmo nome em outro objeto.** Depois de `q.x = 1`, o que se sabia de `p.x` vai embora, porque `q` e `p` podem ser o mesmo objeto. Daria para tentar provar que não são; o Maglev prefere não gastar tempo com isso.
+
+<Sources>
+<Src p="maglev/maglev-known-node-aspects.cc#L663-L677">ClearUnstableNodeAspects</Src>
+</Sources>
+
+## Passo 11: Mul
+
+<Where p="maglev/maglev-graph-builder.cc#L1506" />
+
+Pelo feedback, o `Mul` só viu Smis entrando e saindo. `VisitBinaryOperation` escolhe então a versão inteira:
+
+```cpp v8="maglev/maglev-graph-builder.cc:0,1510,1511,1515,1516" {5}
+// dentro de BuildInt32BinaryOperationNode
+ValueNode* left = LoadRegister(0);        // n3
+ValueNode* right = GetAccumulator();      // n3 também
+using OpNodeT = Int32NodeFor<kOperation>; // Int32MultiplyWithOverflow
+return SetAccumulator(AddNewNode<OpNodeT>({left, right}));
+```
+
+O nó quer dois Int32 e `n3` ainda tem tag, então `AddNewNode` encaixa uma conversão no meio, `n4 = UnsafeSmiUntag(n3)`. É a versão que não confere nada, e pode ser, já que o map garantiu que `x` é Smi. A multiplicação fica `n5 = Int32MultiplyWithOverflow(n4, n4)`.
+
+<Sources>
+<Src p="maglev/maglev-graph-builder.cc#L2075-L2165">VisitBinaryOperation</Src>
+<Src p="maglev/maglev-graph-builder.cc#L1506-L1518">BuildInt32BinaryOperationNode</Src>
+<Src p="maglev/maglev-reducer-inl.h#L3377-L3390">BuildSmiUntag</Src>
+</Sources>
+
+## Passo 12: p.y não precisa de check
+
+<Where p="maglev/maglev-reducer-inl.h#L2721" />
+
+Para `y` não há leitura anotada, e o builder refaz os passos 6 a 9. No `BuildCheckMaps`, porém, a história muda, porque `TryFoldCheckMaps` encontra a anotação que o primeiro check deixou.
+
+```cpp v8="maglev/maglev-reducer-inl.h:2743,2763,2764" {1}
+if (merger.known_maps_are_subset_of_requested_maps() && ...) {
+  return ReduceResult::Done();   // já está provado: nada a emitir
+}
+```
+
+O map que este acesso exige é o mesmo que já foi conferido em `n1`. Não há por que conferir de novo, e só a leitura é emitida: `n6 = LoadTaggedField(n1, posição de y)`. O último `p.y` se resolve como o segundo `p.x`.
+
+<Note>
+Fazendo as contas, quatro acessos viraram um `CheckMaps` e dois `LoadTaggedField`. E em nenhum momento uma fase de otimização passou limpando o grafo, porque os nós repetidos nunca chegaram a existir.
+</Note>
+
+<Sources>
+<Src p="maglev/maglev-reducer-inl.h#L2721-L2765">TryFoldCheckMaps</Src>
+</Sources>

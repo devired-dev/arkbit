@@ -1,0 +1,75 @@
+---
+title: "WebAssembly"
+part: 4
+order: 10
+description: "O outro código que o V8 executa. Os tipos já vêm decididos, e isso muda quase tudo."
+quiz:
+  question: "Por que o código WebAssembly não precisa de feedback de tipos para somar dois números?"
+  options:
+    - text: "Porque o Liftoff descobre os tipos enquanto executa."
+      correct: false
+      why: "Ele não precisa descobrir nada. Os tipos estão escritos no módulo."
+    - text: "Porque os tipos já vêm no binário: `i32.add` sempre soma inteiros de 32 bits."
+      correct: true
+      why: "Sem dúvida sobre o tipo, não há o que apostar nem o que conferir nessa soma."
+    - text: "Porque todo número em WebAssembly é double."
+      correct: false
+      why: "Há i32, i64, f32, f64 e outros, e cada instrução diz qual usa."
+---
+
+## Um formato que já vem mastigado
+
+WebAssembly é o que sai quando você manda um compilador de C++, Rust ou Go mirar no navegador. O formato é binário e já vem com todos os tipos, então boa parte do que o V8 sofre para descobrir em JavaScript aqui está escrito. Uma função que soma dois inteiros fica assim:
+
+```ir
+local.get 0
+local.get 1
+i32.add
+```
+
+Essa instrução só sabe somar inteiros de 32 bits, e o módulo é verificado antes de executar para garantir que ninguém entregue outra coisa a ela. No JavaScript, o V8 só chega a uma certeza parecida depois de observar o programa por um tempo.
+
+## Compilar na primeira chamada
+
+Módulos grandes passam fácil de dezenas de milhares de funções, e compilar todas na carga demoraria. O V8 deixa para depois: a entrada de cada função aponta, no começo, para um trecho que chama `CompileLazy`, e a compilação acontece na primeira vez que alguém a usa.
+
+<Sources>
+<Src p="wasm/module-compiler.cc#L1135-L1217">CompileLazy</Src>
+<Src p="flags/flag-definitions.h#L2278-L2279">wasm_lazy_compilation</Src>
+</Sources>
+
+## Liftoff
+
+A primeira versão do código sai do **Liftoff**, que faz com WebAssembly mais ou menos o que o Sparkplug faz com bytecode: lê as instruções em ordem, uma vez, e vai escrevendo código de máquina. Por dentro é um `switch` enorme, com um `case` por instrução:
+
+```cpp v8="wasm/baseline/liftoff-compiler.cc:3120,3121,3122"
+      case kExprI32Add:
+        return EmitBinOpImm<kI32, kI32>(&LiftoffAssembler::emit_i32_add,
+                                        &LiftoffAssembler::emit_i32_addi);
+```
+
+A nossa soma vira isto, tirando a entrada e a saída da função:
+
+```ir
+lea  ecx, [rax+rdx]       // a soma
+mov  r10, [rsi+0x67]
+sub  [r10], 0x5c          // gasta o orçamento da função
+js   subir_de_tier
+mov  eax, ecx
+```
+
+A conta é só o `lea`. As três linhas seguintes descontam de um orçamento e servem para descobrir se a função está sendo muito usada.
+
+<Sources>
+<Src p="wasm/baseline/liftoff-compiler.cc#L3120-L3122">kExprI32Add no Liftoff</Src>
+</Sources>
+
+## TurboFan, outra vez
+
+Quando esse orçamento acaba, `TriggerTierUp` põe a função na fila do **TurboFan**, o mesmo que compila JavaScript. Ele trabalha em segundo plano, e as chamadas passam a usar a versão nova assim que ela fica pronta.
+
+Repare que faltou um Ignition nessa história. No caminho normal, WebAssembly já roda em código de máquina desde a primeira chamada.
+
+<Sources>
+<Src p="wasm/module-compiler.cc#L1581-L1620">TriggerTierUp</Src>
+</Sources>

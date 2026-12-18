@@ -1,0 +1,51 @@
+---
+title: "JIT e os quatro tiers"
+part: 2
+order: 4
+description: "Por que não compilar o JavaScript antes, e por que o V8 precisa de quatro jeitos de executar a mesma função."
+quiz:
+  question: "O que faz o Maglev compilar mais rápido que o TurboFan?"
+  options:
+    - text: "Ele ignora o feedback e traduz o bytecode diretamente."
+      correct: false
+      why: "Esse é o Sparkplug. O Maglev usa o feedback para especializar o código."
+    - text: "Ele constrói a IR e otimiza numa única passada sobre o bytecode."
+      correct: true
+      why: "O TurboFan constrói o grafo e depois roda muitas passadas sobre ele. O Maglev decide quase tudo durante a construção."
+    - text: "Ele compila antes de o programa começar."
+      correct: false
+      why: "O Maglev é um JIT: só compila funções que já executaram bastante."
+---
+
+## Por que JavaScript precisa de um JIT
+
+Em C, `a + b` com duas variáveis `int` vira uma instrução de soma. O tipo está escrito no código, e o compilador não tem o que adivinhar. Em JavaScript, olhe o que cabe no mesmo `+`:
+
+```js
+function soma(a, b) { return a + b; }
+soma(1, 2);                   // soma de inteiros
+soma(1.5, 2);                 // soma de doubles
+soma("a", "b");               // concatenação de strings
+soma({valueOf(){return 3}}, 1);  // executa código do usuário (valueOf)
+```
+
+Compilando isso com antecedência, cada `+` precisaria estar pronto para tudo: testar os tipos, escolher entre inteiro, double, concatenação e `valueOf`, cuidar do overflow. São dezenas de instruções para um trabalho que, quase sempre, uma resolveria.
+
+O que salva é que programas de verdade são repetitivos. Aquele `+` que aceita qualquer coisa costuma passar a vida inteira somando inteiros. Um JIT se aproveita disso. Primeiro executa do jeito genérico e **anota o que cada operação recebeu**; depois, nas funções que rodam muito (as “quentes”), gera código de máquina só para os casos que viu. Esse código leva junto algumas verificações, e se uma delas falhar a execução volta para a versão genérica. É o deopt, que tem [uma lição só dele](/v8/maglev/especulacao-e-deopt/).
+
+## Os quatro tiers do V8
+
+Otimizar uma função que roda uma vez é perder tempo. Não otimizar uma que roda um milhão de vezes também. O V8 foge da escolha com quatro níveis de execução, os “tiers”: toda função começa no primeiro e vai subindo conforme acumula tempo de execução.
+
+| Tier | O que faz | Compilar | Código |
+| --- | --- | --- | --- |
+| Ignition | Interpretador. Executa o **bytecode** uma instrução por vez e vai anotando o que viu nos slots de **feedback**. | imediato | lento |
+| Sparkplug | Troca cada bytecode pelas instruções de máquina equivalentes, sem analisar nada. Some o custo de decodificar o bytecode. | muito rápido | razoável |
+| Maglev | Otimiza **com pressa**. Usa o feedback para especializar o código, faz inlining e mantém números sem caixa, mas quase não olha a função como um todo. | rápido | bom |
+| TurboFan | Otimiza **com calma**. IR mais elaborada e muitas passadas sobre ela. Gera o melhor código dos quatro e é o que mais demora. | lento | ótimo |
+
+<Diagram id="tiers">
+As setas de cima são as promoções. A tracejada é o deopt, quando o código do Maglev ou do TurboFan erra uma suposição e devolve a execução para o Ignition.
+</Diagram>
+
+O Maglev chegou por último, para tapar um buraco. Havia muita função quente o bastante para merecer otimização e morna demais para pagar o TurboFan. Para caber ali ele precisava compilar rápido, e por isso otimiza enquanto constrói a IR, numa passada só pelo bytecode. Também escolhe bem suas brigas: fica com as otimizações que rendem mais por milissegundo, como chamar direto uma função conhecida, fazer inlining, somar sem caixa e não repetir checks.

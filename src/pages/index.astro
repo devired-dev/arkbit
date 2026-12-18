@@ -1,0 +1,46 @@
+---
+import Base from '../layouts/Base.astro';
+import Infinity from '../components/Infinity.astro';
+import { PROJECTS } from '../data/projects';
+import { V8_COMMIT, getLessons } from '../data/maglev';
+import { getV8Parts } from '../data/v8';
+const total = (await getLessons()).length + (await getV8Parts()).length - 1;
+const start = PROJECTS.findIndex((p) => p.href);
+---
+<Base bare title="arkbit: como as tecnologias funcionam por dentro" description="Aprenda como as tecnologias funcionam por dentro, lendo o código-fonte real passo a passo.">
+  <main id="conteudo" class="home">
+    <Infinity text={PROJECTS[start].names} />
+    <header>
+      <h1>arkbit<i class="caret" aria-hidden="true"></i></h1>
+      <p>O código-fonte do que você usa todo dia, lido com calma, função por função.</p>
+    </header>
+    <ul class="ls">
+      {PROJECTS.map((p, i) => (
+        <li class={i === start ? 'sel' : ''} data-names={p.names}>
+          {p.href
+            ? <a href={p.href}><strong>{p.name}</strong><span>{p.dir}</span><em>{total} lições</em></a>
+            : <div><strong>{p.name}</strong><span>{p.dir}</span><em>em breve</em></div>}
+        </li>
+      ))}
+    </ul>
+  </main>
+  <footer class="status">
+    <span><kbd>↑</kbd><kbd>↓</kbd> seleciona</span><span><kbd>enter</kbd> abre</span>
+    <span class="end">v8 @ {V8_COMMIT.slice(0, 12)}</span>
+  </footer>
+  <script>
+    const rows = [...document.querySelectorAll<HTMLElement>('.ls li')], art = document.querySelector<HTMLElement>('ark-infinity')!;
+    const pick = (i: number) => {
+      rows.forEach((r, k) => r.classList.toggle('sel', k === i));
+      art.dataset.text = rows[i].dataset.names!;
+    };
+    rows.forEach((r, i) => { r.addEventListener('pointerenter', () => pick(i)); r.addEventListener('focusin', () => pick(i)); });
+    addEventListener('keydown', (e) => {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      const at = rows.findIndex((r) => r.classList.contains('sel'));
+      const step = { ArrowDown: 1, j: 1, ArrowUp: -1, k: -1 }[e.key];
+      if (step) { e.preventDefault(); pick((at + step + rows.length) % rows.length); }
+      else if (e.key === 'Enter' && !(e.target as HTMLElement).closest('a, button')) rows[at].querySelector('a')?.click();
+    });
+  </script>
+</Base>

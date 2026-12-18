@@ -1,0 +1,78 @@
+---
+title: "Blocos, frame e Phis"
+part: 3
+order: 11
+description: "As três coisas que o builder carrega enquanto lê o bytecode: o bloco atual, uma tabela de registradores e tudo que já sabe."
+quiz:
+  question: "O que o builder faz ao visitar `Star r2`?"
+  options:
+    - text: "Emite um nó de cópia."
+      correct: false
+      why: "Movimentação de registradores não gera nós."
+    - text: "Cria um Phi para `r2`."
+      correct: false
+      why: "Phis só aparecem em pontos de junção e no início de loops."
+    - text: "Faz `r2` apontar para o mesmo nó do acumulador."
+      correct: true
+      why: "O interpreter frame é só uma tabela de registradores para nós. O `Star` muda uma linha dela."
+---
+
+## Basic blocks e fluxo de controle
+
+Um **basic block** é um trecho sem desvios: se o primeiro nó executa, todos executam, e ninguém entra pelo meio. Um `BasicBlock` do Maglev é feito de:
+
+- uma lista de **Phis** no início, quando é um bloco de junção ou de loop;
+- os nós comuns, em ordem (`nodes_`);
+- um `ControlNode` no fim, e só um. Pode ser um `Jump`, um `Branch...` para um de dois blocos, ou um `Return` / `Deopt`, que encerram a função.
+
+Ligando os blocos pelos ControlNodes se chega ao **CFG**. O desta função:
+
+```js
+function f(x) { let y; if (x) y = 1; else y = 2; return y; }
+```
+
+<Diagram id="cfg">
+CFG de `f`. Em azul, por onde a execução passa. Em roxo, de onde vêm os valores: o Phi do bloco 3 recebe uma constante de cada lado.
+</Diagram>
+
+Seria natural achar que um `CheckMaps` também divide o bloco, já que ele pode desviar para o deopt. Não divide. Esse desvio fica anotado na deopt info do próprio nó e só vira um salto no código de máquina, sem aparecer no CFG, e assim um bloco pode ter vários checks. O ControlNode `Deopt` fica reservado para quando o deopt é certo (um `DoneWithAbort`), e aí sim o bloco termina.
+
+<Sources>
+<Src p="maglev/maglev-basic-block.h#L25">class BasicBlock</Src>
+<Src p="maglev/maglev-ir.h#L11949">Jump</Src>
+<Src p="maglev/maglev-ir.h#L12046-L12070">Return / Deopt</Src>
+<Src p="maglev/maglev-ir.h#L12300">BranchIfToBooleanTrue</Src>
+</Sources>
+
+## Interpreter frame e Phis
+
+Enquanto lê o bytecode, o builder mantém uma tabela que diz, para cada registrador do Ignition e para o acumulador, qual `ValueNode*` está lá naquele momento. É o **`InterpreterFrameState`**. Com ela, instruções que só movem valores não custam nada. `Star r2` não gera nó: o builder faz a linha de `r2` apontar para o nó do acumulador e segue.
+
+A coisa complica onde mais de um caminho chega, como no fim de um `if`, no início de um loop ou num handler de exceção. Nesses offsets há um **`MergePointInterpreterFrameState`**. A cada caminho que chega, o builder compara a tabela que traz com a que está guardada ali. Onde as duas discordam ele cria um `Phi`, com um input por predecessor, e dali em diante o registrador passa a ser o Phi.
+
+Loops têm um problema extra: no começo do corpo, o builder ainda não leu o fim dele e não sabe o que vai voltar de lá. Uma pré-análise do bytecode diz quais registradores o corpo altera. Para esses ele já cria o Phi, com um input em branco, que é preenchido quando o `JumpLoop` aparece.
+
+Para ver essa tabela mudando linha a linha, abra o [simulador](/v8/maglev/simulador/).
+
+<Sources>
+<Src p="maglev/maglev-interpreter-frame-state.h#L35">InterpreterFrameState</Src>
+<Src p="maglev/maglev-interpreter-frame-state.h#L283">MergePointInterpreterFrameState</Src>
+<Src p="maglev/maglev-ir.h#L10530">class Phi</Src>
+</Sources>
+
+## O caderno de anotações
+
+A outra metade da memória do builder é o **`KnownNodeAspects`**. Ele guarda um `NodeInfo` por nó, com o que já se provou sobre aquele valor até este ponto do programa:
+
+- o **tipo** (`NodeType`): Smi, Number, String, JSReceiver, “não é null nem undefined” e outros;
+- os **maps possíveis**. Depois de um `CheckMaps(obj, {M1})`, só resta M1;
+- **propriedades já lidas**. Se `obj.length` foi lido e nenhum nó com `CanWrite` veio depois, quem pedir de novo recebe o nó da primeira leitura.
+
+É isso que poupa trabalho repetido: o segundo `CheckMaps` no mesmo objeto, sem escrita no meio, nem chega a ser emitido. Quando caminhos se juntam, sobrevive apenas o que todos eles sabiam.
+
+No [estudo de caso](/v8/maglev/primeiro-acesso/), é graças a esse caderno que `p.x * p.x` lê a memória uma vez e confere o map uma vez.
+
+<Sources>
+<Src p="maglev/maglev-known-node-aspects.h#L63">class NodeInfo</Src>
+<Src p="maglev/maglev-known-node-aspects.h#L367">class KnownNodeAspects</Src>
+</Sources>

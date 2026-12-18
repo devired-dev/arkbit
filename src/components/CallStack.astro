@@ -1,0 +1,29 @@
+---
+import { v8Url } from '../data/maglev';
+const B = 'maglev/maglev-graph-builder.cc#L';
+const frames: [string, string?][] = [
+  ['MaglevGraphBuilder::BuildLoadField', B + '4205'],
+  ['MaglevGraphBuilder::TryBuildPropertyLoad', B + '4513'],
+  ['MaglevGraphBuilder::TryBuildPropertyAccess', B + '4659'],
+  ['MaglevGraphBuilder::TryBuildNamedAccess', B + '4682'],
+  ['MaglevGraphBuilder::TryBuildLoadNamedProperty', B + '6463'],
+  ['MaglevGraphBuilder::VisitGetNamedProperty', B + '6509'],
+  ['MaglevGraphBuilder::VisitSingleBytecode', B + '17560'],
+  ['MaglevGraphBuilder::BuildBody', B + '17100'],
+  ['MaglevGraphBuilder::Build', B + '16815'],
+  ['MaglevCompiler::Compile', 'maglev/maglev-compiler.cc#L90'],
+  ['MaglevCompilationJob::ExecuteJobImpl', 'maglev/maglev-concurrent-dispatcher.cc#L147'],
+  ['CompilationJob::ExecuteJob'],
+  ['CompileMaglev', 'codegen/compiler.cc#L1237'],
+  ['GetOrCompileOptimized', 'codegen/compiler.cc#L1317'],
+  ['Compiler::CompileOptimized', 'codegen/compiler.cc#L3491'],
+  ['CompileOptimized', 'runtime/runtime-compiler.cc#L319'],
+  ['Runtime_OptimizeMaglevEager', 'runtime/runtime-compiler.cc#L381'],
+  ['… builtin de tiering, chamada de norma2()'],
+];
+---
+<ol class="stack" start="0">
+  {frames.map(([name, p], i) => (
+    <li class:list={[i === 0 && 'new']}><span>#{i}</span>{p ? <a href={v8Url(p)} target="_blank" rel="noopener">{name}</a> : <b>{name}</b>}{i === 0 && <small>aqui p.x vira uma leitura</small>}</li>
+  ))}
+</ol>

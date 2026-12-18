@@ -1,0 +1,10 @@
+---
+import Lesson from '../../../layouts/Lesson.astro';
+import { PARTS, getLessons, type Lesson as LessonData } from '../../../data/maglev';
+export async function getStaticPaths() {
+  return (await getLessons()).map((lesson) => ({ params: { lesson: lesson.slug }, props: { lesson } }));
+}
+interface Props { lesson: LessonData }
+const { lesson } = Astro.props;
+---
+<Lesson lesson={lesson} area="Maglev" up={{ label: PARTS[lesson.part - 1].title, href: '/v8/maglev/' }} crumbs={[{ label: 'v8', href: '/v8/' }, { label: 'maglev', href: '/v8/maglev/' }, { label: lesson.title }]} />

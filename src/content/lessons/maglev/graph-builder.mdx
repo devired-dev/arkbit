@@ -1,0 +1,77 @@
+---
+title: "O graph builder"
+part: 3
+order: 12
+description: "Mais de 17 mil linhas de C++ em torno de um laço. Como ele decide o que emitir, e o que vem depois."
+quiz:
+  question: "Uma redução já emitiu um nó e descobre que não consegue terminar. Ela pode retornar Fail?"
+  options:
+    - text: "Sim, e o nó emitido é removido do bloco."
+      correct: false
+      why: "Nós emitidos não são removidos por quem chamou."
+    - text: "Não. Fail só é permitido antes de emitir qualquer nó."
+      correct: true
+      why: "Por isso as funções `TryReduceX` fazem todas as verificações primeiro e só depois emitem."
+    - text: "Sim, desde que o nó não tenha efeito colateral."
+      correct: false
+      why: "A regra não abre essa exceção: Fail significa que nada foi emitido."
+---
+
+## O graph builder
+
+O arquivo `maglev-graph-builder.cc` tem mais de 17 mil linhas, e é nele que mora a classe `MaglevGraphBuilder`. O tamanho engana, porque o algoritmo é curto:
+
+1. Uma pré-análise acha os offsets em que começam loops e os que recebem saltos. É ali que haverá merge points.
+2. Um laço lê o bytecode do início ao fim, **uma vez só**.
+3. Cada bytecode tem seu `Visit<Bytecode>()`, que pega os nós dos registradores no frame, emite o que precisar com `AddNewNode` e escreve o resultado de volta no frame.
+4. Se o bytecode encerra um bloco (salto, branch, return), entra o ControlNode e começa o bloco seguinte.
+
+O TurboFan monta primeiro um grafo genérico e depois passa dezenas de *reducers* por cima. O Maglev não espera. Ao visitar um acesso a propriedade, tenta na hora produzir algo melhor que uma busca genérica. Sai mais rápido, ao custo de decidir sem conhecer o que ainda não leu. O [estudo de caso](/v8/maglev/primeiro-acesso/) inteiro se passa dentro desse laço.
+
+Até o **inlining** é feito assim. Para colocar uma função dentro de outra, o builder cria um segundo `MaglevGraphBuilder` para o bytecode dela, escrevendo no mesmo grafo, com os parâmetros já ligados aos nós dos argumentos.
+
+## Tentar, e avisar se não deu
+
+Trocar uma operação genérica por nós mais específicos se chama **redução**, e o builder tem muitas funções `TryReduceX` para isso, cada uma cuidando de um caso. Elas são tentadas em fila, a mais exigente primeiro:
+
+```cpp
+RETURN_IF_DONE(TentativaEspecifica1(...));   // se reduziu, retorna; se não, continua
+RETURN_IF_DONE(TentativaEspecifica2(...));
+return BuscaGenerica(...);                   // sempre funciona
+```
+
+O que amarra a fila é o valor de retorno, um `ReduceResult` (ou `MaybeReduceResult`, se a função puder falhar):
+
+- **Fail** (`return {}`): não deu, e **nenhum nó foi emitido**. Quem chamou tenta a próxima.
+- **Done**: os nós foram emitidos. Se a operação produz um valor, ele vem junto, como um `ValueNode*`.
+- **DoneWithAbort**: foi emitido um deopt incondicional, e o resto do bloco nunca vai executar. Esse aviso sobe de função em função até o laço principal, que marca esse resto como morto.
+
+| Macro | O que faz com o resultado de `x` |
+| --- | --- |
+| `RETURN_IF_DONE(x)` | retorna em Done e em DoneWithAbort. Com Fail, continua. |
+| `RETURN_IF_ABORT(x)` | só retorna em DoneWithAbort. Usada com nós sem valor. |
+| `GET_VALUE_OR_ABORT(v, x)` | igual à anterior, mas guarda o `ValueNode*` em `v`. |
+| `PROCESS_AND_RETURN_IF_DONE(x, f)` | em Done, chama `f(valor)` (por exemplo, `SetAccumulator`) e retorna. |
+
+<Note>
+Quem escreve uma redução precisa tomar cuidado com uma coisa: depois de emitir o primeiro nó, não dá mais para retornar Fail, porque ninguém vai remover o que foi emitido. Por isso essas funções costumam ter todas as verificações no começo, quando `{}` ainda é permitido, e a emissão no fim.
+</Note>
+
+<Sources>
+<Src p="maglev/maglev-graph-builder.cc#L6463-L6495">exemplo: TryBuildLoadNamedProperty</Src>
+</Sources>
+
+## Depois do grafo
+
+Daqui em diante o grafo só é lapidado. `MaglevCompiler::Compile` passa pelos blocos algumas vezes, sempre em ordem:
+
+- **Truncation / PhiUntagging:** procuram formatos melhores para os valores. Um Phi que só recebe Int32, por exemplo, pode ser Int32 também, sem tag.
+- **DeadCodeMarking:** marca para remoção o que ninguém usa e não tem efeito colateral.
+- **NodeProcessing:** numera os nós e calcula até quando cada valor precisa existir.
+- **RegisterAllocation:** distribui os valores entre registradores e pilha, com as movimentações que isso exigir (os Phis são um caso).
+- **CodeGeneration:** chama o `GenerateCode` de cada nó. O do `CheckMaps` escreve uma carga do map, uma comparação e um salto para o deopt exit.
+- **CommittingDependencies:** confere se tudo com que o código contava ainda vale.
+
+<Sources>
+<Src p="maglev/maglev-compiler.cc#L90">MaglevCompiler::Compile</Src>
+</Sources>

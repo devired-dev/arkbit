@@ -1,0 +1,38 @@
+---
+title: "Maps e elements kinds"
+part: 2
+order: 7
+description: "Todo objeto carrega a própria planta. Nos arrays, ela também diz o que tem dentro."
+quiz:
+  question: "Com `const arr = [1, 2]`, qual operação mantém o mesmo map?"
+  options:
+    - text: "`arr[0] = 1.5`"
+      correct: false
+      why: "1.5 não é Smi. O array passa para PACKED_DOUBLE e o map troca."
+    - text: "`arr.push(3)`"
+      correct: true
+      why: "3 é Smi e não cria buraco. Só o length muda, e por isso ele precisa de um check próprio."
+    - text: "`delete arr[0]`"
+      correct: false
+      why: "A posição vira um buraco, então o array passa para HOLEY_SMI e o map troca."
+---
+
+## Maps e elements kinds
+
+A primeira palavra de todo objeto no heap do V8 é um ponteiro para um **map** (em outros lugares você vai ler hidden class). Ele descreve o layout: que propriedades existem, em que offset está cada uma, qual é o protótipo, que tipo de objeto é aquele. Objetos criados pela mesma sequência de operações dividem o mesmo map. Daí vem o truque de que o `CheckMaps` vive: comparando um ponteiro, sabe-se o layout inteiro.
+
+Em arrays o map guarda mais uma coisa, o **elements kind**, que diz como os elementos estão armazenados:
+
+<Diagram id="kinds">
+As transições só andam no sentido das setas. Um array que virou `PACKED_ELEMENTS` não volta a ser de Smis, mesmo que você apague tudo que não é número. Os três da linha de cima não têm buracos.
+</Diagram>
+
+- `PACKED_SMI_ELEMENTS`: só Smis, sem buracos. `[1, 2, 3]`.
+- `PACKED_DOUBLE_ELEMENTS`: doubles guardados crus num `FixedDoubleArray`. `[1.5, 2]`.
+- `PACKED_ELEMENTS`: qualquer coisa. `[1, "a", {}]`.
+- `HOLEY_*`: as três variantes acima, com posições faltando. `[1, , 3]`.
+- `DICTIONARY_ELEMENTS`: uma tabela hash, para arrays muito esparsos.
+
+Mudar de elements kind **troca o map**. O que não troca: escrever um valor que cabe no kind atual (`arr[0] = 10` num PACKED\_SMI) e mudar o tamanho com `push`, `pop` ou encurtando o array. Aumentar o `length` na mão (`arr.length = 4`) já troca, porque as posições novas nascem como buracos e o array vira HOLEY. Repare no que sobra disso: o map não diz nada sobre o tamanho, e por isso cada acesso por índice ainda precisa do seu check de limites.
+
+Outra coisa que costuma surpreender é que os elementos moram fora do JSArray, num `FixedArray` à parte chamado **backing store**. O array só tem um campo `elements` apontando para ele, e quando falta espaço o V8 aloca um maior e troca o ponteiro. Ler `arr[i]` são, portanto, duas leituras: primeiro `elements`, depois o elemento.

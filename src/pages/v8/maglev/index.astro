@@ -1,0 +1,26 @@
+---
+import Base from '../../../layouts/Base.astro';
+import { PARTS, V8_COMMIT, getLessons } from '../../../data/maglev';
+import { inline } from '../../../lib/inline';
+const lessons = await getLessons();
+---
+<Base title="Maglev por dentro | arkbit" description="Trilha sobre o Maglev, o compilador otimizador rápido do V8: de fundamentos de compiladores até uma otimização real." crumbs={[{ label: 'v8', href: '/v8/' }, { label: 'maglev' }]}>
+  <main id="conteudo" class="overview">
+    <header class="overview-head">
+      <h1>Maglev por dentro</h1>
+      <p>Você só precisa saber JavaScript. Começamos pelo que é um compilador e terminamos dentro do C++ do V8, que vai sendo explicado no caminho.</p>
+      <p><a class="button" href={lessons[0].href} data-continue>Começar a trilha</a></p>
+      <p class="fine"><span data-done-count={lessons.length}>{lessons.length} lições</span>, cerca de {Math.round(lessons.reduce((s, l) => s + l.minutes, 0) / 5) * 5} minutos de leitura. Código do V8 no commit <a href={`https://github.com/v8/v8/commit/${V8_COMMIT}`} target="_blank" rel="noopener">{V8_COMMIT.slice(0, 12)}</a>.</p>
+    </header>
+    <div class="part-grid">{PARTS.map((part, i) => (
+      <section class="part">
+        <div><h2>{part.title}</h2><p>{part.text}</p></div>
+        <ol>
+          {lessons.filter((l) => l.part === i + 1).map((l) => (
+            <li data-lesson={l.slug}><a href={l.href}><strong>{l.title}<span class="sr done-label" hidden> (concluída)</span></strong><span set:html={inline(l.description)} /><small>{l.minutes} min</small></a></li>
+          ))}
+        </ol>
+      </section>
+    ))}</div>
+  </main>
+</Base>

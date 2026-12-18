@@ -1,0 +1,38 @@
+---
+import { Code } from 'astro:components';
+import { SOURCE, TRACE } from '../data/trace';
+import { ir, tree, theme } from '../lib/code-theme.mjs';
+const langs: any = { ir, tree };
+---
+<ark-trace class="trace">
+  <p class="trace-src"><code>{SOURCE}</code></p>
+  <div class="trace-tabs" role="tablist" aria-label="Etapas do V8">
+    {TRACE.map((s, i) => <button type="button" role="tab" id={`t-${i}`} aria-controls={`p-${i}`} aria-selected={i === 0 ? 'true' : 'false'} tabindex={i ? -1 : 0}><strong>{s.name}</strong><span>{s.size}</span></button>)}
+  </div>
+  {TRACE.map((s, i) => (
+    <div class="trace-panel" role="tabpanel" id={`p-${i}`} aria-labelledby={`t-${i}`} hidden={i > 0}>
+      <Code code={s.code} lang={langs[s.lang]} theme={theme as any} />
+      <div><p>{s.text}</p><a class="button" href={s.href}>Abrir {s.name}</a></div>
+    </div>
+  ))}
+</ark-trace>
+<script>
+  customElements.define('ark-trace', class extends HTMLElement {
+    connectedCallback() {
+      const tabs = [...this.querySelectorAll<HTMLButtonElement>('[role=tab]')], panels = [...this.querySelectorAll<HTMLElement>('[role=tabpanel]')];
+      const show = (i: number) => {
+        tabs.forEach((t, k) => { t.setAttribute('aria-selected', String(k === i)); t.tabIndex = k === i ? 0 : -1; });
+        panels.forEach((p, k) => { p.hidden = k !== i; });
+      };
+      tabs.forEach((t, i) => {
+        t.addEventListener('click', () => show(i));
+        t.addEventListener('keydown', (e) => {
+          const d = { ArrowRight: 1, ArrowLeft: -1 }[e.key];
+          if (!d) return;
+          const k = (i + d + tabs.length) % tabs.length;
+          show(k); tabs[k].focus();
+        });
+      });
+    }
+  });
+</script>

@@ -1,0 +1,98 @@
+---
+title: "Nós e valores"
+part: 3
+order: 9
+description: "O que tem dentro do grafo: os tipos de nó, as ligações entre eles e os formatos que um valor pode assumir."
+quiz:
+  question: "Por que `CheckMaps` não é um `ValueNode`?"
+  options:
+    - text: "Porque ele não recebe nenhum input."
+      correct: false
+      why: "Ele recebe um input: o objeto verificado."
+    - text: "Porque ele só verifica, sem produzir um valor."
+      correct: true
+      why: "Nenhum outro nó usa o resultado dele. Se a verificação falha, o código deopta."
+    - text: "Porque ele encerra o basic block."
+      correct: false
+      why: "Quem encerra o bloco é o ControlNode. Um bloco pode conter vários checks."
+---
+
+## O Graph e a Zone
+
+Tudo que uma compilação produz fica pendurado na classe `Graph`:
+
+- os **basic blocks** (`blocks_`), na ordem em que o código vai sair;
+- as **constantes**, sem repetição: `smi_constants_`, `int32_constants_`, `heap_constants_` e outras. Peça `GetConstant(obj)` duas vezes e recebe o mesmo nó. Elas não pertencem a bloco nenhum, e o código de cada uma é gerado onde alguém precisar dela;
+- os nós dos **parâmetros** (`InitialValue`), além de dados de inlining e de alocações.
+
+Nada disso passa por `malloc`. Nós, blocos e listas são alocados numa **Zone**, uma região em que alocar é só empurrar um ponteiro para a frente e que some inteira quando a compilação acaba. Explica por que o código do Maglev tem `zone()->New<...>` por todo lado e quase nenhum `delete`.
+
+<Sources>
+<Src p="maglev/maglev-graph.h#L57-L90">maglev-graph.h: class Graph</Src>
+</Sources>
+
+## Nós: a hierarquia
+
+Todo nó descende de `NodeBase`, e a família se divide assim:
+
+```tree
+NodeBase                       opcode, inputs, id, properties
+├── Node                       nó comum, dentro da lista de um bloco
+│   ├── ValueNode              produz um valor: Int32Add, LoadTaggedField, Call, Phi, Constant...
+│   └── (nós sem valor)        não produzem valor: CheckMaps, StoreTaggedField...
+└── ControlNode                o último nó de cada bloco; decide qual bloco executa depois
+    ├── UnconditionalControlNode   Jump, JumpLoop
+    ├── ConditionalControlNode     BranchIfToBooleanTrue, BranchIfInt32Compare...
+    └── TerminalControlNode        Return, Deopt, Abort
+```
+
+Se for guardar uma coisa dessa árvore, guarde que `CheckMaps` está no ramo dos que não produzem valor. Ele confere e, se for o caso, deopta; nenhum nó usa o “resultado” dele. É por isso que no código você encontra `RETURN_IF_ABORT(BuildCheckMaps(...))`, enquanto `BuildLoadField`, que devolve um valor, aparece dentro de um `GET_VALUE_OR_ABORT`.
+
+Os tipos são declarados em listas de macros (`VALUE_NODE_LIST`, `NON_VALUE_NODE_LIST`, `CONTROL_NODE_LIST`), e delas saem o enum `Opcode` e os `switch` que percorrem o grafo. Quem cria um nó novo começa por acrescentá-lo a uma dessas listas.
+
+<Sources>
+<Src p="maglev/maglev-ir.h#L2080">class NodeBase</Src>
+<Src p="maglev/maglev-ir.h#L2666">class ValueNode</Src>
+<Src p="maglev/maglev-ir.h#L11826-L11890">ControlNode e subclasses</Src>
+<Src p="maglev/maglev-ir.h#L283">VALUE\_NODE\_LIST</Src>
+<Src p="maglev/maglev-ir.h#L444">NON\_VALUE\_NODE\_LIST</Src>
+<Src p="maglev/maglev-ir.h#L7131-L7162">class CheckMaps</Src>
+</Sources>
+
+## Inputs, uses e SSA no Maglev
+
+As arestas do grafo são ponteiros comuns. Cada nó guarda os seus **inputs** (classe `Input`), que apontam para os nós de quem ele consome valores. Um `Int32AddWithOverflow` tem dois; um `CheckMaps` tem um, o objeto conferido. Ou seja, quem conhece a ligação é o consumidor.
+
+Do outro lado, o `ValueNode` só sabe quantos o usam (`use_count()`). Quando esse número é zero e o nó não tem efeito colateral, a fase de código morto o remove. Isso dá certa liberdade às reduções, que podem emitir um nó que talvez ninguém use sem piorar o código final.
+
+O grafo é SSA, então cada `ValueNode` é definido uma vez só. Os Phis ficam no começo dos blocos em que caminhos se juntam e no começo dos loops.
+
+<Diagram id="acessos">
+Os nós de `p.x * p.x + p.y * p.y`, com setas de quem produz para quem consome. Do `CheckMaps` não sai nenhuma.
+</Diagram>
+
+<Sources>
+<Src p="maglev/maglev-ir.h#L1448">class Input</Src>
+<Src p="maglev/maglev-ir.h#L2681-L2690">use\_count / add\_use</Src>
+</Sources>
+
+## Representações de valor
+
+Para o Ignition, todo valor é **tagged**: uma palavra que ou é um Smi (um inteiro guardado ali mesmo, marcado pelo bit menos significativo) ou é um ponteiro para o heap. Um `1.5` não cabe nesse esquema e vira um objeto `HeapNumber`. Ter um formato só simplifica muita coisa, mas faz cada conta começar testando e tirando a tag.
+
+O Maglev pode escolher. Cada `ValueNode` tem uma **ValueRepresentation**, o formato que o valor assume no registrador:
+
+| Representação | Formato |
+| --- | --- |
+| `kTagged` | valor JS comum, Smi ou ponteiro. Argumentos de chamada e campos de objeto vêm assim. |
+| `kInt32` / `kUint32` | inteiro de 32 bits sem tag. Somar é um `add`. |
+| `kFloat64` | double IEEE-754 sem caixa, num registrador de ponto flutuante. |
+| `kHoleyFloat64` | double que pode conter o padrão de bits que representa um buraco num array HOLEY\_DOUBLE. |
+| `kIntPtr` / `kRawPtr` | inteiro do tamanho de ponteiro e ponteiro cru, usados internamente. |
+
+Os nós declaram que formato esperam em cada input, e quando o valor disponível está em outro o builder encaixa uma conversão. Um exemplo do [estudo de caso](/v8/maglev/primeiro-acesso/): o campo `x` chega como Smi, com tag, e a multiplicação quer um Int32. Entra no meio um `UnsafeSmiUntag`. O “unsafe” assusta, mas só quer dizer que ele tira a tag sem conferir, porque já se sabe que ali há um Smi.
+
+<Sources>
+<Src p="maglev/maglev-ir.h#L955-L964">enum class ValueRepresentation</Src>
+<Src p="maglev/maglev-reducer-inl.h#L3377-L3390">BuildSmiUntag</Src>
+</Sources>

@@ -1,0 +1,51 @@
+---
+title: "Otimizações e back end"
+part: 1
+order: 3
+description: "Seis truques antigos que o Maglev também usa, e como a IR vai parar nos registradores da CPU."
+quiz:
+  question: "Qual é o principal ganho de fazer inlining de uma função?"
+  options:
+    - text: "O corpo passa a ser otimizado com o que se sabe sobre quem chama."
+      correct: true
+      why: "Eliminar o custo da chamada ajuda, mas saber, por exemplo, que os argumentos são Smis abre caminho para outras otimizações."
+    - text: "O código de máquina fica menor."
+      correct: false
+      why: "Em geral fica maior, porque o corpo é copiado para cada ponto de chamada."
+    - text: "A função deixa de precisar de registradores."
+      correct: false
+      why: "Os valores do corpo continuam precisando de registradores, agora na função que recebeu a cópia."
+---
+
+## Otimizações clássicas
+
+Compiladores fazem essas coisas há décadas, e o Maglev herdou várias. Vale conhecer pelo nome, porque o código do V8 usa os nomes sem explicar:
+
+<Terms>
+<Term name="Constant folding">
+Fazer a conta na hora de compilar quando os números já são conhecidos. `2 * 3` vira `6`. O Maglev também faz isso ao ler um `const` de um contexto que ele conhece.
+</Term>
+<Term name="Dead code elimination">
+Jogar fora operações que ninguém usa e que não têm efeito colateral. No Maglev é a fase DeadCodeMarking, que olha quantos usos cada nó tem.
+</Term>
+<Term name="Subexpressão comum (CSE)">
+Calcular uma vez e reaproveitar quando a mesma operação pura aparece de novo com os mesmos inputs. No [estudo de caso](/v8/maglev/primeiro-acesso/) você vai ver o Maglev fazer isso com leituras de propriedades.
+</Term>
+<Term name="Inlining">
+Trocar a chamada pelo corpo da função chamada. Economiza a chamada em si, mas o que paga a conta é poder otimizar o corpo sabendo quem chamou e com que argumentos (Smis, por exemplo).
+</Term>
+<Term name="Especialização">
+Gerar código que só serve para alguns casos, como “os dois operandos são Smis”, e proteger a entrada com uma verificação. Todo JIT de linguagem dinâmica vive disso.
+</Term>
+<Term name="Eliminação de checks">
+Não conferir de novo o que já foi conferido, enquanto nada puder ter mudado. No Maglev quem se lembra disso são os known node aspects.
+</Term>
+</Terms>
+
+## Back end: registradores e código de máquina
+
+Um x64 tem 16 registradores de uso geral. A IR de uma função grande pode ter centenas de valores vivos ao mesmo tempo. Alguém precisa decidir quem fica onde e quando, e esse alguém é a **alocação de registradores**. Quando não cabe todo mundo, parte dos valores vai passar um tempo na pilha e é recarregada depois, o que se chama *spill*.
+
+A decisão se apoia no **tempo de vida** de cada valor, que vai do nó que o produz até o último que o usa. Se duas vidas não se cruzam, os dois valores podem dividir o mesmo registrador. O alocador do Maglev é linear: passa pelos nós em ordem e decide ali mesmo. Dá para fazer melhor gastando mais tempo, e gastar mais tempo é trabalho do TurboFan.
+
+Depois disso, cada nó escreve as próprias instruções. Um `Int32AddWithOverflow`, por exemplo, escreve um `add` e, logo em seguida, um salto para o código de deopt caso a conta estoure. Os bytes vão para uma região de memória executável, e o V8 passa a usá-los quando a função JS é chamada.

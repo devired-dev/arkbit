@@ -1,0 +1,50 @@
+---
+title: "Quando aparece outra forma"
+part: 4
+order: 19
+description: "O que muda quando os objetos deixam de ser todos iguais, e a pilha de chamadas inteira até aqui."
+quiz:
+  question: "Qual mudança ajuda `norma2` a continuar rápida?"
+  options:
+    - text: "Criar os objetos sempre com os mesmos campos, na mesma ordem."
+      correct: true
+      why: "Todos terão o mesmo map, e um único check cobre todos os acessos."
+    - text: "Guardar `p.x` numa variável antes de multiplicar."
+      correct: false
+      why: "Aqui não faz diferença: o Maglev já lê `x` uma vez só."
+    - text: "Trocar a classe por objetos literais."
+      correct: false
+      why: "Literais também funcionam bem. O que atrapalha é misturar formas diferentes na mesma função."
+---
+
+## Passo 15: A segunda compilação
+
+Um dia alguém chama `norma2` com um objeto de outro layout. O `CheckMaps` falha, a execução volta ao Ignition, e o interpretador anota o segundo map no slot `[2]`, que deixa de ser monomórfico.
+
+A função continua sendo chamada, esquenta de novo, e desta vez `TryBuildNamedAccess` recebe dois maps. O que ele faz depende de onde o `x` está em cada um:
+
+- **Na mesma posição.** Os dois casos viram um só. O `CheckMaps` passa a aceitar qualquer um dos maps e a leitura continua única, ao preço de uma comparação a mais. É o que acontece com um `Ponto` que ganhou um `z` depois de `x` e `y`.
+- **Em posições diferentes.** `TryBuildPolymorphicPropertyAccess` faz um caminho para cada layout e junta os resultados num Phi.
+
+Passando de quatro maps, o slot vira megamórfico e o Maglev não tem mais uma lista para trabalhar. O acesso fica genérico, com uma busca em cache a cada execução.
+
+<Sources>
+<Src p="maglev/maglev-graph-builder.cc#L5906">TryBuildPolymorphicPropertyAccess</Src>
+<Src p="compiler/access-info.cc#L324">PropertyAccessInfo::Merge</Src>
+</Sources>
+
+## O que levar para o seu código
+
+Depois de tudo isso, os conselhos práticos são até meio sem graça:
+
+- Inicialize os campos no construtor, todos, na mesma ordem.
+- Não pendure campos novos num objeto depois de pronto, se puder evitar.
+- Deixe cada campo com um tipo só. Um `x` que vale `3` num objeto e `1.5` em outro muda a representação do campo e invalida o código que contava com ela.
+
+## A pilha completa
+
+Se você parar o gdb em `BuildLoadField` durante o primeiro `p.x`, com compilação síncrona, o `bt` mostra mais ou menos isto, do frame mais recente para o mais antigo. Cada linha leva ao código.
+
+<CallStack />
+
+Na sua máquina alguns frames podem faltar, porque o compilador C++ também faz inlining. E com compilação concorrente a pilha é outra, já que o grafo é construído numa thread de fundo.
