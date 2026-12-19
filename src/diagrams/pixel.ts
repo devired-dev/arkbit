@@ -1,4 +1,4 @@
-export type P = [number, number];
+export type P<T = number> = [T, T];
 
 export const block = (x: number, y: number, w: number, h: number, n = 4) =>
   `M${x + n},${y}H${x + w - n}V${y + n}H${x + w}V${y + h - n}H${x + w - n}V${y + h}H${x + n}V${y + h - n}H${x}V${y + n}H${x + n}Z`;

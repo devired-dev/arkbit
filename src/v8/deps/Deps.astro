@@ -3,65 +3,102 @@ import '~/diagrams/graph.css';
 import '~/diagrams/scene.css';
 import { inline } from '~/lesson/inline';
 import { V8_COMMIT } from '../source.mjs';
-import { PIECES, VIEW, draw, summary } from './map';
-const start = 'maglev';
+import { EDGES, GROUPS, NODES, PIECES, VIEW, usersOf, usesOf, type Link } from './map';
 const tree = `https://github.com/v8/v8/tree/${V8_COMMIT}/src/`;
 const folder = (id: string) => (id === 'turboshaft' ? 'compiler/turboshaft' : id);
+const list = (links: Link[]) => links.map((l) => `${l.id} ${l.n}`).join(', ') || 'nenhuma destas peças';
 ---
 <ark-deps class="scene deps">
-  <div class="deps-pick" role="group" aria-label="Escolha uma peça do V8">{Object.keys(PIECES).map((id) => <button type="button" data-go={id} aria-pressed={id === start ? 'true' : 'false'}>{id}</button>)}</div>
-  <div class="graph-scroll" tabindex="0" role="group" aria-label="Mapa de dependências">
-    <svg viewBox={VIEW} role="img" aria-label={summary(start)} set:html={draw(start)} />
+  <div class="graph-scroll" tabindex="0" role="group" aria-label="Grafo de dependências do V8">
+    <svg viewBox={VIEW}>
+      {EDGES.map((e) => <g class:list={['link', e.rest && 'rest']} data-a={e.a} data-b={e.b} data-go={e.go} data-back={e.back}><path d={e.d} stroke-width={e.width} /><Fragment set:html={e.tips} /></g>)}
+      {NODES.map((n) => (
+        <g class={`piece ${n.group}`} data-piece={n.id} role="button" tabindex="0" aria-pressed="false" aria-label={n.id}>
+          <rect x={n.x - Math.max(n.r, 46)} y={n.y - n.r - 8} width={Math.max(n.r, 46) * 2} height={n.r * 2 + 38} />
+          <path d={n.d} />
+          <text class="px" x={n.x} y={n.y + n.r + 22} text-anchor="middle">{n.id}</text>
+        </g>
+      ))}
+    </svg>
   </div>
-  <div class="deps-notes" aria-live="polite">{Object.entries(PIECES).map(([id, p]) => (
-    <p data-note={id} hidden={id !== start}><span set:html={inline(p.note)} /> <a href={`${tree}${folder(id)}`}>{`src/${folder(id)}`}</a></p>
-  ))}</div>
-  <p class="deps-key">O número é a quantidade de linhas <code>#include</code> de uma pasta para a outra, nos arquivos .h e .cc do V8. Cantos rosa marcam quem depende e também é dependência. Pastas de apoio, como <code>utils</code> e <code>flags</code>, ficaram de fora.</p>
+  <ul class="legend deps-legend">{Object.entries(GROUPS).map(([k, t]) => <li><i class={k}></i>{t}</li>)}<li><i class="mutual"></i>dependência nos dois sentidos, ao clicar</li></ul>
+  <div class="deps-notes" aria-live="polite">
+    <p data-note="">A seta vai de quem depende para a dependência. Clique numa peça para ver todas as ligações dela; por enquanto aparecem só as duas mais fortes de cada uma.</p>
+    {Object.entries(PIECES).map(([id, p]) => (
+      <div data-note={id} hidden>
+        <p><strong>{id}</strong>, {p.sub}. <span set:html={inline(p.note)} /> <a href={`${tree}${folder(id)}`}>{`src/${folder(id)}`}</a></p>
+        <p class="out"><b>Depende de</b> {list(usesOf(id))}</p>
+        <p class="in"><b>Usada por</b> {list(usersOf(id))}</p>
+      </div>
+    ))}
+  </div>
+  <p class="deps-key">Os números são linhas <code>#include</code> de uma pasta para a outra, nos arquivos .h e .cc do V8. Nó maior é peça mais usada. Pastas de apoio, como <code>utils</code> e <code>flags</code>, ficaram de fora.</p>
 </ark-deps>
 <style is:global>
-  .deps-pick { display: flex; flex-wrap: wrap; gap: 6px; margin: 26px 0 28px; }
-  .deps-pick button { padding: 5px 12px; border: 1px solid var(--line-2); border-radius: 2px; background: none; color: var(--text); font-size: 15px; line-height: 1.5; }
-  .deps-pick button:hover { background: var(--raise); color: var(--head); }
-  .deps-pick button[aria-pressed='true'] { background: var(--blue); border-color: var(--blue); color: #fff; }
-  .deps .head { fill: var(--muted); }
-  .deps .flow { color: #2a5bd0; stroke: currentColor; opacity: .62; }
-  .deps .flow:not([fill]) { fill: currentColor; stroke: none; }
-  .deps .flow.in { color: #6fa6ff; opacity: .42; }
-  .deps .flow.lit { opacity: 1; }
-  .deps .piece { cursor: pointer; }
-  .deps .piece .body { fill: #14265a; }
-  .deps .piece:hover .body { fill: var(--blue); }
-  .deps .piece .frame { fill: none; stroke: var(--hit); stroke-width: 3; }
-  .deps .piece .count { fill: #c3d2f4; font-size: 15px; }
-  .deps .core .body { fill: var(--ivory); }
-  .deps .core .px { fill: var(--ink); font-size: 27px; }
-  .deps .core .sub { fill: #24345c; }
-  .deps-notes { min-height: 5em; max-width: 72ch; margin-top: 8px; }
-  .deps-key { max-width: 82ch; margin-top: 10px; color: var(--muted); font-size: 16px; line-height: 1.6; }
-  @media (max-width: 640px) { .deps-notes { min-height: 10em; } }
-  @media (prefers-reduced-motion: no-preference) {
-    .deps .moved .flow, .deps .moved .piece { animation: deps-in .18s steps(3) calc(var(--i) * 28ms) backwards; }
-    @keyframes deps-in { from { opacity: 0; } }
-  }
+  .deps { --front: #6fa6ff; --code: #1c59f5; --run: #c99bff; --store: #eaf2ff; --base: #5fe0b8; margin-top: 26px; }
+  .deps svg { min-width: 860px; }
+  .deps .link { color: #2b4a94; opacity: 0; pointer-events: none; }
+  .deps .link.rest { opacity: .75; }
+  .deps .link > path:first-child { fill: none; stroke: currentColor; }
+  .deps .tip { fill: currentColor; }
+  .deps svg:not(.focus) .tip:not(.main) { display: none; }
+  .deps .piece { cursor: pointer; outline: none; }
+  .deps .piece rect { fill: transparent; }
+  .deps .piece text { font-size: 20px; paint-order: stroke; stroke: var(--bg); stroke-width: 7px; }
+  .deps .front path, .deps i.front { fill: var(--front); background: var(--front); }
+  .deps .code path, .deps i.code { fill: var(--code); background: var(--code); }
+  .deps .run path, .deps i.run { fill: var(--run); background: var(--run); }
+  .deps .store path, .deps i.store { fill: var(--store); background: var(--store); }
+  .deps .base path, .deps i.base { fill: var(--base); background: var(--base); }
+  .deps i.mutual { background: var(--hit); }
+  .deps .piece:is(:hover, :focus-visible) text { fill: var(--accent); }
+  .deps .piece[aria-pressed='true'] text { fill: var(--accent); }
+  .deps svg.focus .link { opacity: 0; }
+  .deps svg.focus .link.out { color: var(--accent); opacity: 1; }
+  .deps svg.focus .link.in { color: #5a6fa8; opacity: .9; }
+  .deps svg.focus .link.both { color: var(--hit); opacity: 1; }
+  .deps svg.focus .piece.far { opacity: .22; }
+  .deps-notes { min-height: 10.5em; max-width: 84ch; margin-top: 22px; }
+  .deps-notes p + p { margin-top: 6px; font-size: 16px; line-height: 1.6; color: var(--muted); }
+  .deps-notes .out b { color: var(--accent); }
+  .deps-notes .in b { color: #8fa3da; }
+  .deps-key { max-width: 84ch; margin-top: 14px; color: var(--muted); font-size: 16px; line-height: 1.6; }
+  @media (max-width: 640px) { .deps-notes { min-height: 22em; } }
+  @media (prefers-reduced-motion: no-preference) { .deps :is(.link, .piece) { transition: opacity .18s steps(3); } }
 </style>
 <script>
-  import { draw, summary } from './map';
   customElements.define('ark-deps', class extends HTMLElement {
+    picked = '';
     connectedCallback() {
-      const svg = this.querySelector('svg')!;
       this.addEventListener('click', (e) => {
-        const id = (e.target as Element).closest<HTMLElement>('[data-go]')?.dataset.go;
-        if (!id) return;
-        svg.innerHTML = draw(id);
-        svg.classList.add('moved');
-        svg.setAttribute('aria-label', summary(id));
-        this.querySelectorAll<HTMLElement>('button[data-go]').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.go === id)));
-        this.querySelectorAll<HTMLElement>('[data-note]').forEach((p) => { p.hidden = p.dataset.note !== id; });
+        const target = e.target as Element, id = target.closest<SVGElement>('[data-piece]')?.dataset.piece;
+        if (id) this.pick(id === this.picked ? '' : id);
+        else if (target.closest('svg')) this.pick('');
       });
-      svg.addEventListener('pointerover', (e) => {
-        const piece = (e.target as Element).closest<SVGElement>('.piece');
-        svg.querySelectorAll<SVGElement>('.flow').forEach((f) => f.classList.toggle('lit', f.dataset.link === piece?.dataset.go));
+      this.addEventListener('keydown', (e) => {
+        const id = (e.target as SVGElement).dataset.piece;
+        if (!id || (e.key !== 'Enter' && e.key !== ' ')) return;
+        e.preventDefault();
+        this.pick(id === this.picked ? '' : id);
       });
+    }
+    pick(id: string) {
+      this.picked = id;
+      const near = new Set([id]);
+      this.querySelector('svg')!.classList.toggle('focus', !!id);
+      this.querySelectorAll<SVGElement>('.link').forEach((l) => {
+        const { a, b, go, back } = l.dataset, mine = a === id || b === id;
+        const uses = Number(a === id ? go : back) > 0, used = Number(a === id ? back : go) > 0;
+        l.classList.toggle('both', mine && uses && used);
+        l.classList.toggle('out', mine && uses && !used);
+        l.classList.toggle('in', mine && used && !uses);
+        if (mine) near.add(a!).add(b!);
+      });
+      this.querySelectorAll<SVGElement>('.piece').forEach((p) => {
+        p.classList.toggle('far', !!id && !near.has(p.dataset.piece!));
+        p.setAttribute('aria-pressed', String(p.dataset.piece === id));
+      });
+      this.querySelectorAll<HTMLElement>('[data-note]').forEach((n) => { n.hidden = n.dataset.note !== id; });
     }
   });
 </script>
