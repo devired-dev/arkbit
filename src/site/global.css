@@ -70,6 +70,7 @@ body:has(.status) .foot { padding-bottom: 70px; }
 .overview-head p { max-width: 62ch; margin-top: 26px; color: var(--head); font-size: clamp(19px, 1.45vw, 22px); line-height: 1.6; }
 .overview-head .fine { max-width: 64ch; margin-top: 14px; color: var(--muted); font-size: 16px; }
 .part-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 1px; border-block: 1px solid var(--line-2); background: var(--line-2); }
+.part-grid > .part:last-child:nth-child(odd) { grid-column: 1 / -1; }
 .part { padding: clamp(28px, 4vw, 64px) var(--gutter) clamp(36px, 4.4vw, 72px); background: var(--bg); }
 .part h2 { font-size: clamp(1.6rem, 2.7vw, 2.7rem); }
 .part > div p { max-width: 42ch; margin: 16px 0 34px; color: var(--muted); font-size: 17.5px; line-height: 1.45; }
