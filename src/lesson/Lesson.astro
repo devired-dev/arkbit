@@ -25,13 +25,14 @@ import InlineCode from './InlineCode.astro';
 import CallStack from '~/v8/maglev/CallStack.astro';
 import WorkLoop from '~/react/work-loop/WorkLoop.astro';
 import KeysLab from '~/react/keys-lab/KeysLab.astro';
+import BorrowLab from '~/rust/borrow-lab/BorrowLab.astro';
 
 interface Props { lesson: Lesson; area: string; up: { label: string; href: string }; crumbs: Crumb[]; neighbors?: { prev?: Step; next?: Step }; end?: { label: string; title: string; href: string } }
 const { lesson, area, up, crumbs, neighbors, end = { label: 'Fim do V8, por enquanto', title: 'Rever as partes', href: url('/v8/') } } = Astro.props;
 const { prev, next } = neighbors ?? await getNeighbors(lesson.href);
 const { Content, headings } = await render(lesson.entry);
 const toc = [...headings.filter((h) => h.depth === 2), { slug: 'confira', text: 'Pergunta' }];
-const components = { a: Link, code: InlineCode, Where, Note, Src, Sources, Terms, Term, Pair, Side, Diagram, Layers, Simulator, DeoptLab, HeapLab, CallStack, WorkLoop, KeysLab };
+const components = { a: Link, code: InlineCode, Where, Note, Src, Sources, Terms, Term, Pair, Side, Diagram, Layers, Simulator, DeoptLab, HeapLab, CallStack, WorkLoop, KeysLab, BorrowLab };
 ---
 <Base title={`${lesson.title} | ${area} | arkbit`} description={lesson.description.replaceAll('`', '')} crumbs={crumbs}>
   <div class="read" slot="progress" data-read></div>
