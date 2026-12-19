@@ -85,4 +85,97 @@ export const JVM_DIAGRAMS: Record<string, GraphSpec | TimelineScene> = {
     { name: 'carrier 2', bars: [{ from: 0, to: 9, t: 'V3', s: 'calcula', k: 'bad' }, { from: 9.3, to: 17, t: 'V5', k: 'ctl' }, { from: 17.3, to: 30, t: 'V1', s: 'trocou de carrier', k: 'hot' }] },
     { name: 'na heap', bars: [{ from: 6, to: 17, t: 'V1', s: 'dormindo', k: 'dim' }, { from: 17.2, to: 20.2, t: 'V3', k: 'dim' }] },
   ] },
+
+  'j-erasure': { w: 960, h: 250, nodes: [
+    { id: 'f', x: 10, y: 20, w: 250, t: 'Caixa<String>', s: 'no seu código', k: 'const' },
+    { id: 'j', x: 355, y: 20, w: 250, t: 'javac', s: 'confere os tipos', k: 'check' },
+    { id: 'c', x: 700, y: 20, w: 250, t: 'Caixa', s: 'guarda um Object', k: 'ctl' },
+    { id: 'u', x: 700, y: 160, w: 250, t: 'checkcast', s: 'em quem chama tira()', k: 'hot' },
+    { id: 'e', x: 355, y: 160, w: 250, t: 'String', s: 'ou ClassCastException', k: 'ok' },
+  ], edges: [...chain('f', 'j', 'c'), ['c', 'u'], ['u', 'e', { side: 'west' }]], flow: [0, 1, 2, 3] },
+
+  'j-resolver': { w: 960, h: 270, nodes: [
+    { id: 'i', x: 10, y: 20, w: 240, t: 'invokestatic', s: 'posição no cache', k: 'hot' },
+    { id: 'q', x: 360, y: 20, w: 240, t: 'já resolvido?', s: 'uma comparação', k: 'check' },
+    { id: 'm', x: 710, y: 20, w: 240, t: 'Lib.dobro', s: 'executa', k: 'ok' },
+    { id: 'c', x: 360, y: 170, w: 240, t: 'acha a classe', s: 'só na primeira vez', k: 'ctl' },
+    { id: 'l', x: 710, y: 170, w: 240, t: 'acha o método', s: 'e anota no cache', k: 'ctl' },
+  ], edges: [['i', 'q', { side: 'right' }], ['q', 'm', { side: 'right', label: 'sim' }], ['q', 'c', { label: 'não', lx: 30 }], ['c', 'l', { side: 'right' }], ['l', 'm', { side: 'back', dy: 0 }]], flow: [0, 1] },
+
+  'j-indy': { w: 960, h: 270, nodes: [
+    { id: 'i', x: 10, y: 20, w: 240, t: 'invokedynamic', s: 'no método dobra', k: 'hot' },
+    { id: 'o', x: 710, y: 20, w: 240, t: 'objeto da lambda', s: 'x -> x * 2', k: 'ok' },
+    { id: 'b', x: 10, y: 170, w: 240, t: 'bootstrap', s: 'LambdaMetafactory', k: 'ctl' },
+    { id: 'c', x: 360, y: 170, w: 240, t: 'classe oculta', s: 'gerada na hora', k: 'ctl' },
+    { id: 'p', x: 710, y: 170, w: 240, t: 'resposta', s: 'fica guardada' },
+  ], edges: [['i', 'o', { side: 'right', label: 'da segunda vez em diante' }], ['i', 'b', { label: 'primeira vez', lx: 70 }], ['b', 'c', { side: 'right' }], ['c', 'p', { side: 'right' }]], flow: [0] },
+
+  'j-unwind': { w: 960, h: 250, nodes: [
+    { id: 'c', x: 10, y: 20, w: 190, t: 'c', s: 'lança o erro', k: 'bad' },
+    { id: 'b', x: 260, y: 20, w: 190, t: 'b', s: 'trata só divisão', k: 'dim' },
+    { id: 'a', x: 510, y: 20, w: 190, t: 'a', s: 'não tem try', k: 'dim' },
+    { id: 'm', x: 760, y: 20, w: 190, t: 'main', s: 'tem um catch', k: 'check' },
+    { id: 'h', x: 760, y: 160, w: 190, t: 'instrução 6', s: 'início do catch', k: 'ok' },
+  ], edges: [...chain('c', 'b', 'a', 'm'), ['m', 'h', { label: 'continua', lx: 54 }]], flow: [0, 1, 2, 3] },
+
+  'j-c1': { w: 960, h: 250, nodes: [
+    { id: 'b', x: 10, y: 20, w: 240, t: 'bytecode', s: 'uma pilha', k: 'const' },
+    { id: 'h', x: 360, y: 20, w: 240, t: 'HIR', s: 'blocos e operações', k: 'hot' },
+    { id: 'o', x: 710, y: 20, w: 240, t: 'melhorias', s: 'poucas e rápidas' },
+    { id: 'l', x: 710, y: 160, w: 240, t: 'LIR', s: 'quase código da CPU', k: 'hot' },
+    { id: 'r', x: 360, y: 160, w: 240, t: 'registradores', s: 'linear scan', k: 'ctl' },
+    { id: 'm', x: 10, y: 160, w: 240, t: 'código', s: 'pronto para rodar', k: 'ok' },
+  ], edges: [...chain('b', 'h', 'o'), ['o', 'l'], ['l', 'r', { side: 'west' }], ['r', 'm', { side: 'west' }]], flow: [0, 1, 2, 3, 4] },
+
+  'j-intervalos': { end: 24, tracks: [
+    { name: 'registrador 1', bars: [{ from: 0, to: 7, t: 'a', k: 'hot' }, { from: 7.3, to: 15, t: 'c', k: 'ctl' }, { from: 15.3, to: 24, t: 'a', s: 'de volta', k: 'hot' }] },
+    { name: 'registrador 2', bars: [{ from: 2, to: 11, t: 'b', k: 'ok' }, { from: 11.3, to: 20, t: 'd', k: 'ctl' }] },
+    { name: 'memória', bars: [{ from: 7.3, to: 15, t: 'a', s: 'esperando', k: 'dim' }] },
+  ] },
+
+  'j-prepos': { w: 960, h: 220, nodes: [
+    { id: 'p', x: 10, y: 20, w: 230, t: 'laço inicial', s: 'poucas voltas', k: 'check' },
+    { id: 'm', x: 330, y: 20, w: 300, t: 'laço principal', s: 'várias cópias do corpo', k: 'hot' },
+    { id: 'f', x: 720, y: 20, w: 230, t: 'laço final', s: 'o que sobrou', k: 'check' },
+    { id: 'a', x: 10, y: 140, w: 230, t: 'com testes', k: 'dim' },
+    { id: 'b', x: 330, y: 140, w: 300, t: 'sem testes', k: 'ok' },
+    { id: 'c', x: 720, y: 140, w: 230, t: 'com testes', k: 'dim' },
+  ], edges: [...chain('p', 'm', 'f'), ['p', 'a'], ['m', 'b'], ['f', 'c']], flow: [0, 1] },
+
+  'j-fila': { w: 960, h: 250, nodes: [
+    { id: 'g', x: 10, y: 20, w: 240, t: 'coletor', s: 'o alvo morreu', k: 'bad' },
+    { id: 'l', x: 360, y: 20, w: 240, t: 'lista de pendentes', s: 'dentro da JVM', k: 'ctl' },
+    { id: 'h', x: 710, y: 20, w: 240, t: 'Reference Handler', s: 'uma thread Java', k: 'hot' },
+    { id: 'q', x: 710, y: 160, w: 240, t: 'ReferenceQueue', s: 'uma fila por dono', k: 'ctl' },
+    { id: 'c', x: 360, y: 160, w: 240, t: 'Cleaner-0', s: 'espera na fila', k: 'hot' },
+    { id: 'a', x: 10, y: 160, w: 240, t: 'a sua ação', s: 'libera o recurso', k: 'ok' },
+  ], edges: [...chain('g', 'l', 'h'), ['h', 'q'], ['q', 'c', { side: 'west' }], ['c', 'a', { side: 'west' }]], flow: [0, 1, 2, 3, 4] },
+
+  'j-antes': { w: 960, h: 250, nodes: [
+    { id: 'a', x: 10, y: 20, w: 280, t: 'dados = 42', s: 'thread 1, campo comum' },
+    { id: 'b', x: 370, y: 20, w: 280, t: 'pronto = true', s: 'thread 1, volatile', k: 'hot' },
+    { id: 'c', x: 370, y: 160, w: 280, t: 'if (pronto)', s: 'thread 2, volatile', k: 'hot' },
+    { id: 'd', x: 730, y: 160, w: 220, t: 'lê dados', s: 'thread 2 vê 42', k: 'ok' },
+  ], edges: [['a', 'b', { side: 'right' }], ['b', 'c', { label: 'acontece antes', lx: 80 }], ['c', 'd', { side: 'right' }]], flow: [0, 1, 2] },
+
+  'j-nativo': { end: 30, hold: { from: 11.4, to: 20, t: 'pausa do coletor' }, tracks: [
+    { name: 'thread 1', bars: [{ from: 0, to: 11.2, t: 'Java', k: 'hot' }, { from: 11.4, to: 20, t: 'parada', k: 'dim' }, { from: 20.3, to: 30, t: 'Java', k: 'hot' }] },
+    { name: 'thread 2', bars: [{ from: 0, to: 5, t: 'Java', k: 'hot' }, { from: 5.3, to: 16, t: 'função em C', s: 'ninguém a interrompe', k: 'ok' }, { from: 16.3, to: 20, t: 'espera', k: 'dim' }, { from: 20.3, to: 30, t: 'Java', k: 'hot' }] },
+    { name: 'GC', bars: [{ from: 11.4, to: 20, t: 'coleta', k: 'ctl' }] },
+  ] },
+
+  'j-partida': { end: 112, ticks: 20, tracks: [
+    { name: 'sem arquivo', bars: [{ from: 0, to: 108, t: '108', k: 'bad' }] },
+    { name: 'CDS padrão', bars: [{ from: 0, to: 59, t: '59', k: 'ctl' }] },
+    { name: 'AppCDS', bars: [{ from: 0, to: 51, t: '51', k: 'hot' }] },
+    { name: 'cache AOT', bars: [{ from: 0, to: 40, t: '40', k: 'ok' }] },
+  ] },
+
+  'j-jcmd': { w: 960, h: 250, nodes: [
+    { id: 'j', x: 10, y: 20, w: 240, t: 'jcmd', s: 'outro processo', k: 'const' },
+    { id: 'a', x: 360, y: 20, w: 240, t: 'arquivo e sinal', s: 'só na primeira vez', k: 'check' },
+    { id: 's', x: 710, y: 20, w: 240, t: 'a JVM abre', s: 'um socket em /tmp', k: 'ctl' },
+    { id: 'l', x: 710, y: 160, w: 240, t: 'Attach Listener', s: 'thread que atende', k: 'hot' },
+    { id: 'r', x: 360, y: 160, w: 240, t: 'resposta', s: 'texto no terminal', k: 'ok' },
+  ], edges: [...chain('j', 'a', 's'), ['s', 'l'], ['l', 'r', { side: 'west' }]], flow: [0, 1, 2, 3] },
 };
