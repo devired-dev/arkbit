@@ -1,9 +1,9 @@
 ---
 import Base from '~/site/Base.astro';
 import Trace from '~/v8/trace/Trace.astro';
-import { GROUPS, getV8Parts } from '~/v8/track';
+import { V8_PARTS, getV8Items } from '~/v8/track';
 import { inline } from '~/lesson/inline';
-const parts = await getV8Parts();
+const parts = await getV8Items();
 ---
 <Base title="V8 por dentro | arkbit" description="O motor JavaScript do Chrome e do Node por dentro: parser, interpretador, compiladores, objetos, coletor de lixo e WebAssembly." crumbs={[{ label: 'v8' }]}>
   <main id="conteudo" class="overview">
@@ -11,7 +11,7 @@ const parts = await getV8Parts();
       <h1>V8 por dentro</h1>
       <p>É ele que executa JavaScript no Chrome e no Node. As lições são curtas e dá para começar por qualquer uma; o Maglev e o coletor de lixo ganharam trilhas inteiras.</p>
     </header>
-    <div class="part-grid">{GROUPS.map((g, i) => (
+    <div class="part-grid">{V8_PARTS.map((g, i) => (
       <section class="part">
         <div><h2>{g.title}</h2><p>{g.text}</p></div>
         <ol>

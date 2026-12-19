@@ -1,9 +1,11 @@
 ---
-import Base, { type Crumb } from '~/site/Base.astro';
+import Base from '~/site/Base.astro';
 import { inline } from './inline';
-import type { Lesson, Part } from './track';
-interface Props { title: string; description: string; intro: string; crumbs: Crumb[]; parts: Part[]; lessons: Lesson[]; source: string; commit: string }
-const { title, description, intro, crumbs, parts, lessons, source, commit } = Astro.props;
+import { crumbsOf, type Lesson, type Track } from './track';
+interface Props { track: Track; lessons: Lesson[] }
+const { track, lessons } = Astro.props;
+const { title, description, intro, parts, source, commit } = track;
+const crumbs = crumbsOf(track).map((c, i, all) => (i === all.length - 1 ? { label: c.label } : c));
 ---
 <Base title={`${title} | arkbit`} description={description} crumbs={crumbs}>
   <main id="conteudo" class="overview">

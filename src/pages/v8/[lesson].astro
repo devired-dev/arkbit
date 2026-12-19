@@ -1,11 +1,9 @@
 ---
-import { url } from '~/site/url';
 import Lesson from '~/lesson/Lesson.astro';
-import { GROUPS, getV8Parts, type V8Part } from '~/v8/track';
-export async function getStaticPaths() {
-  return (await getV8Parts()).filter((p) => !p.track).map((lesson) => ({ params: { lesson: lesson.slug }, props: { lesson } }));
-}
-interface Props { lesson: V8Part }
+import { crumbsOf, type Lesson as LessonData } from '~/lesson/track';
+import { V8_PARTS, getV8Lessons, getV8Neighbors } from '~/v8/track';
+export const getStaticPaths = async () => (await getV8Lessons()).map((lesson) => ({ params: { lesson: lesson.path }, props: { lesson } }));
+interface Props { lesson: LessonData }
 const { lesson } = Astro.props;
 ---
-<Lesson lesson={lesson} area="V8" up={{ label: GROUPS[lesson.part - 1].title, href: url('/v8/') }} crumbs={[{ label: 'v8', href: url('/v8/') }, { label: lesson.title }]} />
+<Lesson lesson={lesson} area="V8" parts={V8_PARTS} crumbs={crumbsOf({ base: '/v8/' })} neighbors={await getV8Neighbors(lesson.href)} />

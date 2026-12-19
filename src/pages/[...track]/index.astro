@@ -1,0 +1,9 @@
+---
+import Overview from '~/lesson/Overview.astro';
+import { getLessons, type Track } from '~/lesson/track';
+import { TRACKS } from '~/site/tracks';
+export const getStaticPaths = () => TRACKS.map((track) => ({ params: { track: track.base.slice(1, -1) }, props: { track } }));
+interface Props { track: Track }
+const { track } = Astro.props;
+---
+<Overview track={track} lessons={await getLessons(track)} />

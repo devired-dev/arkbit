@@ -1,20 +1,13 @@
 ---
 import { url } from './url';
-import { GROUPS, getV8Parts } from '~/v8/track';
-import { PARTS, getLessons } from '~/v8/maglev/track';
-import { GC_PARTS, getGcLessons } from '~/v8/gc/track';
-import { REACT_PARTS, getReactLessons } from '~/react/track';
-import { RUST_PARTS, getRustLessons } from '~/rust/track';
-import { GHC_PARTS, getGhcLessons } from '~/ghc/track';
+import { TRACKS } from './tracks';
+import { getLessons, type Part } from '~/lesson/track';
+import { V8_PARTS, getV8Items } from '~/v8/track';
 const path = Astro.url.pathname;
-const [parts, track, gc, react, rust, ghc] = [await getV8Parts(), await getLessons(), await getGcLessons(), await getReactLessons(), await getRustLessons(), await getGhcLessons()];
+const byPart = <T extends { part: number }>(parts: Part[], items: T[]) => parts.map(({ title }, i) => ({ title, items: items.filter((l) => l.part === i + 1) }));
 const areas = [
-  { name: 'V8', href: url('/v8/'), sections: GROUPS.map((g, i) => ({ title: g.title, items: parts.filter((p) => p.part === i + 1) })) },
-  { name: 'Maglev', href: url('/v8/maglev/'), sections: PARTS.map((g, i) => ({ title: g.title, items: track.filter((l) => l.part === i + 1) })) },
-  { name: 'Coletor de lixo', href: url('/v8/gc/'), sections: GC_PARTS.map((g, i) => ({ title: g.title, items: gc.filter((l) => l.part === i + 1) })) },
-  { name: 'React', href: url('/react/'), sections: REACT_PARTS.map((g, i) => ({ title: g.title, items: react.filter((l) => l.part === i + 1) })) },
-  { name: 'Rust', href: url('/rust/'), sections: RUST_PARTS.map((g, i) => ({ title: g.title, items: rust.filter((l) => l.part === i + 1) })) },
-  { name: 'GHC', href: url('/ghc/'), sections: GHC_PARTS.map((g, i) => ({ title: g.title, items: ghc.filter((l) => l.part === i + 1) })) },
+  { name: 'V8', href: url('/v8/'), sections: byPart(V8_PARTS, await getV8Items()) },
+  ...await Promise.all(TRACKS.map(async (t) => ({ name: t.name, href: url(t.base), sections: byPart(t.parts, await getLessons(t)) }))),
 ];
 ---
 <dialog class="menu" aria-label="Índice">

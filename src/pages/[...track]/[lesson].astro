@@ -1,0 +1,19 @@
+---
+import Lesson from '~/lesson/Lesson.astro';
+import { crumbsOf, getLessons, neighborsOf, type Lesson as LessonData, type Neighbors, type Track } from '~/lesson/track';
+import { TRACKS } from '~/site/tracks';
+import { getV8Neighbors } from '~/v8/track';
+export async function getStaticPaths() {
+  const pages = TRACKS.map(async (track) => {
+    const lessons = await getLessons(track);
+    return Promise.all(lessons.map(async (lesson) => ({
+      params: { track: track.base.slice(1, -1), lesson: lesson.path },
+      props: { track, lesson, neighbors: track.base.startsWith('/v8/') ? await getV8Neighbors(lesson.href) : neighborsOf(lessons, lesson.href) },
+    })));
+  });
+  return (await Promise.all(pages)).flat();
+}
+interface Props { track: Track; lesson: LessonData; neighbors: Neighbors }
+const { track, lesson, neighbors } = Astro.props;
+---
+<Lesson lesson={lesson} area={track.name} parts={track.parts} crumbs={crumbsOf(track)} neighbors={neighbors} />

@@ -1,12 +1,10 @@
 ---
-import { url } from '~/site/url';
 import Link from '~/site/Link.astro';
 import { render } from 'astro:content';
 import Base, { type Crumb } from '~/site/Base.astro';
 import './lesson.css';
 import Quiz from './Quiz.astro';
-import type { Lesson } from './track';
-import { getNeighbors, type Step } from '~/v8/track';
+import type { Lesson, Neighbors, Part } from './track';
 import { inline } from './inline';
 import Where from './Where.astro';
 import Note from './Note.astro';
@@ -27,14 +25,15 @@ import WorkLoop from '~/react/work-loop/WorkLoop.astro';
 import KeysLab from '~/react/keys-lab/KeysLab.astro';
 import BorrowLab from '~/rust/borrow-lab/BorrowLab.astro';
 
-interface Props { lesson: Lesson; area: string; up: { label: string; href: string }; crumbs: Crumb[]; neighbors?: { prev?: Step; next?: Step }; end?: { label: string; title: string; href: string } }
-const { lesson, area, up, crumbs, neighbors, end = { label: 'Fim do V8, por enquanto', title: 'Rever as partes', href: url('/v8/') } } = Astro.props;
-const { prev, next } = neighbors ?? await getNeighbors(lesson.href);
+interface Props { lesson: Lesson; area: string; parts: Part[]; crumbs: Crumb[]; neighbors: Neighbors }
+const { lesson, area, parts, crumbs, neighbors: { prev, next } } = Astro.props;
+const top = crumbs[0].href!, up = { label: parts[lesson.part - 1].title, href: crumbs.at(-1)!.href };
+const end = top.endsWith('/v8/') ? { label: 'Fim do V8, por enquanto', title: 'Rever as partes' } : { label: 'Fim da trilha', title: 'Rever as lições' };
 const { Content, headings } = await render(lesson.entry);
 const toc = [...headings.filter((h) => h.depth === 2), { slug: 'confira', text: 'Pergunta' }];
 const components = { a: Link, code: InlineCode, Where, Note, Src, Sources, Terms, Term, Pair, Side, Diagram, Layers, Simulator, DeoptLab, HeapLab, CallStack, WorkLoop, KeysLab, BorrowLab };
 ---
-<Base title={`${lesson.title} | ${area} | arkbit`} description={lesson.description.replaceAll('`', '')} crumbs={crumbs}>
+<Base title={`${lesson.title} | ${area} | arkbit`} description={lesson.description.replaceAll('`', '')} crumbs={[...crumbs, { label: lesson.title }]}>
   <div class="read" slot="progress" data-read></div>
   <main id="conteudo">
     <header class="lesson-head">
@@ -49,7 +48,7 @@ const components = { a: Link, code: InlineCode, Where, Note, Src, Sources, Terms
     </section>
     {next
       ? <a class="next" href={next.href} rel="next">Próxima lição<span class="big">{next.title}</span></a>
-      : <a class="next" href={end.href}>{end.label}<span class="big">{end.title}</span></a>}
+      : <a class="next" href={top}>{end.label}<span class="big">{end.title}</span></a>}
     {prev && <a class="prev" href={prev.href} rel="prev">Lição anterior: {prev.title}</a>}
   </main>
   <footer class="status">
