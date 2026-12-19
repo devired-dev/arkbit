@@ -1,9 +1,6 @@
-export interface Cell { at: number; len: number; t: string; k: string }
-export interface Mark { at: number; t: string; k?: string }
-export interface StripFrame { tab: string; note: string; shown: number; hot?: number[]; marks: Mark[]; arc?: [number, number]; low?: number[] }
-export interface StripScene { label: string; unit: number; slots: number; scale: string; cells: Cell[]; low?: { name: string; cells: Cell[] }; frames: StripFrame[] }
+import type { StripScene } from '~/diagrams/strip/strip';
 
-export const STRIPS: Record<string, StripScene> = {
+export const TURBOSHAFT_STRIPS: Record<string, StripScene> = {
   'ts-buffer': {
     label: 'O buffer de operações da função soma', unit: 64, slots: 15, scale: 'cada quadrado é um slot de 8 bytes',
     cells: [

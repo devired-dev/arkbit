@@ -1,6 +1,4 @@
-export interface Region { name: string; x: number; y: number; cols: number; rows: number; w: number; h: number }
-export interface MemoryFrame { tab: string; note: string; cells: string[]; names?: string[]; top?: number }
-export interface MemoryScene { h: number; regions: Region[]; frames: MemoryFrame[]; legend: [string, string][]; limit?: number }
+import type { MemoryScene, Region } from '~/diagrams/memory/memory';
 
 const sparse = (n: number, count: number, seed: number) => {
   const on = new Set<number>();
@@ -21,7 +19,7 @@ const page = (hole: (n: number) => string) => runs.map(([n, c]) => (c === '#' ? 
 
 const strip = (objects: number) => fill(64, (i) => (i >= objects * 5 ? '.' : Math.floor(i / 5) === objects - 1 ? '*' : Math.floor(i / 5) % 2 ? '=' : '#'));
 
-export const MEMORY: Record<string, MemoryScene> = {
+export const GC_MEMORY: Record<string, MemoryScene> = {
   scavenger: {
     h: 160, regions: three(['metade A', 'metade B', 'geração velha']),
     legend: [['#', 'vivo'], ['x', 'morto'], ['*', 'acabou de chegar'], ['.', 'livre']],
