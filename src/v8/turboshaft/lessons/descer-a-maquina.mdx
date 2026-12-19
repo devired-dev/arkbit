@@ -1,0 +1,144 @@
+---
+title: "Descer até a máquina"
+part: 3
+order: 7
+description: "\"É um Smi?\" e \"tem este formato?\" são perguntas de JavaScript. A primeira passada as troca por AND, leitura e comparação."
+quiz:
+  question: "Em `CheckMaps`, o que o código final de fato compara?"
+  options:
+    - text: "O nome da classe do objeto com o nome esperado."
+      correct: false
+      why: "Não existe comparação de texto no código otimizado."
+    - text: "A primeira palavra do objeto com um endereço fixo, escrito no próprio código."
+      correct: true
+      why: "Todo objeto começa pelo ponteiro do map, e o map esperado já é conhecido na compilação."
+    - text: "As propriedades do objeto, uma a uma."
+      correct: false
+      why: "Objetos com as mesmas propriedades na mesma ordem dividem o map. Comparar o map resolve tudo."
+---
+
+## Duas línguas no mesmo grafo
+
+O grafo que chega do TurboFan mistura vocabulários. `WordBinop` já é coisa de processador. `CheckMaps` é coisa de V8: nenhuma CPU tem uma instrução para isso.
+
+A primeira passada, `MachineLowering`, acaba com a mistura. Depois dela só restam operações que falam de palavras, endereços e saltos. O grafo de `soma` vai de 44 para 68 operações nessa tradução.
+
+<Sources>
+<Src p="compiler/turboshaft/machine-lowering-phase.cc#L30-L46">MachineLoweringPhase</Src>
+<Src p="compiler/turboshaft/operations.h#L238-L299">As operações de alto nível</Src>
+</Sources>
+
+## `v` é mesmo um array de inteiros?
+
+São dois testes. Primeiro, `v` tem que ser um objeto, e não um inteiro pequeno. No V8, um *Smi* guarda o número nos 31 bits de cima e deixa o último em zero, enquanto um ponteiro tem o último bit em 1. Um `AND` com 1 separa os dois.
+
+Depois vem o formato:
+
+<Pair>
+<Side title="Antes">
+
+```ir
+15: CheckMaps(#3, #10)[PACKED_SMI_ELEMENTS]
+```
+
+</Side>
+<Side title="Depois">
+
+```ir
+18: Load *(#3)
+19: Constant()[Map PACKED_SMI_ELEMENTS]
+20: Comparison(#18, #19)[Equal]
+21: DeoptimizeIf(#20, #10)[negated, WrongMap]
+23: AssumeMap(#3)[PACKED_SMI_ELEMENTS]
+```
+
+</Side>
+</Pair>
+
+A leitura sem deslocamento pega a primeira palavra do objeto, que é sempre o map. A comparação é com uma constante. Duas instruções de CPU e um salto que quase nunca acontece, e o código já sabe que todo elemento é um inteiro pequeno.
+
+O intruso é o `AssumeMap`. Ele não gera código. É um bilhete para as passadas seguintes: “daqui para baixo, pode confiar que `#3` tem este map”. Quem lê o bilhete é a eliminação de leituras, daqui a duas lições.
+
+```cpp v8="compiler/turboshaft/machine-lowering-reducer-inl.h:3713,0,3746,3747,0,3749,3750,3751,3752,3753" {3-4,8}
+V<None> REDUCE(CheckMaps)(V<HeapObject> heap_object,
+    // ...
+    __ DeoptimizeIfNot(__ CompareMaps(heap_object, heap_object_map, maps),
+                       frame_state, DeoptimizeReason::kWrongMap, feedback);
+  // ...
+  // Inserting a AssumeMap so that subsequent optimizations know the map of
+  // this object.
+  __ AssumeMap(heap_object, maps);
+  return {};
+}
+```
+
+<Sources>
+<Src p="compiler/turboshaft/machine-lowering-reducer-inl.h#L3713-L3753">REDUCE(CheckMaps)</Src>
+<Src p="compiler/turboshaft/machine-lowering-reducer-inl.h#L471-L477">O teste de Smi</Src>
+</Sources>
+
+## A soma que sabe que estourou
+
+Em JavaScript, inteiro não estoura. Se a soma passar de 32 bits, o resultado certo é um double. O código otimizado aposta que não vai passar, e confere:
+
+<Pair>
+<Side title="Antes">
+
+```ir
+52: WordBinopDeoptOnOverflow(#38, #50, #43)
+      [signed add]
+```
+
+</Side>
+<Side title="Depois">
+
+```ir
+56: OverflowCheckedBinop(#41, #54)[signed add]
+57: Projection(#56)[0]
+58: Projection(#56)[1]
+60: DeoptimizeIf(#58, #46)[Overflow]
+```
+
+</Side>
+</Pair>
+
+O `OverflowCheckedBinop` devolve duas coisas, a soma e um aviso de estouro. Como cada operação tem um índice só, as `Projection` servem para pegar cada metade. Na CPU isso custa quase nada, porque a instrução de soma já liga um bit quando estoura. É só olhar.
+
+<Sources>
+<Src p="compiler/turboshaft/machine-lowering-reducer-inl.h#L2267-L2281">REDUCE(WordBinopDeoptOnOverflow)</Src>
+</Sources>
+
+## Um truque na devolução
+
+No fim, `total` é um inteiro de 32 bits e precisa virar um valor de JavaScript. Para virar Smi, desloca-se um bit para a esquerda. Só que ele pode não caber em 31 bits. Como descobrir?
+
+O V8 soma o número com ele mesmo.
+
+```ir
+66: OverflowCheckedBinop(#39, #39)[signed add]
+67: Projection(#66)[0]
+68: Projection(#66)[1]
+70: Branch(#68)[B5, B4, False]
+```
+
+`x + x` é `x` deslocado um bit, e o aviso de estouro responde, de graça, se coube. Coube: o resultado já é o Smi pronto. Não coube: o ramo `B5` aloca um `HeapNumber` de 12 bytes e guarda o double lá dentro.
+
+<Sources>
+<Src p="compiler/turboshaft/machine-lowering-reducer-inl.h#L917-L976">REDUCE(ConvertUntaggedToJSPrimitive)</Src>
+</Sources>
+
+## O deslocamento que não precisou acontecer
+
+Antes do laço, o código compara `0 < length`. O `length` vem da memória como Smi, e a tradução literal seria deslocar e depois comparar. Repare nas entradas:
+
+```ir
+n25: TaggedBitcast(#n24)[Tagged, Word32, Smi]
+n26: Shift(#n25, #n13)[ShiftRight...]
+n27: Comparison(#n15, #n25)[UnsignedLessThan]
+```
+
+A comparação usa o `n25`, o valor ainda com a tag. Se os dois lados estão deslocados do mesmo tanto, comparar antes ou depois dá no mesmo, e zero deslocado é zero. Quem percebeu foi o `MachineOptimization`, que estava de carona nessa mesma passada.
+
+<Sources>
+<Src p="compiler/turboshaft/machine-optimization-reducer.h#L1670-L1800">Comparações entre valores deslocados</Src>
+</Sources>

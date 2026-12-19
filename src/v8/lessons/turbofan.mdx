@@ -43,7 +43,7 @@ Enquanto o Maglev decide quase tudo lendo o bytecode uma vez, o TurboFan monta o
 | `EscapeAnalysisPhase` | objetos que nunca saem da função e nem precisam ser alocados |
 | `SimplifiedLoweringPhase` | se cada número pode ser inteiro ou double na CPU |
 
-Terminadas essas, o grafo é convertido para outra representação, o **Turboshaft**, onde acontece a segunda metade do trabalho, que inclui laços, memória e a escolha das instruções da CPU.
+Terminadas essas, o grafo é convertido para outra representação, o **Turboshaft**, onde acontece a segunda metade do trabalho, que inclui laços, memória e a escolha das instruções da CPU. É coisa demais para um parágrafo, então ele ganhou [uma trilha própria](/v8/turboshaft/).
 
 <Sources>
 <Src p="compiler/pipeline.cc#L1850-L1882">PipelineImpl::CreateGraph</Src>

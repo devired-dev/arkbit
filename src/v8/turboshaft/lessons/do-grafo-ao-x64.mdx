@@ -1,0 +1,135 @@
+---
+title: "Do grafo ao x64"
+part: 4
+order: 12
+description: "Quatro operações viram duas instruções. Depois faltam só os registradores, e o laço de `soma` fica em vinte e poucas linhas."
+quiz:
+  question: "Por que o seletor de instruções percorre cada bloco do fim para o começo?"
+  options:
+    - text: "Porque a pilha da CPU cresce para baixo."
+      correct: false
+      why: "Coincidência de direção. A pilha não tem relação com a escolha das instruções."
+    - text: "Porque, vendo primeiro quem usa, ele pode embutir a operação usada na mesma instrução."
+      correct: true
+      why: "Quando chega na operação embutida, ela já está coberta e não gera nada."
+    - text: "Porque os saltos precisam ser gerados antes de tudo."
+      correct: false
+      why: "O terminador é mesmo visitado primeiro, mas isso é consequência da ordem, e não a razão dela."
+---
+
+## Ladrilhar
+
+O grafo final tem operações miúdas. As instruções do x64 são gulosas: uma só sabe somar uma base, um índice vezes 4 e uma constante, e ainda ler dali. A **seleção de instruções** cobre o grafo com instruções, como quem assenta ladrilhos grandes sobre desenhos pequenos.
+
+<Diagram id="ts-azulejo">As quatro operações em destaque saem como um `addl` seguido de um `jo`.</Diagram>
+
+Veja o que sobrou de uma cópia do corpo do laço:
+
+| No grafo | No x64 |
+| --- | --- |
+| `Change` + `Load *(#44 + 8 + #73*4)` | `movl r12,[rdi+r11*4+0x7]` |
+| `Shift[ShiftRight...]` por 1 | `sarl r12,1` |
+| `WordBinop[Add]` com a constante 1 | `leal r15,[r11+0x1]` |
+| `OverflowCheckedBinop` + `Projection` + `DeoptimizeIf` | `addl r12,r9` e `jo` |
+| `Comparison` + `Branch` | `cmpl r15,r8` e `jnc` |
+
+O `0x7` no lugar do 8 é a tag: o ponteiro tem o último bit ligado, e o deslocamento já desconta. O `lea` é uma instrução de endereço sendo usada para somar, com a vantagem de pôr o resultado em outro registrador e preservar o `i` antigo, que um deopt pode pedir.
+
+## De baixo para cima
+
+Cada bloco é percorrido ao contrário. O código explica o motivo em duas linhas:
+
+```cpp v8="compiler/backend/instruction-selector.cc:1630,1631,1632,0,1639,0,1643,1644,0,1648,0,1661,0,1666" {3,5}
+// Visit code in reverse control flow order, because architecture-specific
+// matching may cover more than one node at a time.
+for (OpIndex node : base::Reversed(this->nodes(block))) {
+  // ...
+  if (!IsUsed(node)) {
+    // ...
+    MarkAsDefined(node);
+  } else if (!IsDefined(node)) {
+    // ...
+    VisitNode(node);
+    // ...
+  }
+  // ...
+}
+```
+
+Quando o seletor encontra a leitura, ainda não gerou nada para o endereço. Então pergunta se pode engoli-lo. Engolindo, ninguém mais usa a conta do endereço em separado, e quando a varredura chega nela o `IsUsed` responde que não.
+
+Para engolir há regras, reunidas em `CanCover`: mesmo bloco, um único usuário e nenhum efeito no meio. Com dois usuários, o valor precisa existir num registrador de qualquer jeito.
+
+A soma com estouro tem caso próprio. Se existe a segunda projeção, o seletor gera o `add` já amarrado ao bit de *overflow*:
+
+```cpp v8="compiler/backend/x64/instruction-selector-x64.cc:4302,4303,4304,4305,4306,4307,4308,4309,4310" {4-5}
+void InstructionSelector::VisitInt32AddWithOverflow(OpIndex node) {
+  OptionalOpIndex ovf = FindProjection(node, 1);
+  if (ovf.valid()) {
+    FlagsContinuation cont = FlagsContinuation::ForSet(kOverflow, ovf.value());
+    return VisitBinop(this, node, kX64Add32, &cont);
+  }
+  FlagsContinuation cont;
+  VisitBinop(this, node, kX64Add32, &cont);
+}
+```
+
+<Sources>
+<Src p="compiler/backend/instruction-selector.cc#L317-L345">CanCover</Src>
+<Src p="compiler/backend/instruction-selector.cc#L1622-L1666">O percurso de um bloco</Src>
+<Src p="compiler/backend/x64/instruction-selector-x64.cc#L1363-L1400">VisitLoad no x64</Src>
+</Sources>
+
+## Registradores
+
+Até aqui os valores tinham nomes infinitos: `v44`, `v45`, `v50`. O x64 tem 16 registradores de uso geral, e alguns já têm dono. O alocador mede onde cada valor nasce e onde é usado pela última vez, distribui os registradores e manda para a pilha os que sobrarem.
+
+No laço de `soma` todo mundo coube:
+
+| Registrador | Guarda |
+| --- | --- |
+| `rdi` | o array de elementos |
+| `r8` | `length` |
+| `r11` e `r15` | `i`, revezando entre as cópias |
+| `r9` e `r12` | `total`, idem |
+
+O revezamento é um efeito bonito do desenrolar. Com uma cópia só, o valor novo teria que voltar para o registrador antigo a cada volta.
+
+<Sources>
+<Src p="compiler/turboshaft/pipelines.h#L346-L372">SelectInstructions</Src>
+<Src p="compiler/turboshaft/pipelines.h#L396-L416">AllocateRegisters</Src>
+</Sources>
+
+## O laço, enfim
+
+Este é o código que a CPU executa, com as duas cópias do meio cortadas. Os comentários são meus:
+
+```ir
+cmpl  r11,r8              // i < length?
+jnc   saida
+movl  r12,[rdi+r11*4+0x7] // v[i]
+sarl  r12,1               // tira a tag
+leal  r15,[r11+0x1]       // i + 1
+addl  r12,r9              // total + v[i]
+jo    deopt
+
+...                       // mais duas iguais
+
+cmpl  r15,r8
+jnc   saida
+movl  r9,[rdi+r15*4+0x7]
+sarl  r9,1
+leal  r11,[r15+0x1]
+addl  r9,r12
+jo    deopt
+cmpb  [r13-0x4f],0x0      // alguém pediu interrupção?
+jz    inicio
+```
+
+Sete instruções por elemento. Duas são a conta que você pediu, duas são o `for` decidindo se continua, uma anda com o `i`, uma desfaz a tag, e o `jo` fica de guarda para o caso de a soma estourar. O teste de interrupção lê 1 byte, a cada quatro elementos.
+
+Para ver o das suas funções, `--print-opt-code --print-opt-code-filter=nome` no `d8`.
+
+<Sources>
+<Src p="compiler/turboshaft/stack-check-lowering-reducer.h#L64-L75">De onde vem o teste de interrupção</Src>
+</Sources>

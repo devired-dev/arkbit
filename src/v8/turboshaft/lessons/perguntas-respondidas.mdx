@@ -1,0 +1,114 @@
+---
+title: "Perguntas já respondidas"
+part: 3
+order: 11
+description: "O `for` pergunta se `i < length`. O acesso `v[i]` pergunta a mesma coisa. O compilador nota, e a segunda desaparece."
+quiz:
+  question: "Você troca `i < v.length` por `i < n`, com `n` vindo de um argumento. O teste de limite de `v[i]` ainda some?"
+  options:
+    - text: "Some, porque `n` costuma ser igual a `v.length`."
+      correct: false
+      why: "Costumar não basta. Se n for maior, a leitura sairia do array."
+    - text: "Não, porque a condição do laço deixa de ser a mesma operação."
+      correct: true
+      why: "Comparar com n e comparar com length são duas Comparison diferentes, e saber uma não responde a outra."
+    - text: "Some, mas só depois do desenrolar."
+      correct: false
+      why: "Desenrolar copia o laço sem criar informação nova sobre n."
+---
+
+## O teste em dobro
+
+Ler fora de um array, em C, é um bug de segurança. Em JavaScript dá `undefined`, porque todo `v[i]` confere o índice antes. Num laço isso dói um pouco, já que o próprio `for` acabou de conferir.
+
+```ir
+   40: Comparison(#39, #19)[UnsignedLessThan]
+   41: Branch(#40)[B4, B5]
+
+BLOCK B4 <- B3
+   46: DeoptimizeIf(#40, #43)[negated, OutOfBounds]
+```
+
+Olhe bem as entradas. O salto usa a `#40`, e a desistência também. Não são duas comparações iguais, é **a mesma operação**. Quando o teste de limite foi separado em comparação e deopt, o value numbering juntou a metade que se repetia.
+
+<Diagram id="ts-dominio">Chegar ao bloco da esquerda já é a resposta.</Diagram>
+
+## Anotar ao entrar
+
+O `BranchEliminationReducer` mantém uma lista de condições conhecidas. Ao entrar num bloco que é destino de um `Branch`, ele anota: se vim pelo lado verdadeiro, a condição é verdadeira.
+
+```cpp v8="compiler/turboshaft/branch-elimination-reducer.h:235,236,237,238"
+KnownCondition condition_value = branch->if_true == new_block
+                                     ? KnownCondition::NonZero()
+                                     : KnownCondition::Zero();
+known_conditions_.InsertNewKey(branch->condition(), condition_value);
+```
+
+Depois, quando aparece um `DeoptimizeIf` sobre uma condição que está na lista, há três desfechos. Se ela é desconhecida, passa, e fica anotada. Se garante o deopt, o resto do bloco é inalcançável. E se garante que não haverá deopt:
+
+```cpp v8="compiler/turboshaft/branch-elimination-reducer.h:555,556,557,558,559,560,561,562" {7}
+if ((condition_value->IsNonZero() && !negated) ||
+    (condition_value->IsZero() && negated)) {
+  // The condition is true, so we always deoptimize.
+  return Next::ReduceDeoptimize(frame_state, parameters);
+} else {
+  // The condition is false, so we never deoptimize.
+  return V<None>::Invalid();
+}
+```
+
+`Invalid()` é o jeito de um reducer dizer “não emita nada”. O traço do `d8` de debug mostra a operação antiga entrando e nenhuma saindo:
+
+```ir
+╭── o48:    DeoptimizeIf(#o42, #o45)[negated, OutOfBounds]
+
+╭── o49:    Change(#o41)[ZeroExtend, Word32, Word64]
+╰─> n45:    Change(#n38)[ZeroExtend, Word32, Word64]
+```
+
+No código final, `v[i]` é uma instrução de leitura. Sem conferência nenhuma.
+
+<Sources>
+<Src p="compiler/turboshaft/branch-elimination-reducer.h#L203-L258">Bind: o que se aprende ao entrar num bloco</Src>
+<Src p="compiler/turboshaft/branch-elimination-reducer.h#L537-L563">REDUCE(DeoptimizeIf)</Src>
+<Src p="compiler/turboshaft/load-elimination-phase.cc#L19-L27">Em qual passada ele roda</Src>
+</Sources>
+
+## Saltos que somem também
+
+O mesmo caderno serve para `if` dentro de `if` com a mesma condição: o de dentro vira um `Goto`. E o reducer sabe fazer mais uma, que muda a forma do grafo. Quando dois caminhos se juntam num bloco curtinho e logo em seguida se separam ou terminam, ele copia o bloco para cada lado e poupa a junção.
+
+Foi o que aconteceu com o final de `soma`. Os dois jeitos de devolver o total, Smi ou `HeapNumber`, se encontravam num `return` comum. Agora cada um tem o seu, e o phi que escolhia entre eles deixou de ter função. O limite para essa cópia é de 13 operações, número que o comentário do código admite ter sido escolhido “de forma bem arbitrária”.
+
+<Sources>
+<Src p="compiler/turboshaft/branch-elimination-reducer.h#L28-L197">Os casos, com desenhos no comentário</Src>
+<Src p="compiler/turboshaft/branch-elimination-reducer.h#L345-L373">REDUCE(Goto) e o limite de 13</Src>
+</Sources>
+
+## O que é código morto
+
+Contar usos resolve os casos fáceis. Só que o contador tem um ponto cego: dois valores que só se usam mutuamente. Uma variável atualizada em toda volta e jamais lida fora do laço é um phi que alimenta uma soma que alimenta o phi. Cada um tem um uso. Nenhum serve para nada.
+
+A `DeadCodeElimination` pergunta ao contrário. Começa do fim supondo que tudo está morto, e só o que tem consequência (um `Return`, uma escrita, um deopt) acorda as próprias entradas:
+
+```cpp v8="compiler/turboshaft/dead-code-elimination-reducer.h:321,322,0,333,334,335,336,0,341,342" {2,9}
+// If everything is still dead. We don't need to update anything.
+if (op_state == OperationState::kDead) continue;
+// ...
+for (OpIndex input : op.inputs()) {
+  auto old_input_state = liveness_[input];
+  auto new_input_state =
+      OperationState::LeastUpperBound(old_input_state, op_state);
+  // ...
+  liveness_[input] = new_input_state;
+}
+```
+
+O par do phi nunca é acordado por ninguém de fora, e fica para trás na cópia. É esta análise que lê o buffer de trás para a frente, usando aquele tamanho anotado nas duas pontas.
+
+De quebra, ela enxerga ramos inteiros sem efeito. Se os dois lados de um `if` não fazem nada que importe, o `if` é trocado por um salto direto para depois dele.
+
+<Sources>
+<Src p="compiler/turboshaft/dead-code-elimination-reducer.h#L23-L65">A visão geral</Src>
+<Src p="compiler/turboshaft/dead-code-elimination-reducer.h#L256-L342">A análise de trás para a frente</Src>
+</Sources>

@@ -1,0 +1,115 @@
+---
+title: "Operações em fila"
+part: 1
+order: 2
+description: "O grafo é um vetorzão de memória. Cada operação ocupa uns poucos slots de 8 bytes, e uma aponta para a outra com um número de 32 bits."
+quiz:
+  question: "Uma operação começa no slot 11. Qual é o id dela?"
+  options:
+    - text: "11"
+      correct: false
+      why: "Esse é o slot. Como nenhuma operação ocupa menos de dois, o V8 divide por 2 para ter ids menores."
+    - text: "5"
+      correct: true
+      why: "11 dividido por 2, descartando o resto. É o caso da constante #5 no diagrama."
+    - text: "88"
+      correct: false
+      why: "88 é o deslocamento em bytes, que é o que o OpIndex guarda por dentro. O id sai dele."
+---
+
+## Um ponteiro a menos
+
+O jeito óbvio de guardar um grafo é dar a cada nó um pedaço de memória e ligar todos com ponteiros. Funciona. Só que percorrer o grafo vira uma caça ao tesouro: cada nó pode estar numa ponta da memória, e a CPU passa boa parte do tempo esperando.
+
+O Turboshaft põe tudo num único vetor. A próxima operação do bloco é, quase sempre, a próxima coisa na memória, e quando a CPU carrega uma já traz a vizinha junto. Aquele número do cache, 3 vezes menos erros, vem em boa parte daqui.
+
+<Diagram id="ts-buffer">O começo do grafo de `soma`: contexto, `this`, `v` e duas constantes.</Diagram>
+
+## O buffer
+
+A classe se chama `OperationBuffer`. Alocar nela cabe em poucas linhas:
+
+```cpp v8="compiler/turboshaft/graph.h:85,86,87,0,89,90,91,92,93,94,95,96,97,98,99,100,101,102" {7,12}
+OperationStorageSlot* Allocate(size_t slot_count) {
+  if (V8_UNLIKELY(static_cast<size_t>(end_cap_ - end_) < slot_count)) {
+    Grow(capacity() + slot_count);
+    // ...
+  }
+  OperationStorageSlot* result = end_;
+  end_ += slot_count;
+  OpIndex idx = Index(result);
+  // Store the size in both for the first and last id corresponding to the new
+  // operation. This enables iteration in both directions. The two id's are
+  // the same if the operation is small.
+  operation_sizes_[idx.id()] = slot_count;
+  operation_sizes_[OpIndex(idx.offset() + static_cast<uint32_t>(slot_count) *
+                                              sizeof(OperationStorageSlot))
+                       .id() -
+                   1] = slot_count;
+  return result;
+}
+```
+
+Tirando o caso raro de crescer, é mover um ponteiro. O detalhe curioso está nas duas escritas em `operation_sizes_`. O tamanho é anotado no primeiro **e** no último id da operação, e com isso dá para andar para os dois lados, como se fosse uma lista duplamente ligada sem nenhum link. Quem precisa andar para trás? A análise de código morto, por exemplo, que lê o programa do fim para o começo.
+
+<Sources>
+<Src p="compiler/turboshaft/graph.h#L33-L40">graph.h: a ideia do buffer</Src>
+<Src p="compiler/turboshaft/graph.h#L85-L151">Allocate, Next e Previous</Src>
+</Sources>
+
+## OpIndex: um apelido de 32 bits
+
+Uma operação se refere a outra por um `OpIndex`, que é a distância em bytes desde o começo do buffer.
+
+```cpp v8="compiler/turboshaft/index.h:72,73,74,75,0,103,0,110,111" {8}
+// `OpIndex` is an offset from the beginning of the operations buffer.
+// Compared to `Operation*`, it is more memory efficient (32bit) and stable when
+// the operations buffer is re-allocated.
+class OpIndex {
+  // ...
+  constexpr uint32_t id() const {
+    // ...
+    return offset_ / sizeof(OperationStorageSlot) / kSlotsPerId;
+  }
+```
+
+Duas vantagens, e o comentário do código dá as duas. Ocupa 4 bytes em vez de 8. E continua valendo depois que o buffer enche e é copiado para um lugar maior, o que invalidaria qualquer ponteiro.
+
+O `id()` é o número que aparece impresso com `#`. Ele existe por causa das tabelas laterais: se uma passada quer anotar alguma coisa sobre cada operação, usa um vetor indexado pelo id, e ids apertados significam vetores pequenos. Só que operações grandes comem mais de um. Agora você sabe por que o grafo de `soma` pula do `#1` para o `#3`, e não vai achar que alguma coisa foi apagada.
+
+<Sources>
+<Src p="compiler/turboshaft/index.h#L64-L111">OpIndex, kSlotsPerId e id()</Src>
+</Sources>
+
+## O que cabe numa operação
+
+Todas herdam de `Operation`, que tem 4 bytes:
+
+```cpp v8="compiler/turboshaft/operations.h:979,0,989,0,997,0,999"
+struct alignas(OpIndex) Operation {
+  // ...
+  const Opcode opcode;
+  // ...
+  SaturatedUint8 saturated_use_count;
+  // ...
+  const uint16_t input_count;
+```
+
+O código da operação, quantos a usam, quantas entradas tem. Os campos próprios vêm em seguida, e as entradas vão coladas no final, do lado de fora do `struct`. Uma soma acrescenta o tipo da conta (`kAdd`), a largura (`Word32` ou `Word64`) e duas entradas de 4 bytes. Dá 16 bytes redondos, com tudo dentro.
+
+O contador de usos é um `uint8_t` que, ao chegar no máximo, para e fica lá. Parece desleixo, mas a pergunta que interessa é quase sempre “ninguém usa, um usa ou vários?”. Com 255 usuários, a resposta é vários.
+
+<Sources>
+<Src p="compiler/turboshaft/operations.h#L976-L1072">struct Operation</Src>
+<Src p="compiler/turboshaft/operations.h#L1675-L1715">struct WordBinopOp</Src>
+</Sources>
+
+## Nem toda ordem importa
+
+Estar em fila não quer dizer que nada possa mudar de lugar. Cada operação declara seus **efeitos**: o que ela *produz* e o que ela *consome*. Uma leitura de memória consome o que as escritas produzem, então não pode passar por cima de uma. Duas leituras passam uma pela outra à vontade.
+
+O truque de ter os dois lados separados resolve um caso chato. O `CheckMaps` produz controle de fluxo, porque pode abandonar a função. A leitura do campo consome controle de fluxo. Logo a leitura não pode subir para antes do teste que a protege, mas, se ela já estava antes, pode descer sem problema.
+
+<Sources>
+<Src p="compiler/turboshaft/operations.h#L600-L665">OpEffects, com a explicação completa</Src>
+</Sources>

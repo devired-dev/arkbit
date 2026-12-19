@@ -1,4 +1,5 @@
 import v8 from '~/v8/symbols.json';
+import turboshaft from '~/v8/turboshaft/symbols.json';
 import react from '~/react/symbols.json';
 import rust from '~/rust/symbols.json';
 import ghc from '~/ghc/symbols.json';
@@ -15,6 +16,7 @@ const SOURCES: Source[] = [
   { base: '/react/', name: 'React', link: reactUrl, symbols: react, short: last },
   { base: '/rust/', name: 'Rust', link: rustUrl, symbols: rust, short: last },
   { base: '/ghc/', name: 'GHC', link: ghcUrl, symbols: ghc, short: last },
+  { base: '/v8/turboshaft/', name: 'V8', link: v8Url, symbols: turboshaft, short: (p) => p },
   { base: '/', name: 'V8', link: v8Url, symbols: v8, short: (p) => p },
 ];
 

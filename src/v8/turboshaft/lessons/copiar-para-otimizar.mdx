@@ -1,0 +1,102 @@
+---
+title: "Copiar para otimizar"
+part: 2
+order: 4
+description: "Cada passada lê um grafo e escreve outro. Dá mais trabalho? Dá menos, e de quebra a limpeza sai de graça."
+quiz:
+  question: "Uma passada decide que certa comparação não serve mais para nada. O que ela precisa fazer para tirá-la do grafo?"
+  options:
+    - text: "Remover a comparação do buffer e deslocar as seguintes."
+      correct: false
+      why: "O grafo de entrada não é alterado, e deslocar mudaria o índice de todo mundo."
+    - text: "Nada além de não a usar. A próxima cópia pula o que ninguém usa."
+      correct: true
+      why: "Com zero usos e sem efeitos, ela não passa do ShouldSkipOperation."
+    - text: "Marcar o bloco inteiro para revisão."
+      correct: false
+      why: "As passadas não revisitam blocos por causa disso. O contador de usos já basta."
+---
+
+## Mexer no lugar dói
+
+Imagine trocar uma operação por três no meio de um vetor. Ou você empurra tudo que vem depois, ou deixa um buraco e espalha ponteiros. E os índices que apontavam para lá?
+
+O Turboshaft evita a pergunta. Uma **copying phase** lê o grafo antigo do começo ao fim e vai escrevendo um novo. Trocar por três é escrever três. Apagar é deixar de escrever. A ordem na memória continua perfeita, porque acabou de ser produzida naquela ordem.
+
+<Diagram id="ts-troca">No fim da passada, os dois grafos trocam de papel. A memória do antigo é reaproveitada na próxima.</Diagram>
+
+São sempre os mesmos dois grafos, o principal e o *companion*, jogando pingue-pongue. Antes de escrever, a saída é esvaziada com um `Reset()`. No fim, `SwapWithCompanion` troca os ponteiros internos, e a próxima passada encontra o resultado no lugar de sempre.
+
+<Sources>
+<Src p="compiler/turboshaft/copying-phase.h#L117-L160">VisitGraph e Finalize</Src>
+<Src p="compiler/turboshaft/graph.h#L1076-L1112">GetOrCreateCompanion e SwapWithCompanion</Src>
+</Sources>
+
+## Faça você
+
+Aqui embaixo tem uma versão em miniatura. Escolha um programa e avance operação por operação. As caixas ligam e desligam os *reducers*, que são assunto da próxima lição; por ora, basta ver como a saída vai se formando.
+
+<CopyLab />
+
+Duas experiências valem a pena. No primeiro programa, vá até o fim e aperte **Copiar a saída**: as constantes que ficaram órfãs somem na segunda volta. Depois desligue só o `ValueNumbering` e refaça.
+
+## A agenda de/para
+
+Enquanto copia, a passada mantém uma tabela: a operação antiga `#50` virou a nova `#54`. Quando chegar alguém que usava a `#50`, é só consultar.
+
+```cpp v8="compiler/turboshaft/copying-phase.h:649,650,651,652,653,654,655,656,657,658" {3-4,7}
+bool VisitOpAndUpdateMapping(OpIndex index, const Block* input_block) {
+  if (Asm().current_block() == nullptr) return false;
+  OpIndex new_index =
+      VisitOpNoMappingUpdate<trace_reduction>(index, input_block);
+  const Operation& op = Asm().input_graph().Get(index);
+  if (CanBeUsedAsInput(op) && new_index.valid()) {
+    CreateOldToNewMapping(index, new_index);
+  }
+  return true;
+}
+```
+
+Quem está lá dentro de `VisitOpNoMappingUpdate` é o `switch` pelo tipo da operação, e cada caso manda para o reducer correspondente. Os blocos são visitados na ordem da árvore de dominadores. Traduzindo: só se entra num bloco depois de passar por todo bloco que obrigatoriamente vem antes dele, e assim as entradas já estão na agenda. O phi de laço, claro, continua sendo a exceção, resolvida com o mesmo provisório da lição anterior.
+
+<Sources>
+<Src p="compiler/turboshaft/copying-phase.h#L489-L505">VisitAllBlocks</Src>
+<Src p="compiler/turboshaft/copying-phase.h#L546-L716">VisitBlockBody e VisitOpNoMappingUpdate</Src>
+<Src p="compiler/turboshaft/copying-phase.h#L280-L397">ResolvePhi</Src>
+</Sources>
+
+## O lixo que se varre sozinho
+
+Antes de copiar uma operação, há um porteiro:
+
+```cpp v8="compiler/turboshaft/operations.h:11314,11315,11316,11317" {3}
+V8_EXPORT_PRIVATE V8_INLINE bool ShouldSkipOperation(const Operation& op) {
+  if (op.Is<DeadOp>()) return true;
+  return op.saturated_use_count.Is(0) && !op.IsRequiredWhenUnused();
+}
+```
+
+Nenhum uso e nenhum efeito que a torne obrigatória? Fica para trás. Vale para todas as passadas, sem que ninguém precise lembrar. Em `soma`, o teste de Smi gera uma comparação que logo perde a utilidade, e na cópia seguinte ela já não está lá.
+
+<Sources>
+<Src p="compiler/turboshaft/operations.h#L11308-L11317">ShouldSkipOperation</Src>
+</Sources>
+
+## O grafo engorda e emagrece
+
+Estas são as cópias que `soma` sofre. Contei as operações impressas depois de cada uma; o tempo é de uma compilação só, com `--turbo-stats`, e serve mais pela proporção do que pelo valor.
+
+| Depois de | Operações | Tempo |
+| --- | --- | --- |
+| `BuildGraph` | 44 | 0,082 ms |
+| `MachineLowering` | 68 | 0,101 ms |
+| `LoopUnrolling` | 122 | 0,066 ms |
+| `LoadElimination` | 106 | 0,076 ms |
+| `MemoryOptimization` | 129 | 0,065 ms |
+| `CodeEliminationAndSimplification` | 155 | 0,053 ms |
+
+O grafo termina três vezes e meia maior do que começou. Otimizar, aqui, quase nunca é encolher: é trocar uma operação cara e misteriosa por várias baratas e óbvias.
+
+<Sources>
+<Src p="compiler/turboshaft/pipelines.h#L250-L274">A ordem das passadas</Src>
+</Sources>

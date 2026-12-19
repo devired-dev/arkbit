@@ -1,0 +1,106 @@
+---
+title: "Contas repetidas"
+part: 2
+order: 6
+description: "Se a conta já foi feita e ninguém mexeu nos ingredientes, usa-se o resultado antigo. Saber que ninguém mexeu é a parte difícil."
+quiz:
+  question: "Uma mesma leitura `a.x` aparece duas vezes, com uma escrita em `b.y` no meio. O ValueNumbering junta as duas?"
+  options:
+    - text: "Sim, porque `b.y` é outro campo."
+      correct: false
+      why: "Ele não olha qual campo foi escrito. Essa análise fina é trabalho da eliminação de leituras."
+    - text: "Não, porque qualquer escrita muda a época."
+      correct: true
+      why: "Ele prefere perder a chance a arriscar. Leituras de épocas diferentes nunca são consideradas iguais."
+    - text: "Sim, mas só se as duas estiverem no mesmo bloco."
+      correct: false
+      why: "Estar no mesmo bloco não ajuda se houve uma escrita no caminho."
+---
+
+## Repetição que ninguém escreveu
+
+Você não escreve `a + b` duas vezes à toa. O compilador escreve. Cada `v[i]` precisa testar o tipo de `v`, cada teste precisa da máscara `1` e da constante `0`, e o código fica cheio de gêmeos que nunca apareceram no JavaScript.
+
+O **value numbering** resolve com uma tabela hash. Chegou uma operação? Se uma igual já foi emitida, usa-se aquela. “Igual” aqui é literal: mesmo tipo, mesmas opções, mesmas entradas.
+
+## Escrever para depois apagar
+
+A implementação tem um passo que parece ao contrário. Em vez de procurar e só então emitir, ela emite primeiro:
+
+```cpp v8="compiler/turboshaft/value-numbering-reducer.h:318,0,332,333,0,341,342,0,346,347,348,349" {3,9-10}
+OpIndex AddOrFind(OpIndex op_idx) {
+  // ...
+  Entry* entry = Find(op, &hash);
+  if (entry->IsEmpty()) {
+    // ...
+    return op_idx;
+  } else {
+    // ...
+    Next::RemoveLast(op_idx);
+    return entry->value;
+  }
+}
+```
+
+Faz sentido quando se lembra do buffer. Para calcular o hash e comparar, é cômodo ter a operação pronta na memória. Emitir custa empurrar um ponteiro, e desfazer, com `RemoveLast`, custa puxá-lo de volta. Só funciona porque a gêmea indesejada é sempre a última da fila.
+
+Em `soma`, um `d8` de debug com `--turboshaft-trace-gvn` conta 21 operações poupadas assim, somando todas as passadas.
+
+<Sources>
+<Src p="compiler/turboshaft/value-numbering-reducer.h#L29-L76">A explicação no cabeçalho</Src>
+<Src p="compiler/turboshaft/value-numbering-reducer.h#L317-L391">AddOrFind e Find</Src>
+</Sources>
+
+## Feita onde?
+
+Tem uma pegadinha. Num `if`, a conta feita do lado do `then` não serve para o lado do `else`: se o programa foi por ali, ela nunca aconteceu.
+
+A conta antiga só vale se estiver num bloco **dominante**, por onde se passa obrigatoriamente antes de chegar aqui. Como a cópia anda pela árvore de dominadores, a tabela acompanha: ao descer, acumula; ao subir para pegar outro ramo, esquece tudo que anotou naquela profundidade. Os esquecidos de cada nível ficam encadeados dentro da própria tabela, para não ser preciso varrê-la inteira.
+
+<Sources>
+<Src p="compiler/turboshaft/value-numbering-reducer.h#L393-L404">ClearCurrentDepthEntries</Src>
+</Sources>
+
+## Épocas
+
+Uma soma dá sempre o mesmo resultado. Uma leitura de memória depende de quando você leu.
+
+Para não complicar, o reducer mantém um contador chamado `current_epoch_`. Qualquer operação que possa escrever na memória soma 1. Duas leituras iguais só se juntam se foram feitas na mesma época, isto é, sem nenhuma escrita entre elas, em lugar nenhum.
+
+```cpp v8="compiler/turboshaft/value-numbering-reducer.h:241,242,243,244,245,246,247" {6}
+if (block->IsLoop()) {
+  // We assume that the backedge might invalidate everything that requires
+  // an epoch check. So, we increment the current_epoch, thus guaranteeing
+  // that we won't replace any CanRead operation in the loop by an operation
+  // from before the loop.
+  current_epoch_++;
+}
+```
+
+Esse trecho cuida do laço. Na entrada, o corpo ainda não foi visto, e lá pelo meio pode haver uma escrita que vai afetar a próxima volta. Na dúvida, a época avança, e nenhuma leitura de dentro se junta com uma de fora.
+
+É bem conservador, e tudo bem. A análise cuidadosa, que sabe *qual* campo foi escrito, existe e tem passada própria. Esta aqui roda o tempo todo, de carona, em quase todas as outras.
+
+<Sources>
+<Src p="compiler/turboshaft/value-numbering-reducer.h#L184-L248">As épocas</Src>
+</Sources>
+
+## Até desistir se repete
+
+Uma exceção simpática. Um `DeoptimizeIf` tem um efeito e tanto, já que pode abandonar a função, e a regra geral proibiria juntar dois. Mas se o primeiro não abandonou, o segundo, com a mesma condição, também não vai:
+
+```cpp v8="compiler/turboshaft/operations.h:4240,4241,4242,4243,4244,4245"
+bool EqualsForGVN(const DeoptimizeIfOp& other) const {
+  // As far as GVN is concerned, the `frame_state` and `parameters` don't
+  // matter: 2 DeoptimizeIf can be GVNed if they have the same `condition` and
+  // same `negated`, regardless of their `frame_state` and `parameters`.
+  return condition() == other.condition() && negated == other.negated;
+}
+```
+
+Nem o `FrameState` precisa bater. O do segundo jamais seria usado.
+
+<Sources>
+<Src p="compiler/turboshaft/value-numbering-reducer.h#L299-L315">EffectsAllowGVN</Src>
+<Src p="compiler/turboshaft/operations.h#L4240-L4251">DeoptimizeIfOp::EqualsForGVN</Src>
+</Sources>

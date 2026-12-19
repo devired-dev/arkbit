@@ -1,0 +1,118 @@
+---
+title: "Do mar aos blocos"
+part: 1
+order: 3
+description: "O grafo do TurboFan precisa ser traduzido nó por nó. O laço cria um problema: a primeira linha depende da última."
+quiz:
+  question: "Por que o phi de um laço é criado como `PendingLoopPhi`?"
+  options:
+    - text: "Porque o laço pode nunca executar."
+      correct: false
+      why: "Isso não atrapalha a tradução. O phi existe mesmo que o corpo não rode."
+    - text: "Porque uma das entradas dele só é traduzida no fim do corpo."
+      correct: true
+      why: "O valor da volta ainda não tem índice no grafo novo. Guarda-se o lugar e completa-se depois."
+    - text: "Porque o buffer pode crescer e mudar de endereço."
+      correct: false
+      why: "OpIndex é um deslocamento e sobrevive a isso."
+---
+
+## Alguém decide a ordem
+
+Antes da tradução, o scheduler do TurboFan pega o mar de nós e distribui cada um em um bloco. Com o nosso laço, um pedaço do resultado sai assim:
+
+```ir
+--- BLOCK B4 <- B3 ---
+  63: CheckedUint32Bounds(22, 99)
+  105: ChangeUint32ToUint64(63)
+  64: LoadElement(75, 105)
+  106: ChangeTaggedSignedToInt32(64)
+  47: Int32Add(63, 103)
+  45: CheckedInt32Add(21, 106)
+  48: JSStackCheck[JSIterationBody]
+  Goto -> B3
+```
+
+Os nomes mudam no Turboshaft, mas a história já está toda ali: conferir o índice, ler, tirar a tag, somar.
+
+Note uma coisa no grafo completo: existe um `B2`, antes do laço, com a primeira soma já feita. O TurboFan *descascou* o laço. A primeira volta foi copiada para fora, e com isso vários testes passam a valer por todas as outras: se `v` era um array de inteiros na primeira, o corpo do laço não precisa perguntar de novo. Você vai esbarrar nesse `i = 1` inicial até o fim da trilha.
+
+## Nó por nó
+
+O `GraphBuilder` percorre os blocos nessa ordem e, para cada nó, chama `Process`, que é um `switch` enorme. A maior parte dos casos é tradução ao pé da letra:
+
+```cpp v8="compiler/turboshaft/graph-builder.cc:560,561,562,0,564,565,566"
+#define BINOP_CASE(opcode, assembler_op) \
+  case IrOpcode::k##opcode:              \
+    return __ assembler_op(Map(node->InputAt(0)), Map(node->InputAt(1)));
+      // ...
+      BINOP_CASE(Int32Add, Word32Add)
+      BINOP_CASE(Int64Add, Word64Add)
+      BINOP_CASE(Int32Mul, Word32Mul)
+```
+
+O `__` assusta na primeira vez. É uma macro para `Asm()`, o montador do grafo, e lê-se como “emita”. `__ Word32Add(a, b)` escreve uma soma no grafo de saída e devolve o índice dela. `Map` faz o serviço de agenda: dado o nó antigo, qual é a operação nova?
+
+Às vezes um nó vira dois. O `CheckedUint32Bounds` do TurboFan, que confere e devolve o índice, é separado em uma `Comparison` e um `DeoptimizeIf`. Essa separação parece boba e vai render muito: a comparação, agora sozinha, é idêntica à que o `for` já fazia.
+
+<Sources>
+<Src p="compiler/turboshaft/graph-builder.cc#L271-L415">GraphBuilder::Run</Src>
+<Src p="compiler/turboshaft/graph-builder.cc#L560-L640">Os casos traduzidos direto</Src>
+<Src p="compiler/turboshaft/pipelines.cc#L198-L225">CreateGraphFromTurbofan</Src>
+</Sources>
+
+## O phi que chega antes da hora
+
+Traduzir em ordem tem uma regra confortável: quando você chega numa operação, as entradas dela já foram traduzidas. Com laços, a regra quebra. Olhe o total:
+
+```ir
+   38: Phi(#31, #52)
+   ...
+   52: WordBinopDeoptOnOverflow(#38, #50, #43)
+```
+
+O `#38` precisa do `#52`, que precisa do `#38`. Em qual começar?
+
+Começa-se pelo phi, mesmo incompleto. Ele entra como `PendingLoopPhi`, guardando só o valor de antes do laço. Quando a tradução termina o corpo e encontra o salto de volta, o valor que faltava já existe, e aí o provisório é trocado pelo definitivo:
+
+```cpp v8="compiler/turboshaft/graph-builder.cc:153,154,155,156,157,158,159,160,161,162,163,164,165,166,167" {10-13}
+void FixLoopPhis(BasicBlock* loop) {
+  DCHECK(loop->IsLoopHeader());
+  for (Node* node : *loop->nodes()) {
+    if (node->opcode() != IrOpcode::kPhi) {
+      continue;
+    }
+    OpIndex phi_index = Map(node);
+    PendingLoopPhiOp& pending_phi =
+        __ output_graph().Get(phi_index).Cast<PendingLoopPhiOp>();
+    __ output_graph().Replace<PhiOp>(
+        phi_index,
+        base::VectorOf({pending_phi.first(), Map(node->InputAt(1))}),
+        pending_phi.rep);
+  }
+}
+```
+
+É a única situação em que uma operação já escrita é sobrescrita. Serve porque o phi de laço tem tamanho conhecido, sempre duas entradas, e o novo nunca é maior que o espaço do antigo. O comentário lá no topo do `OperationBuffer` abre justamente essa exceção.
+
+<Sources>
+<Src p="compiler/turboshaft/graph-builder.cc#L153-L167">FixLoopPhis</Src>
+<Src p="compiler/turboshaft/graph.h#L35-L52">A exceção no buffer: ReplaceScope</Src>
+</Sources>
+
+## O mapa do caminho de volta
+
+Sobrou uma operação estranha, a `FrameState`. Ela não calcula nada e não vira instrução. É uma foto: se o código desistir naquele ponto, quais variáveis o interpretador precisa receber, e em que bytecode ele deve continuar?
+
+```ir
+   43: FrameState(#4, #1, #3, #0, #38, #39)[UNOPTIMIZED_FRAME, 4]
+   46: DeoptimizeIf(#40, #43)[negated, OutOfBounds]
+```
+
+`#38` e `#39` são `total` e `i`. O `4` é a posição do bytecode. Cada `DeoptimizeIf` aponta para a foto que deve usar, e por isso nenhuma passada pode jogar fora um valor que só um `FrameState` usa: ele pode fazer falta no pior momento.
+
+<Note>
+
+Ficou curioso com o outro lado dessa volta? Está em [Especulação e deopt](/v8/maglev/especulacao-e-deopt/).
+
+</Note>

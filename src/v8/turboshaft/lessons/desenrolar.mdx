@@ -1,0 +1,126 @@
+---
+title: "Desenrolar o laço"
+part: 3
+order: 8
+description: "O corpo é copiado quatro vezes e o programa fica 40% mais rápido, embora nenhum teste de saída tenha sumido."
+quiz:
+  question: "O laço desenrolado de `soma` ainda testa `i < length` quatro vezes por volta. O que ele deixou de fazer a cada elemento?"
+  options:
+    - text: "Verificar interrupções e saltar de volta para o começo."
+      correct: true
+      why: "Só a última cópia faz as duas coisas. As outras três seguem direto para a próxima."
+    - text: "Somar, já que as quatro somas viram uma só."
+      correct: false
+      why: "Não há vetorização aqui. São quatro somas, uma depois da outra."
+    - text: "Ler a memória, que agora vem toda de uma vez."
+      correct: false
+      why: "Cada cópia faz a sua própria leitura."
+---
+
+## O custo que não é da soma
+
+Olhe o que uma volta do laço faz: compara, lê, tira a tag, soma, confere o estouro, incrementa, verifica se alguém pediu interrupção, salta. A soma é uma linha no meio da burocracia.
+
+**Desenrolar** é copiar o corpo algumas vezes, para que parte dessa burocracia seja paga uma vez a cada várias somas.
+
+<Diagram id="ts-laco">Cada cópia ainda pode sair no meio, porque o array pode ter qualquer tamanho.</Diagram>
+
+## Vale a pena?
+
+Medi no mesmo `d8`, somando 300 mil vezes um array de mil inteiros, três rodadas de cada:
+
+| | Tempo |
+| --- | --- |
+| com a passada | 83 a 86 ms |
+| `--no-turboshaft-loop-unrolling` | 141 a 142 ms |
+
+São 40% a menos. Um laço com corpo grande ganharia bem menos, já que a burocracia pesaria menos na conta.
+
+## Quem pode
+
+Copiar código tem custo: mais bytes, mais pressão no cache de instruções, mais tempo de compilação. Os limites são poucos números, e um comentário ao lado admite que ainda vale a pena ajustá-los:
+
+```cpp v8="compiler/turboshaft/loop-unrolling-reducer.h:273,0,279,0,282,283,284"
+static constexpr size_t kMaxLoopSizeForFullUnrolling = 150;
+// ...
+static constexpr size_t kJSMaxLoopSizeForPartialUnrolling = 64;
+// ...
+static constexpr size_t kMaxLoopIterationsForFullUnrolling = 4;
+static constexpr size_t kMaxPartialUnrollingCount = 4;
+static constexpr size_t kMaxIterForStackCheckRemoval = 5000;
+```
+
+Laços com outro laço dentro ficam de fora. Laços que chamam função também, e dá para imaginar por quê: perto do custo de uma chamada, o salto economizado é troco.
+
+```cpp v8="compiler/turboshaft/loop-unrolling-reducer.h:208,209,210,211,212,213" {4-5}
+bool ShouldPartiallyUnrollLoop(const Block* loop_header) const {
+  DCHECK(loop_header->IsLoop());
+  LoopFinder::LoopInfo info = loop_finder_.GetLoopInfo(loop_header);
+  return !info.has_inner_loops && !info.has_any_call &&
+         info.op_count < kMaxLoopSizeForPartialUnrolling;
+}
+```
+
+<Sources>
+<Src p="compiler/turboshaft/loop-unrolling-reducer.h#L208-L284">Os critérios e os limites</Src>
+</Sources>
+
+## A cópia dentro da cópia
+
+Aqui se vê como a arquitetura ajuda. A passada já está copiando o grafo. Para desenrolar, quando chega ao `Goto` que entra no laço, ela simplesmente copia o mesmo pedaço de novo:
+
+```cpp v8="compiler/turboshaft/loop-unrolling-reducer.h:554,0,557,558,559,560,561,562,0,564,0,569,0,576" {10,14}
+for (size_t i = 0; i < unroll_count - 1; i++) {
+  // ...
+  bool is_last_iteration = i == unroll_count - 2;
+  bool skip_stack_check =
+      !is_last_iteration ||
+      stack_checks_to_remove_.contains(header->index().id());
+  ScopedModification<bool> inner_skip_stack_checks(&skip_next_stack_check_,
+                                                   skip_stack_check);
+  // ...
+  __ CloneSubGraph(loop_body, /* keep_loop_kinds */ false);
+  // ...
+}
+// ...
+__ Goto(output_graph_header);
+```
+
+`CloneSubGraph` visita os blocos do laço como se fosse a primeira vez. Na segunda cópia, o phi do `i` não é mais um phi: é o `i + 1` que a cópia anterior calculou. No final, um único `Goto` volta ao cabeçalho.
+
+Todas as cópias menos a última perdem o `JSStackCheck`, aquele teste que permite interromper um laço eterno. Adiar a resposta em quatro somas não faz diferença para ninguém.
+
+<Sources>
+<Src p="compiler/turboshaft/loop-unrolling-reducer.h#L516-L586">PartiallyUnrollLoop</Src>
+<Src p="compiler/turboshaft/copying-phase.h#L416-L467">CloneSubGraph</Src>
+</Sources>
+
+## Quando o laço some de vez
+
+Se o número de voltas é conhecido e pequeno, dá para ir além. Troque o `v.length` por um número:
+
+```js
+function quatro(v) {
+  let t = 0;
+  for (let i = 0; i < 4; i++) t += v[i];
+  return t;
+}
+```
+
+São no máximo 4 voltas e o corpo tem menos de 150 operações. O laço é desenrolado por inteiro, não sobra nenhum salto para trás, e cada `i` vira um número conhecido:
+
+```ir
+28: Load *(#23 + 8)
+42: Load *(#23 + 12)
+56: Load *(#23 + 16)
+72: Load *(#23 + 20)
+```
+
+Quatro leituras em endereços fixos. A conta `8 + i * 4` foi feita durante a compilação, pelos mesmos reducers de sempre, assim que o `i` virou constante.
+
+Um detalhe do grafo final: o teste do último elemento aparece como `6 < #25`, e não `3 < length`. O `#25` é o `length` ainda com a tag, e 6 é o 3 no mesmo formato.
+
+<Sources>
+<Src p="compiler/turboshaft/loop-unrolling-reducer.h#L665-L703">FullyUnrollLoop</Src>
+<Src p="compiler/turboshaft/loop-unrolling-reducer.cc#L47-L79">Descobrir quantas voltas o laço dá</Src>
+</Sources>

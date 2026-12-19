@@ -1,0 +1,120 @@
+---
+title: "Por que mais um grafo"
+part: 1
+order: 1
+description: "O TurboFan tinha uma representação famosa e elegante. O V8 resolveu trocá-la, e os motivos dizem muito sobre compiladores."
+quiz:
+  question: "Num sea of nodes, o que decide a posição de uma soma que não depende de mais nada além dos seus dois operandos?"
+  options:
+    - text: "A linha em que ela estava no código original."
+      correct: false
+      why: "Essa ordem se perde quando o grafo é montado. Só sobrevivem as dependências."
+    - text: "Ninguém, até o scheduler escolher um bloco para ela perto do fim."
+      correct: true
+      why: "É a graça e o problema da representação: a soma flutua, e depois alguém precisa achar um lugar para ela."
+    - text: "O registrador em que o resultado vai ficar."
+      correct: false
+      why: "Registradores são distribuídos bem depois, quando a ordem das instruções já está fechada."
+---
+
+## A função que vai nos acompanhar
+
+Esta trilha inteira gira em torno de cinco linhas:
+
+```js
+function soma(v) {
+  let total = 0;
+  for (let i = 0; i < v.length; i++) total += v[i];
+  return total;
+}
+```
+
+Parece pouco. Só que, para rodar bem, o V8 precisa descobrir que `v` é sempre um array de inteiros, conferir isso uma vez só, ler a memória sem passar do fim, vigiar se a soma estoura e ainda deixar o navegador interromper o laço se a aba travar. Tudo que aparece daqui para a frente saiu de um `d8` de verdade compilando essa função.
+
+Quando ela esquenta, o [TurboFan](/v8/turbofan/) assume. E o TurboFan, hoje, são dois compiladores emendados: uma metade antiga, que entende JavaScript, e uma nova, que entende a máquina. A nova se chama **Turboshaft**.
+
+<Diagram id="ts-caminho">O JavaScript ainda passa pela metade antiga. O WebAssembly já entra direto.</Diagram>
+
+## O mar de nós
+
+A metade antiga trabalha com uma representação chamada *sea of nodes*. Nela, uma operação é um nó solto, ligado só àquilo de que depende. Uma soma não mora em bloco nenhum. Ela boia por ali, e lá no fim um *scheduler* decide onde ancorá-la.
+
+No papel é lindo. Se duas somas são iguais, viram o mesmo nó sem esforço. Se uma conta dentro do laço não depende do laço, ela já não está presa a ele.
+
+O problema é que JavaScript quase não tem contas soltas. `v[i]` pode lançar exceção, chamar um getter, mudar o objeto. Um nó desses precisa de ordem, então ganha arestas extras, de *efeito* e de *controle*, que o amarram aos vizinhos. Some as arestas e o mar vira uma corda: quase tudo em fila, só que escrito de um jeito bem mais difícil de ler.
+
+## As contas do V8
+
+Em março de 2025 a equipe publicou [um balanço da mudança](https://v8.dev/blog/leaving-the-sea-of-nodes), assinado por Darius Mercadier, com queixas bem concretas:
+
+- percorrer o grafo dava por volta de 20 visitas para cada nó que de fato mudava;
+- os nós ficavam espalhados na memória, e a CPU errava o cache L1 umas 3 vezes mais do que no grafo novo. Em algumas passadas, 7;
+- a eliminação de leituras repetidas, reescrita para blocos, chegou a ficar 190 vezes mais rápida;
+- somando tudo, a compilação passou a levar metade do tempo.
+
+Repare que nenhum item fala do código gerado. O TurboFan já gerava código bom. O que doía era o preço de chegar lá e o esforço de mexer nele sem quebrar nada.
+
+## A volta aos blocos
+
+O Turboshaft faz o que os livros de compiladores fazem desde sempre, e o [Maglev](/v8/maglev/) também: um grafo de **blocos básicos**, cada um com uma lista de operações em ordem. Toda operação tem endereço certo desde o nascimento.
+
+Este é o corpo do nosso laço logo que entra no Turboshaft, com os detalhes mais compridos cortados:
+
+```ir
+LOOP B3 <- B2, B4
+   38: Phi(#31, #52)[Word32]
+   39: Phi(#26, #51)[Word32]
+   40: Comparison(#39, #19)[UnsignedLessThan, Word32]
+   41: Branch(#40)[B4, B5]
+
+BLOCK B4 <- B3
+   46: DeoptimizeIf(#40, #43)[negated, OutOfBounds]
+   47: Change(#39)[ZeroExtend, Word32, Word64]
+   48: Load *(#25 + 8 + #47*4) [TaggedSigned]
+   50: ConvertJSPrimitiveToUntagged(#48)[Int32, Smi]
+   51: WordBinop(#39, #26)[Add, Word32]
+   52: WordBinopDeoptOnOverflow(#38, #50, #43)[signed add]
+   57: JSStackCheck(#8, #55)[loop]
+   58: Goto()[B3]
+```
+
+Dá para ler de cima para baixo, e isso já é metade da vantagem. O `#38` é o total, o `#39` é o `i`. Se *phi* ainda soa estranho, a lição [Fluxo e SSA](/v8/maglev/fluxo-e-ssa/) explica com calma.
+
+Quer ver o seu? Com um `d8` compilado, é uma flag:
+
+```sh
+d8 --trace-turbo-graph --trace-turbo-filter=soma soma.js
+```
+
+## Onde ele entra
+
+No código, a costura entre as duas metades está exposta. Primeiro roda tudo que é do TurboFan, depois o grafo é convertido, e daí em diante só existe Turboshaft:
+
+```cpp v8="compiler/pipeline.cc:807,808,809,0,812,813,814,0,816,817,818,819,820,821,0,824,825,826" {1,5,10-11,16}
+  if (!state_->pipeline.CreateGraph(state_->linkage)) {
+    return AbortOptimization(BailoutReason::kTurbofanGraphBuildingFailed);
+  }
+  // ...
+  if (!state_->pipeline.OptimizeTurbofanGraph(state_->linkage)) {
+    return FAILED;
+  }
+  // ...
+  // We convert the turbofan graph to turboshaft.
+  if (!turboshaft_pipeline.CreateGraphFromTurbofan(&state_->data,
+                                                   state_->linkage)) {
+    state_->data.EndPhaseKind();
+    return FAILED;
+  }
+// ...
+if (!turboshaft_pipeline.OptimizeTurboshaftGraph(state_->linkage)) {
+  return FAILED;
+}
+```
+
+Guarde a existência daquele `if` sobre `turbolev`, umas linhas acima no arquivo. Ele é o futuro de que o post fala, e a trilha termina nele.
+
+<Sources>
+<Src p="compiler/pipeline.cc#L785-L832">PipelineCompilationJob::ExecuteJobImpl</Src>
+<Src p="compiler/turboshaft/pipelines.h#L221-L285">Pipeline::OptimizeTurboshaftGraph</Src>
+<Src p="compiler/turboshaft/phase.h#L181">enum class TurboshaftPipelineKind</Src>
+</Sources>

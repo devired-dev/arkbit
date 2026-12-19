@@ -1,0 +1,123 @@
+---
+title: "Outras portas de entrada"
+part: 4
+order: 13
+description: "WebAssembly, as funções internas do V8 e um front-end novo em folha também terminam aqui."
+quiz:
+  question: "O que o modo `turbolev` aproveita do Maglev?"
+  options:
+    - text: "O gerador de código de máquina."
+      correct: false
+      why: "O código continua saindo do back-end do Turboshaft, que otimiza bem mais."
+    - text: "O grafo, com seus blocos e tipos já descobertos."
+      correct: true
+      why: "Ele substitui o mar de nós como ponto de partida, e o scheduler deixa de ser necessário."
+    - text: "Só a lista de funções para otimizar."
+      correct: false
+      why: "Quem escolhe as funções é o TieringManager, em qualquer modo."
+---
+
+## Um back-end, vários clientes
+
+Nada no buffer de operações sabe o que é JavaScript. Um `Load` é um `Load`. Essa neutralidade foi cobrada desde cedo, e o próprio código enumera os fregueses:
+
+```cpp v8="compiler/turboshaft/phase.h:181"
+enum class TurboshaftPipelineKind { kJS, kWasm, kCSA, kTSABuiltin, kJSToWasm };
+```
+
+`kJS` é o caminho que seguimos. Os outros merecem uma visita rápida.
+
+<Sources>
+<Src p="compiler/turboshaft/phase.h#L181">TurboshaftPipelineKind</Src>
+</Sources>
+
+## WebAssembly
+
+Um módulo Wasm chega com tipos declarados e blocos bem formados. Passar isso por um mar de nós era jogar fora a ordem para depois pagar um scheduler que a reinventasse. Hoje ele entra direto no Turboshaft.
+
+As passadas são quase as mesmas, em outra ordem e com outras doses. O desenrolar, por exemplo, aceita laços de até 80 operações, contra 64 no JavaScript. E há passadas só dele, como a que usa os tipos do WasmGC para eliminar conversões e testes de nulo.
+
+```cpp v8="compiler/pipeline.cc:3062,0,3065,3066,0,3068,3069,3070,0,3077"
+if (v8_flags.wasm_loop_unrolling) {
+  // ...
+  CHECK(turboshaft_pipeline.Run<turboshaft::LoopUnrollingPhase>());
+}
+// ...
+if (v8_flags.wasm_opt && uses_wasm_gc_features) {
+  CHECK(turboshaft_pipeline.Run<turboshaft::WasmGCOptimizePhase>());
+}
+// ...
+CHECK(turboshaft_pipeline.Run<turboshaft::WasmLoweringPhase>());
+```
+
+Se a palavra *Liftoff* não diz nada a você, comece por [WebAssembly](/v8/wasm/).
+
+<Sources>
+<Src p="compiler/pipeline.cc#L3050-L3108">As passadas do Wasm</Src>
+<Src p="compiler/turboshaft/loop-unrolling-reducer.h#L279-L281">Os limites de cada um</Src>
+</Sources>
+
+## O próprio V8
+
+Boa parte da biblioteca padrão é escrita em Torque e em *CodeStubAssembler*, linguagens internas que viram código de máquina quando o V8 é compilado. Essas [builtins](/v8/builtins/) também passam pelo Turboshaft no caminho. O `Array.prototype.map` que você chama foi otimizado pelos mesmos reducers que acabaram com o teste de limite de `soma`, só que na máquina de quem gerou o binário.
+
+<Sources>
+<Src p="compiler/pipeline.cc#L2491-L2499">O pipeline das builtins</Src>
+</Sources>
+
+## Turbolev
+
+Falta a última peça. O JavaScript ainda entra pelo mar de nós, e o plano é que deixe de entrar.
+
+O [Maglev](/v8/maglev/) já lê o bytecode, consulta o feedback e monta um grafo em blocos. Por que fazer isso duas vezes, com dois códigos diferentes? Com a flag `turbolev`, o grafo do Maglev é traduzido direto para o do Turboshaft:
+
+<Diagram id="ts-turbolev">O caminho de baixo não precisa de scheduler, porque a ordem nunca se perdeu.</Diagram>
+
+A tradução tem a cara do `GraphBuilder` da terceira lição, com um método para cada tipo de nó:
+
+```cpp v8="compiler/turboshaft/turbolev-graph-builder.cc:4926,4927,4928,4929,4930,4931,4932,4933,4934,4935"
+#define PROCESS_INT32_BITWISE_BINOP(Name)                               \
+  maglev::ProcessResult Process(maglev::Int32Bitwise##Name* node,       \
+                                const maglev::ProcessingState& state) { \
+    SetMap(node, __ Word32Bitwise##Name(Map(node->LeftInput()),         \
+                                        Map(node->RightInput())));      \
+    return maglev::ProcessResult::kContinue;                            \
+  }
+  PROCESS_INT32_BITWISE_BINOP(And)
+  PROCESS_INT32_BITWISE_BINOP(Or)
+  PROCESS_INT32_BITWISE_BINOP(Xor)
+```
+
+Com `--turbolev`, a nossa `soma` entra no Turboshaft com outra aparência. O laço já vem descascado, as tags já vêm desmontadas em `TaggedBitcast` e `Shift`, e a comparação do `for` aparece com sinal:
+
+```ir
+LOOP B5 <- B3, B6
+   39: Phi(#7, #61)[Word32]
+   40: Phi(#35, #60)[Word32]
+   41: Comparison(#39, #26)[SignedLessThan, Word32]
+   42: Branch(#41)[B6, B7]
+
+BLOCK B6 <- B5
+   48: Comparison(#39, #26)[UnsignedLessThan, Word32]
+   49: DeoptimizeIf(#48, #45)[negated, OutOfBounds]
+```
+
+Lembra do teste de limite que sumiu por ser a *mesma* comparação? Aqui são duas, uma com sinal e outra sem, e uma não responde a outra. Fui conferir o grafo final: os quatro `DeoptimizeIf` de limite, um por cópia do laço, continuam lá. No commit que estudamos a flag vem desligada, e este é o tipo de diferença que ainda dá para ver a olho nu.
+
+<Sources>
+<Src p="compiler/turboshaft/pipelines.h#L184-L216">CreateGraphWithMaglev</Src>
+<Src p="compiler/turboshaft/turbolev-graph-builder.cc#L4926-L4936">Operações de 32 bits, traduzidas</Src>
+<Src p="flags/flag-definitions.h#L1770-L1772">A flag</Src>
+</Sources>
+
+## Para continuar sozinho
+
+O `d8` é o melhor professor daqui em diante. Três flags para começar, todas usadas nesta trilha:
+
+```sh
+d8 --trace-turbo-graph --trace-turbo-filter=f arquivo.js   # o grafo após cada passada
+d8 --print-opt-code --print-opt-code-filter=f arquivo.js   # o código de máquina
+d8 --turbo-stats arquivo.js                                # quanto cada passada demorou
+```
+
+Pegue uma função sua, pequena, e mude uma coisa por vez. Troque `v.length` por um argumento e procure o `OutOfBounds`. Ponha uma chamada no meio do laço e veja o desenrolar desistir.

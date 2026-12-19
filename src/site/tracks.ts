@@ -1,7 +1,8 @@
 import { MAGLEV } from '~/v8/maglev/track';
+import { TURBOSHAFT } from '~/v8/turboshaft/track';
 import { GC } from '~/v8/gc/track';
 import { REACT } from '~/react/track';
 import { RUST } from '~/rust/track';
 import { GHC } from '~/ghc/track';
 
-export const TRACKS = [MAGLEV, GC, REACT, RUST, GHC];
+export const TRACKS = [MAGLEV, TURBOSHAFT, GC, REACT, RUST, GHC];

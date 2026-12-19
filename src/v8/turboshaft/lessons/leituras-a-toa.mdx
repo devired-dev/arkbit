@@ -1,0 +1,131 @@
+---
+title: "Leituras à toa"
+part: 3
+order: 9
+description: "Você acabou de escrever em `a.x`. Precisa ler de volta? Depende de uma pergunta incômoda: será que `b` é o `a`?"
+quiz:
+  question: "`a.x = 1; b.x = 2; return a.x`. Quando `a` e `b` têm o mesmo map, por que o V8 lê `a.x` de novo?"
+  options:
+    - text: "Porque a primeira escrita pode não ter chegado à memória."
+      correct: false
+      why: "Dentro da mesma thread, uma leitura sempre enxerga as escritas anteriores."
+    - text: "Porque `a` e `b` podem ser o mesmo objeto, e aí o resultado é 2."
+      correct: true
+      why: "Chame a função como troca(o, o). Devolver 1 direto estaria errado."
+    - text: "Porque `x` pode ter um getter."
+      correct: false
+      why: "O map já foi conferido, e com ele se sabe que x é um campo comum."
+---
+
+## O caderno de anotações
+
+A passada `LoadElimination` mantém uma tabela com o que sabe da memória: no endereço tal, o valor é a operação tal. Aprende de dois jeitos. Uma escrita conta o que foi escrito, e uma leitura conta o que foi lido. Na próxima vez que alguém quiser aquele endereço, o valor já está na mão.
+
+```cpp v8="compiler/turboshaft/late-load-elimination-reducer.cc:389,0,402,403,0,409,0,412,0,428,429" {1,3,10}
+  if (MemorySlotValue existing = memory_.Find(load); existing.valid()) {
+      // ...
+      replacements_[op_idx] = Replacement::LoadElimination(existing.value());
+      return;
+    // ...
+  }
+  // ...
+  replacements_[op_idx] = Replacement::None();
+  // ...
+  memory_.Insert(load, op_idx);
+}
+```
+
+Achou, anota a substituição e vai embora. Não achou, deixa a leitura como está e registra o resultado para o próximo.
+
+O nome da classe tem um *Late* na frente porque o TurboFan já fez uma limpeza parecida lá atrás. Esta pega o que só apareceu depois, com o laço desenrolado e o `CheckMaps` desmontado.
+
+<Sources>
+<Src p="compiler/turboshaft/late-load-elimination-reducer.h#L46-L138">A explicação completa, no cabeçalho</Src>
+<Src p="compiler/turboshaft/late-load-elimination-reducer.cc#L354-L429">ProcessLoad</Src>
+</Sources>
+
+## A pergunta incômoda
+
+```js
+function troca(a, b) { a.x = 1; b.x = 2; return a.x; }
+```
+
+Parece óbvio que devolve 1. Agora chame `troca(o, o)`.
+
+<Diagram id="ts-alias">Dois nomes podem apontar para o mesmo lugar. Em compiladores, isso se chama *aliasing*.</Diagram>
+
+O compilador não tem como saber, então a escrita em `b.x` apaga da tabela tudo que se sabia sobre aquele deslocamento, em qualquer objeto. No grafo final, a última leitura está lá, firme:
+
+```ir
+26: Store *(#3 + 12) = #25
+37: Store *(#4 + 12) = #36
+38: Load *(#3 + 12)
+39: Return(#38)
+```
+
+## Formatos diferentes, objetos diferentes
+
+Mude um nome:
+
+```js
+function dif(a, b) { a.x = 1; b.z = 2; return a.x; }
+```
+
+`x` e `z` ficam no mesmo deslocamento, 12 bytes, cada um no seu objeto. Pela regra acima a leitura continuaria. Mas ela some, e a função devolve a constante 1 sem tocar na memória.
+
+É que os dois objetos passaram por um `CheckMaps`, e os maps são diferentes. Um objeto só tem um map por vez; se `a` tem um e `b` tem outro, são dois objetos. Nesse caso o próprio TurboFan já tinha resolvido antes. No Turboshaft, quem carrega essa informação é o `AssumeMap`, aquele bilhete da lição passada.
+
+Há mais uma brecha. Um objeto que a própria função acabou de criar, e que ainda não foi entregue a ninguém, não pode ser o `b` de nenhum argumento.
+
+## No laço desenrolado
+
+O caso que justifica a passada inteira é este:
+
+```js
+function conta(o, v) {
+  for (let i = 0; i < v.length; i++) o.n += v[i];
+  return o.n;
+}
+```
+
+Cada volta lê `o.n`, soma e escreve `o.n`. Depois de desenrolar, são quatro leituras do mesmo campo por volta. Veja o que sobra:
+
+```ir
+BLOCK B4        75: Load  *(#3 + 12)
+                91: Store *(#3 + 12) = #89
+BLOCK B6       113: Store *(#3 + 12) = #111
+BLOCK B8       135: Store *(#3 + 12) = #133
+BLOCK B10      157: Store *(#3 + 12) = #155
+```
+
+Uma leitura, na primeira cópia. As outras três pegaram direto o valor que a cópia anterior acabara de escrever.
+
+E por que a primeira ficou, se antes do laço alguém já tinha lido `o.n`? Porque a última cópia escreve nele. Ao chegar ao fim do corpo, a análise volta ao cabeçalho com essa notícia, vê que o que sabia não vale para a segunda volta e refaz o laço, agora sem contar com aquilo.
+
+As escritas continuam todas. Entre uma e outra pode haver um deopt, e o interpretador precisa encontrar `o.n` em dia.
+
+<Sources>
+<Src p="compiler/turboshaft/late-load-elimination-reducer.cc#L35-L87">Run: revisitar laços</Src>
+<Src p="compiler/turboshaft/late-load-elimination-reducer.cc#L462-L536">ProcessStore</Src>
+</Sources>
+
+## E uma chamada?
+
+Apaga quase tudo. Uma função desconhecida pode alcançar qualquer objeto que já tenha circulado, e a tabela volta praticamente a zero:
+
+```cpp v8="compiler/turboshaft/late-load-elimination-reducer.cc:617,618,619,620,0,622,623,624" {8}
+if (!op.Effects().can_write()) {
+  TRACE(">> Call doesn't write, skipping");
+  return;
+}
+// ...
+// The call could modify arbitrary memory, so we invalidate every
+// potentially-aliasing object.
+memory_.InvalidateMaybeAliasing();
+```
+
+Escapam os objetos recém-criados que nunca saíram da função e as leituras marcadas como imutáveis. Se você já ouviu que copiar `this.x` para uma variável local ajuda em laços com chamadas, o motivo é este.
+
+<Sources>
+<Src p="compiler/turboshaft/late-load-elimination-reducer.cc#L584-L633">ProcessCall</Src>
+</Sources>

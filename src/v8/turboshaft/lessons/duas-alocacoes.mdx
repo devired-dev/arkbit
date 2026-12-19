@@ -1,0 +1,121 @@
+---
+title: "Duas alocações, uma conferência"
+part: 3
+order: 10
+description: "Criar um objeto é somar no topo da heap e ver se coube. Para dois objetos seguidos, uma conferida serve."
+quiz:
+  question: "Por que uma alocação dentro de um laço não é dobrada numa alocação feita antes dele?"
+  options:
+    - text: "Porque objetos de laço vivem mais."
+      correct: false
+      why: "A duração do objeto não entra nessa conta."
+    - text: "Porque não se sabe quantas voltas o laço dá, e o espaço a reservar não teria tamanho."
+      correct: true
+      why: "A reserva precisa ser um número conhecido na compilação."
+    - text: "Porque o coletor pode rodar durante o laço."
+      correct: false
+      why: "Pode mesmo, mas a reserva falharia antes disso: ninguém saberia de quanto ela deve ser."
+---
+
+## O que é alocar, por dentro
+
+Na trilha do coletor de lixo, [alocar](/v8/gc/alocar/) era empurrar um ponteiro. Agora dá para ver quem escreve esse empurrão dentro da sua função. Até aqui o grafo tinha uma operação `Allocate`, e a passada `MemoryOptimization` a desmonta: ler o topo, somar o tamanho, comparar com o limite, gravar o novo topo. Se não couber, chamar `AllocateInYoungGeneration`.
+
+`soma` só aloca quando o total não cabe num Smi, então vamos trocar de cobaia:
+
+```js
+function par(x) { return { x, dentro: { y: x } }; }
+```
+
+Dois objetos, um de 20 e outro de 16 bytes. Antes da passada, duas operações `Allocate`. Depois, uma comparação só.
+
+<Diagram id="ts-dobra">O segundo objeto entra num espaço que já estava reservado.</Diagram>
+
+## A dobra
+
+Antes de copiar qualquer coisa, um analisador percorre o grafo lembrando da última alocação e de quanto ela já reservou. Se a próxima tem tamanho conhecido e cabe no limite de um objeto comum, pega carona:
+
+```cpp v8="compiler/turboshaft/memory-optimization-reducer.cc:127,128,129,130,131,132,133,134,135,136,137,138,139" {7-9}
+if (allocation_folding == AllocationFolding::kDoAllocationFolding &&
+    state.last_allocation && new_size.has_value() &&
+    state.reserved_size.has_value() &&
+    alloc.type == state.last_allocation->type &&
+    alloc.type != AllocationType::kSharedOld &&
+    *new_size <= kMaxRegularHeapObjectSize - *state.reserved_size) {
+  state.reserved_size =
+      static_cast<uint32_t>(*state.reserved_size + *new_size);
+  folded_into[&alloc] = state.last_allocation;
+  uint32_t& max_reserved_size = reserved_size[state.last_allocation];
+  max_reserved_size = std::max(max_reserved_size, *state.reserved_size);
+  return;
+}
+```
+
+No grafo de `par`, o `36` aparece sozinho, sem que ninguém o tenha escrito no JavaScript:
+
+```ir
+14: Load *(new_allocation_info_top)
+17: Constant()[word64: 36]
+21: Load *(new_allocation_info_limit)
+22: WordBinop(#14, #17)[Add]
+23: Comparison(#22, #21)[UnsignedLessThan]
+24: Branch(#23)[B3, B2, True]
+```
+
+No x64, a conferência inteira é um `leaq rdi,[rcx+0x24]`, um `cmpq` e um salto. `0x24` é 36.
+
+Num laço a história acaba. Reservar antes espaço para todas as voltas exigiria saber quantas são, e por isso o salto de volta zera a reserva.
+
+<Sources>
+<Src p="compiler/turboshaft/memory-optimization-reducer.h#L108-L145">A ideia geral</Src>
+<Src p="compiler/turboshaft/memory-optimization-reducer.cc#L80-L149">ProcessAllocation e o caso do laço</Src>
+<Src p="compiler/turboshaft/memory-optimization-reducer.h#L300-L312">O caminho da alocação dobrada</Src>
+<Src p="compiler/turboshaft/memory-optimization-reducer.h#L407-L444">O caminho completo</Src>
+</Sources>
+
+## A barreira que caiu junto
+
+Toda vez que um objeto passa a apontar para outro, o V8 precisa de uma [write barrier](/v8/gc/write-barrier/) para avisar o coletor. É um teste curto, mas aparece em toda escrita de ponteiro.
+
+Aqui dá para dispensar. Se o objeto que recebe o ponteiro é o que a função acabou de alocar, e nada alocou no meio, ele está com certeza na geração jovem, e o coletor não precisa de aviso.
+
+```cpp v8="compiler/turboshaft/memory-optimization-reducer.h:178,179"
+if (IsPartOfLastAllocation(&object)) return true;
+if (!ValueNeedsWriteBarrier(&input_graph, value, isolate_)) return true;
+```
+
+A segunda linha cobre outro caso comum: escrever um Smi ou uma constante que nunca se move também não interessa ao coletor. Antes da passada, o grafo de `par` tinha `PointerWriteBarrier` em quatro escritas. Depois, nenhuma.
+
+<Sources>
+<Src p="compiler/turboshaft/memory-optimization-reducer.h#L34-L48">ValueNeedsWriteBarrier</Src>
+<Src p="compiler/turboshaft/memory-optimization-reducer.h#L167-L189">SkipWriteBarrier</Src>
+</Sources>
+
+## Duas escritas num tapa
+
+A última faxina acontece na passada seguinte. Todo objeto novo tem dois campos internos, um para propriedades extras e outro para elementos, e os dois começam apontando para o mesmo array vazio. São 4 bytes cada um, lado a lado.
+
+<Pair>
+<Side title="Antes">
+
+```ir
+44: Store *(#42 + 4) = #11   FixedArray[0]
+46: Store *(#42 + 8) = #11   FixedArray[0]
+```
+
+</Side>
+<Side title="Depois">
+
+```ir
+57: Constant()[word64: 8680128907237]
+58: Store *(#55 + 4) = #57
+```
+
+</Side>
+</Pair>
+
+O número esquisito, em hexadecimal, é `0x7e5000007e5`: o mesmo ponteiro comprimido, `0x7e5`, repetido duas vezes. Uma escrita de 8 bytes preenche os dois campos.
+
+<Sources>
+<Src p="compiler/turboshaft/code-elimination-and-simplification-phase.cc#L26-L49">A passada onde isso acontece</Src>
+</Sources>

@@ -1,0 +1,108 @@
+---
+title: "A pilha de reducers"
+part: 2
+order: 5
+description: "Uma passada é uma lista de classes empilhadas por template. Cada operação cai por elas, e qualquer uma pode interceptar."
+quiz:
+  question: "Dentro de um reducer, qual a diferença entre `Next::ReduceWordBinop(...)` e `__ Word32Add(...)`?"
+  options:
+    - text: "Nenhuma, o segundo é só um atalho."
+      correct: false
+      why: "Os dois acabam emitindo uma soma, mas entram na pilha em pontos diferentes."
+    - text: "O primeiro segue para o reducer de baixo. O segundo recomeça do topo da pilha."
+      correct: true
+      why: "É assim que uma operação recém-inventada também ganha a chance de ser simplificada por todos."
+    - text: "O primeiro escreve no grafo de entrada e o segundo, no de saída."
+      correct: false
+      why: "Nenhum dos dois toca no grafo de entrada."
+---
+
+## Várias otimizações, uma viagem
+
+Se cada otimização fosse uma passada, o grafo seria copiado dezenas de vezes. Dá para fazer melhor: já que estamos visitando cada operação, por que não mostrá-la a vários interessados de uma vez?
+
+Esses interessados são os **reducers**. Uma passada é a lista deles:
+
+```cpp v8="compiler/turboshaft/loop-unrolling-phase.cc:21,22,23"
+turboshaft::CopyingPhase<LoopStackCheckElisionReducer, LoopUnrollingReducer,
+                         MachineOptimizationReducer,
+                         ValueNumberingReducer>::Run(data, temp_zone);
+```
+
+A ordem é a ordem da fila. O `LoopStackCheckElision` vê primeiro, o `ValueNumbering` por último, e depois de todos existe um que ninguém precisa escrever na lista, o `GraphEmitter`, que grava no buffer.
+
+<Diagram id="ts-pilha">Descendo, cada reducer pode passar adiante, trocar por outra coisa ou responder com um valor que já existia.</Diagram>
+
+## Um por dentro do outro
+
+Por baixo é herança. Cada reducer é um template que recebe como parâmetro a classe da qual vai herdar, chamada de `Next`:
+
+```cpp v8="compiler/turboshaft/late-load-elimination-reducer.h:1098,1099"
+template <class Next>
+class V8_EXPORT_PRIVATE LateLoadEliminationReducer : public Next {
+```
+
+Juntar a lista é encaixar um no outro, e o resultado é uma única classe gigante, montada pelo compilador de C++. Não há chamada virtual nem lista percorrida em tempo de execução. Um reducer que não se interessa por somas simplesmente não define `ReduceWordBinop`, herda o do vizinho, e o custo dele para uma soma é zero.
+
+<Sources>
+<Src p="compiler/turboshaft/assembler.h#L976-L1007">BuildReducerStack</Src>
+<Src p="compiler/turboshaft/copying-phase.h#L1104-L1132">CopyingPhase</Src>
+</Sources>
+
+## Um reducer de verdade
+
+O `MachineOptimizationReducer` é o da aritmética. O começo do método para contas com inteiros:
+
+```cpp v8="compiler/turboshaft/machine-optimization-reducer.h:753,754,0,770,771,772,773,0,776,777,778,779,780" {7,12}
+V<Word> REDUCE(WordBinop)(V<Word> left, V<Word> right, WordBinopOp::Kind kind,
+                          WordRepresentation rep) {
+  // ...
+  // Place constant on the right for commutative operators.
+  if (WordBinopOp::IsCommutative(kind) && matcher_.Is<ConstantOp>(left) &&
+      !matcher_.Is<ConstantOp>(right)) {
+    return ReduceWordBinop(right, left, kind, rep);
+  // ...
+  if (uint64_t k1, k2; matcher_.MatchIntegralWordConstant(left, rep, &k1) &&
+                       matcher_.MatchIntegralWordConstant(right, rep, &k2)) {
+    switch (kind) {
+      case Kind::kAdd:
+        return __ WordConstant(k1 + k2, rep);
+```
+
+Primeiro ele arruma a casa, pondo a constante sempre à direita. Daí em diante basta tratar `x + 2`, porque `2 + x` deixou de existir. Depois, se os dois lados são constantes, faz a conta ali mesmo. Mais abaixo vêm dezenas de regrinhas no mesmo espírito: somar zero, multiplicar por potência de dois, dividir por constante sem usar divisão.
+
+Observe os dois jeitos de responder. Na linha da troca, ele se chama de novo. Na da conta, usa `__`, que recomeça **do topo**. A constante que ele inventou vai passar por toda a fila, como se tivesse vindo do grafo original.
+
+<Sources>
+<Src p="compiler/turboshaft/machine-optimization-reducer.h#L55-L110">A lista de exemplos no cabeçalho</Src>
+<Src p="compiler/turboshaft/machine-optimization-reducer.h#L753-L830">REDUCE(WordBinop)</Src>
+</Sources>
+
+## Flagrante
+
+Um `d8` de debug com `--turboshaft-trace-reduction` narra a cópia. `o` é operação antiga, `n` é nova:
+
+```ir
+╭── o13:    ObjectIs(#o3)[Smi]
+│   n13:    Constant()[word32: 1]
+│   n14:    WordBinop(#n3, #n13)[BitwiseAnd, Word32]
+│   n15:    Constant()[word32: 0]
+╰─> n16:    Comparison(#n14, #n15)[Equal, Word32]
+
+╭── o14:    DeoptimizeIf(#o13, #o10)[Smi]
+╰─> n17:    DeoptimizeIf(#n14, #n10)[negated, Smi]
+
+╭── o20:    Constant()[word32: 0]
+╰─> #n15
+```
+
+Três histórias curtas. Na primeira, o `MachineLowering` trocou a pergunta “é Smi?” por quatro operações que a CPU entende.
+
+Na segunda houve uma esperteza do `MachineOptimization`. O `DeoptimizeIf` deveria perguntar se `n14 == 0`, mas isso é o mesmo que perguntar pelo próprio `n14` ao contrário. Ele pulou a comparação, ganhou o `negated`, e a `n16` ficou sem usuário. A próxima cópia a esquece.
+
+E na terceira, nada foi escrito. A seta aponta para uma operação que já existia. Quem fez isso é o reducer da próxima lição.
+
+<Sources>
+<Src p="compiler/turboshaft/machine-optimization-reducer.h#L2149-L2171">REDUCE(DeoptimizeIf)</Src>
+<Src p="compiler/turboshaft/assembler.h#L1194-L1247">GraphEmitter</Src>
+</Sources>
