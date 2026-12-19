@@ -13,7 +13,7 @@ export const transformerSourceLines = (attr, toUrl, root) => {
       if (!o) return;
       const real = o.lines[n - 1];
       node.children.unshift(real
-        ? el('a', { class: 'ln', href: `${toUrl(o.file)}#L${real}`, 'data-n': real, 'aria-label': `Linha ${real} no GitHub`, ...out })
+        ? el('a', { class: 'ln', href: toUrl(`${o.file}#L${real}`), 'data-n': real, 'aria-label': `Linha ${real} no código-fonte`, ...out })
         : el('span', { class: 'ln' }));
     },
     root(tree) {
@@ -22,7 +22,7 @@ export const transformerSourceLines = (attr, toUrl, root) => {
       const count = this.lines.length;
       if (o.lines.length !== count) throw new Error(`${o.file}: o trecho tem ${count} linhas, mas ${attr}="" lista ${o.lines.length}`);
       const real = o.lines.filter(Boolean), a = Math.min(...real), b = Math.max(...real);
-      const link = el('a', { class: 'code-src', href: `${toUrl(o.file)}#L${a}-L${b}`, ...out }, [
+      const link = el('a', { class: 'code-src', href: toUrl(`${o.file}#L${a}-L${b}`), ...out }, [
         { type: 'text', value: root + o.file }, el('span', {}, [{ type: 'text', value: `${a}-${b}` }]),
       ]);
       tree.children = [el('div', { class: 'code sourced' }, [link, ...tree.children])];
