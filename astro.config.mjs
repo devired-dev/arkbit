@@ -4,11 +4,12 @@ import { transformerMetaHighlight } from '@shikijs/transformers';
 import { ir, tree, theme } from './src/lesson/code-theme.mjs';
 import { transformerV8Lines } from './src/v8/source.mjs';
 import { transformerReactLines } from './src/react/source.mjs';
+import { transformerRustLines } from './src/rust/source.mjs';
 
 export default defineConfig({
   integrations: [mdx()],
   trailingSlash: 'always',
   markdown: {
-    shikiConfig: { theme, langs: [ir, tree], transformers: [transformerMetaHighlight(), transformerV8Lines(), transformerReactLines()] },
+    shikiConfig: { theme, langs: [ir, tree], transformers: [transformerMetaHighlight(), transformerV8Lines(), transformerReactLines(), transformerRustLines()] },
   },
 });
