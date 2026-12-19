@@ -1,0 +1,87 @@
+---
+import '~/lesson/lab.css';
+---
+<ark-binder-lab class="lab">
+  <div class="lab-ops" role="group" aria-label="Chamadas">
+    <button type="button" data-send="app"><code>soma(5)</code></button>
+    <button type="button" data-send="oneway"><code>zera()</code>, oneway</button>
+    <button type="button" data-send="outro">Outro app chama <code>soma(5)</code></button>
+    <button type="button" class="binder-reset" data-reset>Recomeçar</button>
+  </div>
+  <p class="binder-note" aria-live="polite" data-note></p>
+  <div class="binder-sides">
+    <section>
+      <h3>Quem chama</h3>
+      <dl><dt>aplicativo</dt><dd data-client="app"></dd><dt>outro aplicativo</dt><dd data-client="outro"></dd></dl>
+    </section>
+    <section>
+      <h3>Driver no kernel</h3>
+      <dl><dt>fila do processo</dt><dd data-queue="todo"></dd><dt>fila oneway do objeto</dt><dd data-queue="async"></dd></dl>
+    </section>
+    <section>
+      <h3>Serviço</h3>
+      <dl>{[0, 1].map((i) => <><dt>thread {i + 1}</dt><dd data-thread={i}></dd></>)}</dl>
+      <div class="binder-done">{[0, 1].map((i) => <button type="button" data-finish={i}>Terminar a {i + 1}</button>)}</div>
+    </section>
+  </div>
+</ark-binder-lab>
+<style is:global>
+  ark-binder-lab h3 { margin: 0 0 12px !important; font: 400 19px/1.2 var(--display) !important; color: var(--muted); letter-spacing: 0; }
+  .lab-ops .binder-reset { margin-left: auto; }
+  .prose .binder-note { max-width: none; min-height: 5em; margin: 0; padding: 16px 20px; border-bottom: 1px solid var(--line); color: var(--head); font-size: 17px; line-height: 1.55; }
+  .binder-sides { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .binder-sides section { padding: 18px 20px; min-width: 0; }
+  .binder-sides section + section { border-left: 1px solid var(--line); }
+  .prose .binder-sides dl { margin: 0; }
+  .prose .binder-sides dt { margin: 0 0 4px; color: var(--muted); font-size: 15px; font-weight: 400; line-height: 1.5; }
+  .prose .binder-sides dd { min-height: 40px; margin: 0 0 14px; padding: 7px 12px; background: #14265a; color: var(--head); font: 400 16px/26px var(--mono); }
+  .prose .binder-sides dd.busy { background: var(--blue); color: #fff; }
+  .prose .binder-sides dd.stuck { background: var(--ivory); color: var(--ink); }
+  .prose .binder-sides dd.empty { outline: 2px dashed var(--line-2); outline-offset: -2px; background: none; color: var(--muted); }
+  .binder-done { display: flex; flex-wrap: wrap; gap: 8px; }
+  .binder-done button { padding: 7px 14px; border: 1px solid var(--line-2); border-radius: 2px; background: var(--raise); color: var(--head); font-size: 15px; line-height: 1.5; }
+  .binder-done button:hover:not(:disabled) { border-color: var(--accent); }
+  :is(.binder-done, ark-binder-lab .lab-ops) button:disabled { opacity: .45; cursor: default; }
+  @media (max-width: 640px) {
+    .binder-sides { grid-template-columns: 1fr; } .binder-sides section { padding: 16px 12px; } .binder-sides section + section { border-left: 0; border-top: 1px solid var(--line); }
+    .prose .binder-note { min-height: 9.5em; padding-inline: 12px; } .lab-ops .binder-reset { margin-left: 0; }
+  }
+</style>
+<script>
+  import { finish, label, send, start, type Job, type State } from './engine';
+  customElements.define('ark-binder-lab', class extends HTMLElement {
+    state: State = start();
+    connectedCallback() {
+      this.addEventListener('click', (e) => {
+        const b = (e.target as HTMLElement).closest<HTMLElement>('button');
+        if (!b) return;
+        const { send: from, finish: done } = b.dataset;
+        if (from === 'oneway') this.state = send(this.state, { call: 'zera', from: 'app' });
+        else if (from) this.state = send(this.state, { call: 'soma', from: from as Job['from'] });
+        else if (done) this.state = finish(this.state, Number(done));
+        else this.state = start();
+        this.draw();
+      });
+      this.draw();
+    }
+    draw() {
+      const s = this.state;
+      const put = (sel: string, text: string, cls: string) => {
+        const e = this.querySelector(sel)!;
+        e.textContent = text;
+        e.className = cls;
+      };
+      this.querySelector('[data-note]')!.textContent = s.note;
+      for (const k of ['app', 'outro'] as const) {
+        put(`[data-client="${k}"]`, s.waiting[k] ? 'parado' : 'rodando', s.waiting[k] ? 'stuck' : '');
+        this.querySelector<HTMLButtonElement>(`[data-send="${k}"]`)!.disabled = s.waiting[k];
+      }
+      this.querySelector<HTMLButtonElement>('[data-send="oneway"]')!.disabled = s.waiting.app || s.async.length > 2;
+      for (const k of ['todo', 'async'] as const) put(`[data-queue="${k}"]`, s[k].map(label).join(' | ') || 'vazia', s[k].length ? 'busy' : 'empty');
+      s.threads.forEach((t, i) => {
+        put(`[data-thread="${i}"]`, t ? label(t) : 'dormindo', t ? 'busy' : 'empty');
+        this.querySelector<HTMLButtonElement>(`[data-finish="${i}"]`)!.disabled = !t;
+      });
+    }
+  });
+</script>

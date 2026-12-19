@@ -1,0 +1,66 @@
+---
+import '~/lesson/lab.css';
+import { NAMES } from './engine';
+const actions = [['abrir', 'Abrir ou voltar'], ['tocar', 'Tocar no botão'], ['cobrir', 'Cobrir com uma tela transparente'], ['sair', 'Ir para a tela inicial'], ['girar', 'Girar'], ['fechar', 'Fechar a tela'], ['matar', 'Faltar memória']];
+---
+<ark-lifecycle-lab class="lab">
+  <div class="lab-ops" role="group" aria-label="O que acontece">
+    {actions.map(([k, t]) => <button type="button" data-act={k}>{t}</button>)}
+    <button type="button" class="life-reset" data-reset>Recomeçar</button>
+  </div>
+  <p class="life-note" aria-live="polite" data-note></p>
+  <div class="life-calls"><span>funções chamadas agora</span><ol data-calls></ol></div>
+  <div class="life-body">
+    <ol class="life-states">{NAMES.slice(1, 7).map((n, i) => <li data-state={i + 1}>{n}</li>)}</ol>
+    <dl><dt>processo</dt><dd data-process></dd><dt>objeto da tela</dt><dd data-object></dd><dt>campo <code>toques</code></dt><dd data-taps></dd></dl>
+  </div>
+</ark-lifecycle-lab>
+<style is:global>
+  .lab-ops .life-reset { margin-left: auto; }
+  ark-lifecycle-lab .lab-ops button:disabled { opacity: .45; cursor: default; }
+  .prose .life-note { max-width: none; min-height: 5em; margin: 0; padding: 16px 20px; border-bottom: 1px solid var(--line); color: var(--head); font-size: 17px; line-height: 1.55; }
+  .life-calls { min-height: 156px; padding: 16px 20px; border-bottom: 1px solid var(--line); }
+  .life-calls span { color: var(--muted); font-size: 15px; line-height: 1.5; }
+  .prose .life-calls ol { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0 0; padding: 0; list-style: none; }
+  .prose .life-calls li { margin: 0; padding: 7px 12px; background: var(--ivory); color: var(--ink); font: 400 16px/26px var(--mono); }
+  .prose .life-calls li.none { outline: 2px dashed var(--line-2); outline-offset: -2px; background: none; color: var(--muted); }
+  .life-body { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+  .prose .life-states { margin: 0; padding: 16px 20px; list-style: none; }
+  .prose .life-states li { margin: 0; padding: 5px 12px; color: var(--muted); font: 400 16px/26px var(--mono); }
+  .prose .life-states li.cur { background: var(--blue); color: #fff; }
+  .prose .life-body dl { margin: 0; padding: 16px 20px; border-left: 1px solid var(--line); }
+  .prose .life-body dt { margin: 0 0 4px; color: var(--muted); font-size: 15px; font-weight: 400; line-height: 1.5; }
+  .prose .life-body dd { min-height: 40px; margin: 0 0 12px; padding: 7px 12px; background: #14265a; color: var(--head); font: 400 16px/26px var(--mono); }
+  .prose .life-body dd.empty { outline: 2px dashed var(--line-2); outline-offset: -2px; background: none; color: var(--muted); }
+  @media (max-width: 640px) { .prose .life-note { min-height: 8.5em; padding-inline: 12px; } .life-calls { min-height: 250px; padding-inline: 12px; } .prose .life-states, .prose .life-body dl { padding-inline: 12px; } .lab-ops .life-reset { margin-left: 0; } }
+</style>
+<script>
+  import { allowed, run, start, type Action, type State } from './engine';
+  customElements.define('ark-lifecycle-lab', class extends HTMLElement {
+    state: State = start();
+    connectedCallback() {
+      this.addEventListener('click', (e) => {
+        const b = (e.target as HTMLElement).closest<HTMLElement>('button');
+        if (!b) return;
+        this.state = b.dataset.act ? run(this.state, b.dataset.act as Action) : start();
+        this.draw();
+      });
+      this.draw();
+    }
+    draw() {
+      const s = this.state, can = allowed(s), has = s.alive && s.at > 0 && s.at < 6;
+      const put = (sel: string, text: string, on: boolean) => {
+        const e = this.querySelector(sel)!;
+        e.textContent = text;
+        e.className = on ? '' : 'empty';
+      };
+      this.querySelector('[data-note]')!.textContent = s.note;
+      this.querySelectorAll<HTMLButtonElement>('[data-act]').forEach((b) => { b.disabled = !can[b.dataset.act as Action]; });
+      this.querySelector('[data-calls]')!.innerHTML = s.calls.length ? s.calls.map((c) => `<li>${c}</li>`).join('') : '<li class="none">nenhuma</li>';
+      this.querySelectorAll<HTMLElement>('[data-state]').forEach((li) => li.classList.toggle('cur', s.alive && Number(li.dataset.state) === s.at));
+      put('[data-process]', s.alive ? `número ${s.process}` : 'não existe', s.alive);
+      put('[data-object]', has ? `número ${s.object}` : 'não existe', has);
+      put('[data-taps]', has ? String(s.taps) : 'não existe', has);
+    }
+  });
+</script>

@@ -1,0 +1,72 @@
+---
+import '~/lesson/lab.css';
+---
+<ark-looper-lab class="lab">
+  <div class="lab-ops" role="group" aria-label="Fila da thread principal">
+    <button type="button" data-next>Próxima mensagem</button>
+    <button type="button" data-post="5">Tarefa de 5 ms</button>
+    <button type="button" data-post="40">Tarefa de 40 ms</button>
+    <button type="button" data-change><code>setText()</code></button>
+    <button type="button" class="looper-reset" data-reset>Recomeçar</button>
+  </div>
+  <p class="looper-note" aria-live="polite" data-note></p>
+  <div class="looper-queue"><span>fila</span><ol data-queue></ol></div>
+  <div class="looper-line">
+    <span>o que a thread já fez</span>
+    <div class="looper-track" data-track></div>
+    <small>Cada traço é um sinal da tela, a cada 16 ms.</small>
+  </div>
+</ark-looper-lab>
+<style is:global>
+  .lab-ops .looper-reset { margin-left: auto; }
+  ark-looper-lab .lab-ops button:disabled { opacity: .45; cursor: default; }
+  .prose .looper-note { max-width: none; min-height: 5em; margin: 0; padding: 16px 20px; border-bottom: 1px solid var(--line); color: var(--head); font-size: 17px; line-height: 1.55; }
+  .looper-queue, .looper-line { padding: 16px 20px; }
+  .looper-queue { min-height: 112px; border-bottom: 1px solid var(--line); }
+  ark-looper-lab :is(span, small) { display: block; color: var(--muted); font-size: 15px; line-height: 1.5; }
+  .prose .looper-queue ol { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0 0; padding: 0; list-style: none; }
+  .prose .looper-queue li { margin: 0; padding: 7px 12px; background: #14265a; color: var(--head); font: 400 15px/26px var(--mono); }
+  .prose .looper-queue li.is-frame { background: var(--blue); color: #fff; }
+  .prose .looper-queue li.is-barrier { background: var(--ivory); color: var(--ink); }
+  .prose .looper-queue li.none { outline: 2px dashed var(--line-2); outline-offset: -2px; background: none; color: var(--muted); }
+  .looper-track { position: relative; height: 76px; margin: 10px 0 8px; background: #0b1430; overflow: hidden; }
+  .looper-track i { position: absolute; top: 0; bottom: 0; width: 2px; background: var(--line-2); }
+  .looper-track b { position: absolute; top: 8px; height: 46px; background: #2a5bd0; outline: 2px solid #0b1430; }
+  .looper-track b.is-frame { background: var(--ivory); }
+  .looper-track b.is-sleep { background: repeating-linear-gradient(90deg, #26417f 0 4px, transparent 4px 12px); }
+  .looper-track em { position: absolute; bottom: 2px; padding-left: 5px; color: var(--muted); font: 400 12px/1 var(--mono); }
+  @media (max-width: 640px) { .prose .looper-note { min-height: 10em; padding-inline: 12px; } :is(.looper-queue, .looper-line) { padding-inline: 12px; } .looper-queue { min-height: 152px; } .lab-ops .looper-reset { margin-left: 0; } }
+</style>
+<script>
+  import { VSYNC, change, next, post, start, waitingFrame, type State } from './engine';
+  const SPAN = VSYNC * 10;
+  customElements.define('ark-looper-lab', class extends HTMLElement {
+    state: State = start();
+    connectedCallback() {
+      this.addEventListener('click', (e) => {
+        const b = (e.target as HTMLElement).closest<HTMLElement>('button');
+        if (!b) return;
+        if ('next' in b.dataset) this.state = next(this.state);
+        else if (b.dataset.post) this.state = post(this.state, Number(b.dataset.post));
+        else if ('change' in b.dataset) this.state = change(this.state);
+        else this.state = start();
+        this.draw();
+      });
+      this.draw();
+    }
+    draw() {
+      const s = this.state, full = s.queue.length > 5;
+      this.querySelector('[data-note]')!.textContent = s.note;
+      this.querySelector<HTMLButtonElement>('[data-next]')!.disabled = !s.queue.length;
+      this.querySelector<HTMLButtonElement>('[data-change]')!.disabled = waitingFrame(s);
+      this.querySelectorAll<HTMLButtonElement>('[data-post]').forEach((b) => { b.disabled = full; });
+      this.querySelector('[data-queue]')!.innerHTML = s.queue.length
+        ? s.queue.map((m) => `<li class="is-${m.kind}">${m.name}${m.kind === 'task' ? `, ${m.ms} ms` : m.kind === 'frame' ? `, às ${m.when} ms` : ''}</li>`).join('')
+        : '<li class="none">vazia, a thread dorme</li>';
+      const from = Math.max(0, Math.ceil((s.now - SPAN) / VSYNC) * VSYNC), x = (t: number) => ((t - from) / SPAN) * 100;
+      const ticks = Array.from({ length: 10 }, (_, i) => from + i * VSYNC);
+      this.querySelector('[data-track]')!.innerHTML = ticks.map((t) => `<i style="left:${x(t)}%"></i>${(t / VSYNC) % 3 ? '' : `<em style="left:${x(t)}%">${t}</em>`}`).join('')
+        + s.runs.filter((r) => r.to > from).map((r) => `<b class="is-${r.kind}" title="${r.name}" style="left:${x(Math.max(from, r.from))}%;width:${x(r.to) - x(Math.max(from, r.from))}%"></b>`).join('');
+    }
+  });
+</script>
