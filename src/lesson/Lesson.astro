@@ -19,6 +19,7 @@ import Layers from '~/v8/maglev/Layers.astro';
 import Simulator from '~/v8/maglev/simulator/Simulator.astro';
 import DeoptLab from '~/v8/maglev/deopt-lab/DeoptLab.astro';
 import CopyLab from '~/v8/turboshaft/copy-lab/CopyLab.astro';
+import StackLab from '~/jvm/stack-lab/StackLab.astro';
 import HeapLab from '~/v8/gc/heap-lab/HeapLab.astro';
 import InlineCode from './InlineCode.astro';
 import CallStack from '~/v8/maglev/CallStack.astro';
@@ -32,7 +33,7 @@ const top = crumbs[0].href!, up = { label: parts[lesson.part - 1].title, href: c
 const end = top.endsWith('/v8/') ? { label: 'Fim do V8, por enquanto', title: 'Rever as partes' } : { label: 'Fim da trilha', title: 'Rever as lições' };
 const { Content, headings } = await render(lesson.entry);
 const toc = [...headings.filter((h) => h.depth === 2), { slug: 'confira', text: 'Pergunta' }];
-const components = { a: Link, code: InlineCode, Where, Note, Src, Sources, Terms, Term, Pair, Side, Diagram, Layers, Simulator, DeoptLab, HeapLab, CopyLab, CallStack, WorkLoop, KeysLab, BorrowLab };
+const components = { a: Link, code: InlineCode, Where, Note, Src, Sources, Terms, Term, Pair, Side, Diagram, Layers, Simulator, DeoptLab, HeapLab, CopyLab, StackLab, CallStack, WorkLoop, KeysLab, BorrowLab };
 ---
 <Base title={`${lesson.title} | ${area} | arkbit`} description={lesson.description.replaceAll('`', '')} crumbs={[...crumbs, { label: lesson.title }]}>
   <div class="read" slot="progress" data-read></div>

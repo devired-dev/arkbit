@@ -1,0 +1,86 @@
+---
+import '~/lesson/lab.css';
+import { PROGRAMS } from './engine';
+---
+<ark-stack-lab class="lab">
+  <div class="lab-ops" role="group" aria-label="Programa">
+    {PROGRAMS.map((p, i) => <button type="button" data-program={i} aria-pressed={i === 0 ? 'true' : 'false'}><code>{p.label}</code></button>)}
+  </div>
+  <div class="stack-bar">
+    <button type="button" data-do="back">Voltar</button>
+    <button type="button" class="primary" data-do="next">Próxima instrução</button>
+    <button type="button" data-do="first">Recomeçar</button>
+    <span data-count></span>
+  </div>
+  <p class="stack-note" aria-live="polite"><code data-ran></code><span data-text></span></p>
+  <div class="stack-body">
+    <div><h3>Bytecode</h3><ol data-code></ol></div>
+    <div><h3>Variáveis</h3><ol class="slots" data-locals></ol></div>
+    <div><h3>Pilha</h3><ol class="slots pile" data-stack></ol></div>
+  </div>
+</ark-stack-lab>
+<style is:global>
+  ark-stack-lab h3 { margin: 0 0 12px !important; font: 400 19px/1.2 var(--display) !important; color: var(--muted); letter-spacing: 0; }
+  .stack-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 14px 20px; border-bottom: 1px solid var(--line); }
+  .stack-bar button { padding: 7px 14px; border: 1px solid var(--line-2); border-radius: 2px; background: var(--raise); color: var(--head); font-size: 15px; line-height: 1.5; }
+  .stack-bar button:hover:not(:disabled) { border-color: var(--accent); }
+  .stack-bar button:disabled { opacity: .45; cursor: default; }
+  .stack-bar .primary { border-color: var(--accent); background: var(--accent); color: var(--ink); font-weight: 600; }
+  .stack-bar span { margin-left: auto; color: var(--muted); font-size: 15px; }
+  .prose .stack-note { max-width: none; min-height: 6.4em; margin: 0; padding: 16px 20px; border-bottom: 1px solid var(--line); color: var(--head); font-size: 17px; line-height: 1.55; }
+  .prose .stack-note code { display: block; color: var(--accent); font-size: 15px; }
+  .stack-body { display: grid; grid-template-columns: 1.3fr 1fr 1fr; }
+  .stack-body > div { min-height: 19em; padding: 18px 20px; }
+  .stack-body > div + div { border-left: 1px solid var(--line); }
+  .prose .stack-body ol { margin: 0; padding: 0; list-style: none; }
+  .prose .stack-body li { margin: 0; }
+  .prose [data-code] li { display: grid; grid-template-columns: 2.4em 1fr; padding: 2px 10px; color: var(--head); font: 400 15px/1.6 var(--mono); white-space: nowrap; }
+  [data-code] b { color: var(--muted); font-weight: 400; }
+  [data-code] li.cur { background: var(--blue); color: #fff; }
+  [data-code] li.cur b { color: #fff; }
+  .prose .slots li { display: flex; justify-content: space-between; gap: 10px; min-height: 44px; margin-bottom: 4px; padding: 8px 14px; background: #14265a; color: var(--head); font: 400 16px/28px var(--mono); }
+  .slots li b { color: #c3d2f4; font-weight: 400; }
+  .prose .slots li.new { background: var(--ivory); color: var(--ink); }
+  .slots li.new b { color: var(--ink); }
+  .prose .slots li.none { background: none; border: 2px dashed var(--line-2); color: var(--muted); padding-block: 6px; }
+  @media (max-width: 640px) { .stack-body { grid-template-columns: 1fr 1fr; } .stack-body > div { min-height: 0; padding: 16px 12px; } .stack-body > div:first-child { grid-column: 1 / -1; border-bottom: 1px solid var(--line); } .stack-body > div:nth-child(2) { border-left: 0; } .stack-body > div + div { min-height: 14.5em; } .prose .stack-note { min-height: 8em; } }
+</style>
+<script>
+  import { PROGRAMS, print, run, type State } from './engine';
+  customElements.define('ark-stack-lab', class extends HTMLElement {
+    program = PROGRAMS[0];
+    states: State[] = [];
+    at = 0;
+    connectedCallback() {
+      this.addEventListener('click', (e) => {
+        const b = (e.target as HTMLElement).closest<HTMLElement>('[data-program], [data-do]');
+        if (!b) return;
+        if (b.dataset.program) {
+          this.querySelectorAll('[data-program]').forEach((x) => x.setAttribute('aria-pressed', String(x === b)));
+          this.load(Number(b.dataset.program));
+        } else this.go(b.dataset.do === 'first' ? 0 : this.at + (b.dataset.do === 'next' ? 1 : -1));
+      });
+      this.load(0);
+    }
+    load(i: number) {
+      this.program = PROGRAMS[i];
+      this.states = run(this.program);
+      this.go(0);
+    }
+    go(at: number) {
+      const { program, states } = this;
+      this.at = Math.max(0, Math.min(at, states.length - 1));
+      const s = states[this.at], before = states[this.at - 1] ?? s;
+      const grew = s.stack.length > before.stack.length || (s.stack.length > 0 && s.stack.at(-1) !== before.stack[s.stack.length - 1]);
+      this.querySelector('[data-code]')!.innerHTML = program.code.map((o) => `<li class="${!s.done && o.at === s.pc ? 'cur' : ''}"><b>${o.at}</b><span>${print(o)}</span></li>`).join('');
+      this.querySelector('[data-locals]')!.innerHTML = program.locals.map((n, i) => `<li class="${s.locals[i] !== before.locals[i] ? 'new' : ''}"><b>${n}</b><span>${s.locals[i] || '?'}</span></li>`).join('');
+      this.querySelector('[data-stack]')!.innerHTML = s.stack.map((v, i) => `<li class="${grew && i === s.stack.length - 1 ? 'new' : ''}">${v}</li>`).reverse().join('') || '<li class="none">vazia</li>';
+      this.querySelector('[data-ran]')!.textContent = s.ran;
+      this.querySelector('[data-text]')!.textContent = s.note;
+      this.querySelector('[data-count]')!.textContent = `${this.at} de ${states.length - 1}`;
+      this.querySelector<HTMLButtonElement>('[data-do=back]')!.disabled = this.at === 0;
+      this.querySelector<HTMLButtonElement>('[data-do=first]')!.disabled = this.at === 0;
+      this.querySelector<HTMLButtonElement>('[data-do=next]')!.disabled = this.at === states.length - 1;
+    }
+  });
+</script>
