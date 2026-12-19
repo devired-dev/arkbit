@@ -7,5 +7,14 @@
   "transform": "src/hotspot/share/opto/phaseX.cpp#L676",
   "Ideal": "src/hotspot/share/opto/mulnode.cpp#L244",
   "-XX:MaxGCPauseMillis": "src/hotspot/share/gc/shared/gc_globals.hpp#L385",
-  "-XX:+UseCompactObjectHeaders": "src/hotspot/share/runtime/globals.hpp#L131"
+  "-XX:+UseCompactObjectHeaders": "src/hotspot/share/runtime/globals.hpp#L131",
+  "LambdaMetafactory": "src/java.base/share/classes/java/lang/invoke/LambdaMetafactory.java#L336",
+  "intern()": "src/java.base/share/classes/java/lang/String.java#L4711",
+  "fillInStackTrace": "src/java.base/share/classes/java/lang/Throwable.java#L822",
+  "Integer.bitCount": "src/java.base/share/classes/java/lang/Integer.java#L1619",
+  "-XX:MaxMetaspaceSize": "src/hotspot/share/runtime/globals.hpp#L1405",
+  "-XX:-OmitStackTraceInFastThrow": "src/hotspot/share/runtime/globals.hpp#L689",
+  "-XX:AutoBoxCacheMax=1000": "src/hotspot/share/opto/c2_globals.hpp#L515",
+  "-XX:-UseSuperWord": "src/hotspot/share/opto/c2_globals.hpp#L358",
+  "-XX:G1HeapRegionSize": "src/hotspot/share/gc/g1/g1_globals.hpp#L223"
 }

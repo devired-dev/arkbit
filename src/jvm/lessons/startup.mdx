@@ -1,0 +1,107 @@
+---
+title: "Começar mais rápido"
+part: 7
+order: 30
+description: "Um programa Java repete o mesmo trabalho toda vez que inicia: ler classes, conferir, ligar. O cache AOT guarda esse trabalho num arquivo e, no nosso teste, cortou a partida de 59 para 40 ms."
+quiz:
+  question: "Você gerou o cache AOT e depois compilou uma versão nova do jar. O que acontece ao rodar com o cache antigo?"
+  options:
+    - text: "O programa roda a versão antiga, que está guardada no cache."
+      correct: false
+      why: "Seria um erro difícil de achar. A JVM confere o jar antes de confiar no cache."
+    - text: "A JVM avisa, ignora o cache e inicia do jeito normal."
+      correct: true
+      why: "Ela compara a data do arquivo com a que foi anotada. Basta gerar o cache de novo."
+    - text: "O programa não inicia até o cache ser apagado."
+      correct: false
+      why: "Por padrão, o cache é opcional. Sem ele, só se perde velocidade."
+---
+
+## O trabalho repetido
+
+Este é o meu programa de teste: agrupa dois mil registros com um `stream`, formata uma data, usa uma expressão regular e termina. É pequeno, mas carrega 1.035 classes.
+
+Cada uma precisa ser encontrada, lida, conferida e ligada às outras. As [lambdas](/jvm/lambdas/) ainda geram classes na hora. E, na próxima execução, tudo isso se repete do zero, com o mesmo resultado.
+
+## Um arquivo com as classes prontas
+
+A primeira solução é guardar as classes já processadas, num formato que possa ser mapeado direto na memória. É o **CDS**, de *Class Data Sharing*. O JDK já vem com um arquivo desses, de uns 15 MB, com as classes que quase todo programa usa, e por isso 994 das 1.035 classes do teste vieram dele.
+
+Ao iniciar, a JVM tenta colocar o arquivo no endereço para o qual ele foi preparado:
+
+```cpp jdk="src/hotspot/share/cds/metaspaceShared.cpp:1372,1373,1374,1375,1376,1377,1378,1379" {2,7}
+// First try to map at the requested address
+result = map_archives(static_mapinfo, dynamic_mapinfo, true);
+if (result == MAP_ARCHIVE_MMAP_FAILURE) {
+  // Mapping has failed (probably due to ASLR). Let's map at an address chosen
+  // by the OS.
+  aot_log_info(aot)("Try to map archive(s) at an alternative address");
+  result = map_archives(static_mapinfo, dynamic_mapinfo, false);
+}
+```
+
+Se conseguir, os ponteiros dentro dele já estão certos. Se não, precisa corrigi-los. Vários processos Java na mesma máquina compartilham as partes do arquivo que ninguém altera, e cada um ocupa menos memória.
+
+As outras 41 eram do próprio programa, geradas na hora ou menos comuns. Para incluir essas classes, dá para gerar um arquivo próprio, que leva o nome de AppCDS.
+
+<Sources>
+<Src p="src/hotspot/share/cds/metaspaceShared.cpp#L1359-L1428">initialize_runtime_shared_and_meta_spaces</Src>
+</Sources>
+
+## O cache AOT
+
+Desde o Java 24, essa ideia foi ampliada e ganhou o nome de **cache AOT**, de *ahead of time*. Além de ler e conferir as classes, ele guarda parte das ligações já resolvidas, como as das lambdas. No 25, guarda também perfis de execução, para que os compiladores saibam mais cedo quais métodos importam.
+
+O uso tem duas etapas. Na primeira, você roda o programa uma vez para treinar:
+
+```text
+$ java -XX:AOTCacheOutput=app.aot -cp app.jar App
+2026-01-01T00:00:00 286143 true
+Temporary AOTConfiguration recorded: app.aot.config
+Launching child process /usr/lib/jvm/java-25-openjdk/bin/java to assemble
+  AOT cache app.aot using configuration app.aot.config
+...
+AOTCache creation is complete: app.aot 12603392 bytes
+```
+
+O programa rodou normalmente, e no fim a JVM criou o arquivo com base no que viu. Depois, é só usar:
+
+```text
+$ java -XX:AOTCache=app.aot -cp app.jar App
+```
+
+Com ele, todas as classes vieram do arquivo, inclusive as das lambdas.
+
+## A diferença
+
+Medi o tempo do processo inteiro, do início ao fim, 30 vezes para cada modo, e fiquei com o valor do meio:
+
+<Diagram id="j-partida">
+O mesmo programa com cada tipo de arquivo. Os tempos estão em milissegundos.
+</Diagram>
+
+Sem arquivo nenhum, foram 108 ms. O CDS padrão reduziu para 59, o AppCDS para 51 e o cache AOT para 40.
+
+Num programa maior, com milhares de classes próprias, sobra mais trabalho para economizar. Já num servidor que fica meses no ar, a partida quase não pesa.
+
+## Cuidados
+
+O cache só vale para a mesma JVM e o mesmo jar. Encostei no arquivo com `touch`, que muda só a data, e a resposta foi esta:
+
+```text
+[warning][aot] This file is not the one used while building the AOT cache:
+  'app.jar', timestamp has changed
+[error  ][aot] Unable to map shared spaces
+```
+
+Mesmo com a palavra *error*, o programa rodou até o fim, só que sem o cache. Para quem prefere que a falha interrompa a execução, existe o `-XX:AOTMode=on`.
+
+Faça o treino parecido com o uso real. Uma classe que não apareceu nele ainda vai funcionar, mas será carregada do jeito comum.
+
+<Note>
+O cache AOT não deixa o seu código compilado de antemão nesta versão. Quem precisa disso costuma olhar para o GraalVM Native Image, que gera um executável e tem outras limitações.
+</Note>
+
+<Sources>
+<Src p="src/hotspot/share/cds/cds_globals.hpp#L103-L124">As opções do cache AOT</Src>
+</Sources>

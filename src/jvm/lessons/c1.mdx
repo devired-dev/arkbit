@@ -1,0 +1,146 @@
+---
+title: "Por dentro do C1"
+part: 4
+order: 16
+description: "O C1 é o compilador que chega primeiro. Ele compila um método em frações de milissegundo, e para isso abre mão de boa parte das otimizações do C2."
+quiz:
+  question: "Durante a compilação, o C1 fica sem registradores livres para um valor novo. O que ele faz?"
+  options:
+    - text: "Guarda algum valor na memória e libera o registrador dele."
+      correct: true
+      why: "Isso se chama spill. O valor guardado é lido de volta quando alguém precisar."
+    - text: "Desiste e deixa o método no interpretador."
+      correct: false
+      why: "Faltar registrador é comum, e há sempre espaço na pilha. O C1 só desiste em casos raros."
+    - text: "Recomeça a compilação com outra ordem de instruções."
+      correct: false
+      why: "Seria demorado. O algoritmo do C1 passa uma vez pelos valores e resolve na hora."
+---
+
+## Pressa
+
+O C2 demora para produzir um código excelente. Enquanto isso, o programa está rodando no interpretador, dezenas de vezes mais devagar. O C1 existe para encurtar essa espera.
+
+Com a opção `-XX:+CITime`, a JVM mostra quanto cada compilador trabalhou. Num programa pequeno, em várias execuções, o C1 processou mais de 420 mil bytes de bytecode por segundo. O C2 ficou entre 60 e 70 mil.
+
+<Diagram id="j-c1">
+As etapas do C1. O método passa por duas representações antes de virar código de máquina.
+</Diagram>
+
+## A primeira representação
+
+O C1 lê o bytecode e monta a **HIR**, uma representação de alto nível. O método é dividido em blocos, que são trechos sem desvio no meio, e dentro de cada bloco há uma lista de operações ligadas aos seus operandos.
+
+As melhorias acontecem já na leitura. Esta função recebe cada operação com dois operandos. Se os dois são o mesmo valor, muitas contas têm resposta pronta:
+
+```cpp jdk="src/hotspot/share/c1/c1_Canonicalizer.cpp:70,71,72,73,74,0,76,77,78" {1,3,8}
+if (x->x() == x->y()) {
+  switch (x->op()) {
+  case Bytecodes::_isub: set_constant(0); return;
+  case Bytecodes::_lsub: set_constant(jlong_cast(0)); return;
+  case Bytecodes::_iand: // fall through
+  // ...
+  case Bytecodes::_ior : // fall through
+  case Bytecodes::_lor : set_canonical(x->x()); return;
+  case Bytecodes::_ixor: set_constant(0); return;
+```
+
+`x - x` vira 0 e `x & x` vira `x`. Contas entre constantes também são feitas ali mesmo.
+
+Depois vêm algumas passagens curtas sobre a HIR completa:
+
+```cpp jdk="src/hotspot/share/c1/c1_Compilation.cpp:184,0,200,0,206,0,222,0,240" {1,5,7,9}
+  _hir->optimize_blocks();
+// ...
+_hir->compute_code();
+  // ...
+  GlobalValueNumbering gvn(_hir);
+    // ...
+    RangeCheckElimination::eliminate(_hir);
+  // ...
+  _hir->eliminate_null_checks();
+```
+
+A segunda decide a ordem dos blocos. O *global value numbering* procura contas repetidas e aproveita o resultado da primeira. As duas últimas retiram testes de limite de array e de `null` que já se sabe que passam.
+
+<Sources>
+<Src p="src/hotspot/share/c1/c1_Compilation.cpp#L145-L254">build_hir</Src>
+<Src p="src/hotspot/share/c1/c1_Canonicalizer.cpp#L69-L190">do_Op2, com os outros casos</Src>
+</Sources>
+
+## A segunda representação
+
+A HIR não fala de registradores. Para chegar ao código de máquina, o C1 a traduz para a **LIR**, de baixo nível, com operações que já se parecem com as da CPU. Os operandos ainda são registradores imaginários, em quantidade ilimitada.
+
+A CPU tem poucos. No x64 são 16 de uso geral, e alguns já têm dono, como o `r15`, que aponta para os dados da thread. Falta decidir quem fica em qual. É a **alocação de registradores**:
+
+```cpp jdk="src/hotspot/share/c1/c1_LinearScan.cpp:3021,0,3025,3026,0,3029,0,3031,0,3036" {6,10}
+number_instructions();
+// ...
+compute_local_live_sets();
+compute_global_live_sets();
+// ...
+build_intervals();
+// ...
+sort_intervals_before_allocation();
+// ...
+allocate_registers();
+```
+
+O C1 numera as instruções e calcula, para cada valor, o intervalo em que ele é necessário: da conta que o cria até o último uso. Ordena os intervalos pelo início e os percorre uma vez. Cada um recebe um registrador que esteja livre. Esse método se chama *linear scan*.
+
+<Diagram id="j-intervalos">
+Uma CPU imaginária com dois registradores. Quando o `c` chega, os dois estão ocupados, e o `a`, que só será usado bem mais tarde, vai para a memória.
+</Diagram>
+
+Quando não há registrador livre, um intervalo é dividido e parte dele passa a morar na pilha:
+
+```cpp jdk="src/hotspot/share/c1/c1_LinearScan.cpp:5831,5832,5833,5834,5835" {1,4}
+if (no_allocation_possible(cur) || !alloc_free_reg(cur)) {
+  // no empty register available.
+  // split and spill another interval so that this interval gets a register
+  alloc_locked_reg(cur);
+}
+```
+
+O C2 resolve o mesmo problema de outra forma, montando um grafo de quais valores precisam existir ao mesmo tempo e colorindo esse grafo. O resultado costuma ser melhor, e leva bem mais tempo.
+
+<Sources>
+<Src p="src/hotspot/share/c1/c1_LinearScan.cpp#L3018-L3076">do_linear_scan</Src>
+<Src p="src/hotspot/share/c1/c1_LinearScan.cpp#L5798-L5855">A decisão para cada intervalo</Src>
+</Sources>
+
+## O resultado
+
+Dei este método aos dois compiladores:
+
+```java
+static int conta(int x, int y, int z) {
+    return (x + y) * 3 + (x + y) + z * 0;
+}
+```
+
+Sem a entrada e a saída do método, o C1 gerou isto:
+
+```ir
+add  esi, edx               // x + y
+mov  rax, rsi
+mov  rdi, rax
+shl  eax, 2                 // vezes 4
+sub  eax, edi               // menos 1 vez
+add  eax, esi
+```
+
+Ele percebeu que `x + y` se repete, trocou a multiplicação por 3 por um deslocamento e uma subtração e eliminou o `z * 0`. Ainda assim, sobraram cópias entre registradores que não servem para nada. O C2 fez o mesmo com metade das instruções:
+
+```ir
+add  esi, edx
+lea  eax, [rsi + rsi*2]
+add  eax, esi
+```
+
+Nenhum dos dois notou que 3 vezes um valor mais esse valor é 4 vezes ele. Compiladores trabalham com uma lista de padrões conhecidos, e este não estava lá.
+
+## O C1 como observador
+
+No nível 3, o código do C1 ainda leva contadores, que registram os tipos e os desvios que o C2 vai consultar. Eles ocupam espaço e tempo. Para métodos triviais, a JVM usa o nível 1, sem contador nenhum. A lição sobre os [níveis](/jvm/niveis/) explica quando cada um entra.

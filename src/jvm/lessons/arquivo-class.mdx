@@ -1,0 +1,107 @@
+---
+title: "Dentro de um arquivo .class"
+part: 1
+order: 3
+description: "Abrimos um `.class` de 465 bytes para ver o que há nele. A maior parte do arquivo é uma tabela de nomes, o constant pool, e todas as instruções dependem dela."
+quiz:
+  question: "No bytecode aparece `invokevirtual #15`. O que é o 15?"
+  options:
+    - text: "O endereço do método na memória."
+      correct: false
+      why: "O arquivo foi gravado antes de a JVM existir. Ninguém sabe ainda onde o método vai ficar."
+    - text: "A posição de uma entrada no constant pool."
+      correct: true
+      why: "Seguindo essa entrada, a JVM encontra o nome da classe, o nome do método e os tipos dele."
+    - text: "O número da linha no arquivo `.java`."
+      correct: false
+      why: "As linhas ficam numa tabela separada, a LineNumberTable, usada nas mensagens de erro."
+---
+
+## Um programa de 465 bytes
+
+Este é o programa inteiro:
+
+```java
+public class Ola {
+    public static void main(String[] a) {
+        String nome = a.length > 0 ? a[0] : "mundo";
+        System.out.println(nome);
+    }
+}
+```
+
+O `javac` gera um `Ola.class` de 465 bytes. O formato é binário e bem compacto: cada parte vem logo depois da outra, e quem lê precisa seguir a ordem. Estes são os dez primeiros bytes:
+
+```text
+ca fe ba be   00 00   00 45   00 20
+```
+
+Os quatro primeiros são a assinatura `CAFEBABE`. Depois vêm dois bytes com a versão menor, zero, e dois com a versão maior. `0x45` é 69, o número do Java 25. Uma JVM mais antiga recusa esse arquivo com o erro `UnsupportedClassVersionError`.
+
+Os dois últimos, `0x20`, valem 32 e anunciam a próxima parte.
+
+<Diagram id="j-class">
+O arquivo em proporção. O constant pool ocupa 317 dos 465 bytes.
+</Diagram>
+
+## Uma tabela de nomes
+
+O **constant pool** é uma tabela com tudo o que o código menciona: textos, números, nomes de classes, métodos e campos. As instruções não carregam nomes. Elas guardam só o número de uma entrada, que cabe em dois bytes.
+
+Na prática, uma entrada quase sempre aponta para outras. A chamada do `println` está na entrada 15, que aponta para uma classe e para um par de nome e tipo. Esses dois apontam para os textos.
+
+<PoolLab />
+
+O `(Ljava/lang/String;)V` é a assinatura do método: entre parênteses ficam os parâmetros e depois vem o retorno. `L...;` indica uma classe e `V` quer dizer `void`.
+
+Tanta volta economiza espaço. Se o programa chamasse vinte métodos de `PrintStream`, o nome `java/io/PrintStream` continuaria escrito uma vez só.
+
+## Como a JVM lê a tabela
+
+Cada entrada começa com um byte que diz o tipo dela. Esse byte é chamado de *tag*, e determina quantos bytes vêm a seguir:
+
+```cpp jdk="src/hotspot/share/classfile/classFileParser.cpp:190,0,194,195,196,197,198,199,200,201,0,209,210,211,212,213,214,215" {4,12}
+for (int index = 1; index < length; index++) {
+  // ...
+  const u1 tag = cfs->get_u1_fast();
+  switch (tag) {
+    case JVM_CONSTANT_Class : {
+      cfs->guarantee_more(3, CHECK);  // name_index, tag/access_flags
+      const u2 name_index = cfs->get_u2_fast();
+      cp->klass_index_at_put(index, name_index);
+      break;
+    }
+    // ...
+    case JVM_CONSTANT_Methodref: {
+      cfs->guarantee_more(5, CHECK);  // class_index, name_and_type_index, tag/access_flags
+      const u2 class_index = cfs->get_u2_fast();
+      const u2 name_and_type_index = cfs->get_u2_fast();
+      cp->method_at_put(index, class_index, name_and_type_index);
+      break;
+    }
+```
+
+O laço começa em 1 porque a posição 0 é reservada. Por isso o arquivo diz 32 e a tabela tem 31 entradas.
+
+Repare que a JVM só anota os números. Ela não procura a classe `PrintStream` nem confere se o `println` existe. Essa busca fica para a primeira vez que a instrução rodar, e a lição sobre [ligação](/jvm/ligacao/) mostra como ela acontece.
+
+<Sources>
+<Src p="src/hotspot/share/classfile/classFileParser.cpp#L165-L385">parse_constant_pool_entries, com todos os tipos de entrada</Src>
+<Src p="src/hotspot/share/classfile/classFileParser.cpp#L5433-L5638">parse_stream, a leitura do arquivo inteiro</Src>
+</Sources>
+
+## O resto do arquivo
+
+Depois da tabela vêm as informações da classe: se ela é pública, qual é o nome, de quem herda e quais interfaces implementa. São números de novo, todos apontando para o constant pool.
+
+Em seguida aparecem os campos e os métodos. O bytecode do `main` ocupa 22 bytes e está dentro de um **atributo** chamado `Code`, que também informa quantas variáveis locais e quantas posições de pilha o método usa. A JVM precisa desses dois números para saber quanto espaço reservar.
+
+Atributos são a parte extensível do formato. Cada um traz o próprio nome e tamanho, então uma JVM que não conhece algum pode pular. O `Ola.class` tem mais três:
+
+<Terms>
+<Term name="LineNumberTable">Liga cada instrução a uma linha do `.java`. É de onde saem os números de linha de um stack trace.</Term>
+<Term name="StackMapTable">Lista os tipos que devem estar na pilha e nas variáveis em cada ponto de desvio. O verificador usa isso para conferir o método numa única passada.</Term>
+<Term name="SourceFile">O nome do arquivo de origem, `Ola.java`.</Term>
+</Terms>
+
+Para ver tudo isso num `.class` seu, rode `javap -v NomeDaClasse`.

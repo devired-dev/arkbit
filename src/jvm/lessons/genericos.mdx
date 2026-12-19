@@ -1,0 +1,149 @@
+---
+title: "Para onde vão os genéricos"
+part: 1
+order: 5
+description: "O `<String>` de uma lista existe para o `javac`, mas não chega à JVM. Esta lição mostra o que fica no lugar dele e quanto custa guardar um `int` dentro de um objeto."
+quiz:
+  question: "Por que `new ArrayList<String>().getClass() == new ArrayList<Integer>().getClass()` dá `true`?"
+  options:
+    - text: "Porque a JVM cria uma classe para cada tipo, mas compara só os nomes."
+      correct: false
+      why: "Ela não cria uma classe por tipo. Existe uma única `ArrayList` carregada."
+    - text: "Porque as duas listas estão vazias."
+      correct: false
+      why: "O conteúdo não entra na comparação. Com elementos, o resultado seria o mesmo."
+    - text: "Porque o tipo entre `<>` é apagado na compilação, e sobra só `ArrayList`."
+      correct: true
+      why: "Para a JVM, as duas são listas de `Object`."
+---
+
+## O tipo que some
+
+Esta classe guarda um valor de qualquer tipo:
+
+```java
+static class Caixa<T> {
+    T valor;
+    void poe(T v) { valor = v; }
+    T tira() { return valor; }
+}
+
+static int tam(Caixa<String> c) { return c.tira().length(); }
+```
+
+Veja o que o `javac` gerou para `tam`:
+
+```text
+0: aload_0
+1: invokevirtual  Caixa.tira:()Ljava/lang/Object;
+4: checkcast      java/lang/String
+7: invokevirtual  String.length:()I
+10: ireturn
+```
+
+O `T` virou `Object`. O método `tira` devolve um objeto qualquer, e o `javac` colocou uma instrução a mais, o `checkcast`, que confere se ele é mesmo uma `String`. Esse processo de trocar o parâmetro pelo tipo mais geral se chama **type erasure**, ou apagamento de tipos.
+
+<Diagram id="j-erasure">
+O `<String>` serve para o `javac` verificar o seu código. Depois disso, sobra uma conferência no ponto de uso.
+</Diagram>
+
+É esta função do `javac` que decide se a conversão é necessária:
+
+```java jdk="src/jdk.compiler/share/classes/com/sun/tools/javac/comp/TransTypes.java:134,135,136,137,138,139,140,141,142" {3-5}
+JCExpression coerce(JCExpression tree, Type target) {
+    Type btarget = target.baseType();
+    if (tree.type.isPrimitive() == target.isPrimitive()) {
+        return types.isAssignable(tree.type, btarget, types.noWarnings)
+            ? tree
+            : cast(tree, btarget);
+    }
+    return tree;
+}
+```
+
+Se o tipo que sobrou já serve, a árvore fica como está. Se não serve, entra o `cast`.
+
+## O erro aparece depois
+
+Como a conferência fica em quem usa, dá para guardar a coisa errada sem ninguém reclamar. Basta enganar o `javac` com uma caixa sem tipo:
+
+```java
+Caixa<String> c = new Caixa<>();
+((Caixa) c).poe(42);
+System.out.println("guardou um numero na caixa de texto");
+tam(c);
+```
+
+Ao rodar, a mensagem é impressa e o erro só vem na última linha:
+
+```text
+guardou um numero na caixa de texto
+java.lang.ClassCastException: class java.lang.Integer cannot be cast
+  to class java.lang.String
+```
+
+O `javac` avisa desse risco com o famoso *unchecked*. Quem ignora o aviso pode receber um erro de conversão numa linha que não tem conversão nenhuma escrita.
+
+A escolha foi feita por compatibilidade. Os genéricos chegaram no Java 5, quando já havia muito código com `ArrayList` sem tipo. Com o apagamento, código novo e antigo podem usar a mesma classe.
+
+## Um método que você não escreveu
+
+Uma classe que implementa `Comparable<Nome>` precisa ter um `compareTo(Nome)`. Só que, depois do apagamento, a interface pede um `compareTo(Object)`. O `javac` resolve criando o segundo por conta própria:
+
+```text
+public int compareTo(java.lang.Object);
+  0: aload_0
+  1: aload_1
+  2: checkcast      Gen$Nome
+  5: invokevirtual  compareTo:(LGen$Nome;)I
+  8: ireturn
+```
+
+Ele converte o argumento e chama o método que você escreveu. O nome disso é **bridge method**, ou método ponte, e às vezes ele aparece em stack traces.
+
+<Sources>
+<Src p="src/jdk.compiler/share/classes/com/sun/tools/javac/comp/TransTypes.java#L134-L181">coerce e retype, onde entram as conversões</Src>
+<Src p="src/jdk.compiler/share/classes/com/sun/tools/javac/comp/TransTypes.java#L236-L287">addBridge, que cria os métodos ponte</Src>
+</Sources>
+
+## Números dentro de objetos
+
+Se tudo vira `Object`, um `int` não cabe numa lista, porque ele não é um objeto. O `javac` então o embrulha num `Integer`, chamando `Integer.valueOf`. Isso é o **boxing**.
+
+Para não criar objetos repetidos, a JVM guarda prontos os mais comuns:
+
+```java jdk="src/java.base/share/classes/java/lang/Integer.java:1003,1004,1005,1006,1007" {2-3}
+public static Integer valueOf(int i) {
+    if (i >= IntegerCache.low && i <= IntegerCache.high)
+        return IntegerCache.cache[i + (-IntegerCache.low)];
+    return new Integer(i);
+}
+```
+
+Por padrão, esse cache vai de -128 a 127. Daí vem um resultado que confunde muita gente:
+
+```java
+Integer a = 127, b = 127;   // a == b dá true
+Integer c = 128, d = 128;   // c == d dá false
+```
+
+O `==` entre dois `Integer` compara se é o mesmo objeto. Com 127, os dois vêm do cache. Com 128, cada um é novo. Para comparar valores, use `equals`. A opção `-XX:AutoBoxCacheMax=1000` aumenta o cache e faz o segundo caso dar `true`, mas depender disso seria uma péssima ideia.
+
+## O preço de embrulhar
+
+Guardei um milhão de números de duas formas e medi quanto ocupam e quanto tempo leva para somar:
+
+| | Memória | Soma |
+| --- | --- | --- |
+| `int[]` | 4 MB | uns 180 µs |
+| `ArrayList<Integer>` | 20 MB | uns 690 µs |
+| A mesma lista, embaralhada | 20 MB | uns 3.700 µs |
+
+Cada `Integer` ocupa 16 bytes, e a lista ainda guarda uma referência de 4 bytes para ele. Na versão embaralhada, objetos vizinhos na lista estão longe uns dos outros na memória, e a CPU passa boa parte do tempo esperando os dados chegarem.
+
+Para listas pequenas, isso não faz diferença. Em milhões de números, um array de `int` ou um `IntStream` evitam o embrulho.
+
+<Sources>
+<Src p="src/java.base/share/classes/java/lang/Integer.java#L932-L985">IntegerCache</Src>
+<Src p="src/java.base/share/classes/java/lang/Integer.java#L1003-L1007">Integer.valueOf</Src>
+</Sources>

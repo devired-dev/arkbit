@@ -1,0 +1,132 @@
+---
+title: "Strings por dentro"
+part: 3
+order: 13
+description: "Uma `String` é um objeto pequeno que aponta para um array de bytes. Vemos como a JVM economiza memória com letras comuns, com textos repetidos e com constantes."
+quiz:
+  question: "Um texto de 100 letras sem acento ocupa 100 bytes no array. Se você trocar a última letra por `€`, quantos bytes ele passa a ocupar?"
+  options:
+    - text: "200."
+      correct: true
+      why: "O `€` não cabe em um byte no formato Latin-1. O texto inteiro passa para o formato de dois bytes por letra."
+    - text: "101."
+      correct: false
+      why: "Seria assim se cada letra pudesse ter um tamanho próprio. Aqui, todas usam o mesmo."
+    - text: "102, porque o `€` precisa de três bytes."
+      correct: false
+      why: "Três bytes é o tamanho em UTF-8, que a `String` não usa internamente."
+---
+
+## Dois objetos
+
+Quase tudo o que uma `String` tem está nestes campos:
+
+```java jdk="src/java.base/share/classes/java/lang/String.java:160,0,173,0,177" {1,3}
+private final byte[] value;
+// ...
+private final byte coder;
+// ...
+private int hash; // Default to 0
+```
+
+O texto mora no `value`, que é outro objeto: um array de bytes. O `coder` diz como ler esses bytes, e o `hash` guarda o resultado de `hashCode` depois da primeira vez.
+
+Em Java, um `char` tem 2 bytes. Só que a maioria dos textos usa letras que cabem em um, e isso vale até para o português: `ç` e `ã` fazem parte do **Latin-1**, um conjunto de 256 caracteres. Desde o Java 9, se todas as letras estão nesse conjunto, a `String` usa um byte para cada.
+
+<Diagram id="j-string">
+Os bytes reais de dois textos. O `€` sozinho dobra o tamanho do segundo.
+</Diagram>
+
+A decisão é tomada quando o texto é criado. Primeiro, a JVM tenta comprimir:
+
+```java jdk="src/java.base/share/classes/java/lang/String.java:4841,4842,4843,4844,4845,4846,4847,4848" {2-3}
+if (COMPACT_STRINGS) {
+    byte[] val = StringUTF16.compress(value, off, len);
+    this.coder = StringUTF16.coderFromArrayLen(val, len);
+    this.value = val;
+    return;
+}
+this.coder = UTF16;
+this.value = StringUTF16.toBytes(value, off, len);
+```
+
+O `compress` percorre as letras e para na primeira que não couber. O `coder` é descoberto pelo tamanho do resultado: se o array tem o mesmo número de posições que o texto tem de letras, deu certo.
+
+Essa técnica se chama **compact strings**. Ela não muda nada para quem usa a classe. O `length()` continua contando letras, e não bytes.
+
+<Sources>
+<Src p="src/java.base/share/classes/java/lang/String.java#L4835-L4849">O construtor que tenta comprimir</Src>
+<Src p="src/java.base/share/classes/java/lang/String.java#L2421-L2441">hashCode, com o cache</Src>
+</Sources>
+
+## Comparar
+
+```java jdk="src/java.base/share/classes/java/lang/String.java:1920,1921,1922,1923,1924,1925,1926,1927" {2,6-7}
+public boolean equals(Object anObject) {
+    if (this == anObject) {
+        return true;
+    }
+    return (anObject instanceof String aString)
+            && (!COMPACT_STRINGS || this.coder == aString.coder)
+            && StringLatin1.equals(value, aString.value);
+}
+```
+
+O `equals` começa pelo caso mais barato, em que os dois são o mesmo objeto. Depois compara os formatos. Se um é Latin-1 e o outro não, eles são diferentes com certeza, porque um texto que cabe em Latin-1 sempre é guardado assim.
+
+Sobra comparar os arrays, e o compilador troca essa parte por instruções que conferem vários bytes de uma vez.
+
+## A tabela de constantes
+
+Textos escritos entre aspas no código recebem um tratamento especial. A JVM guarda uma cópia de cada um na **StringTable**, e todo lugar que usa o mesmo texto recebe o mesmo objeto:
+
+```text
+"abc" == "abc"                true
+"abc" == new String("abc")    false
+"abc" == new String("abc").intern()    true
+```
+
+O `intern()` é a porta de entrada dessa tabela para qualquer texto. A JVM procura um igual. Se não achar, coloca o seu:
+
+```cpp jdk="src/hotspot/share/classfile/stringTable.cpp:531,532,533,534,535" {2,5}
+found_string = do_lookup(name, hash);
+if (found_string != nullptr) {
+  return found_string;
+}
+return do_intern(name, hash, THREAD);
+```
+
+A tabela guarda uma referência **fraca**, que não impede o coletor de apagar o texto quando ninguém mais usa. Assim ela não cresce para sempre.
+
+Parte dela já vem pronta. Como vimos em [como uma classe entra na JVM](/jvm/classes/), o JDK traz um arquivo com classes preparadas, e as constantes dessas classes vão junto. No meu teste, eram 8.297 textos antes de o programa fazer qualquer coisa.
+
+<Note>
+Comparar textos com `==` funciona por acaso, quando os dois vieram de constantes. Com um texto lido de um arquivo, falha. Use sempre `equals`.
+</Note>
+
+<Sources>
+<Src p="src/hotspot/share/classfile/stringTable.cpp#L512-L571">StringTable::intern e do_intern</Src>
+</Sources>
+
+## Textos repetidos
+
+Programas que leem dados criam o mesmo texto muitas vezes: nomes de cidades, códigos de produto, chaves de JSON. Cada leitura gera uma `String` nova, com um array novo.
+
+O G1 sabe juntar esses arrays. Com `-XX:+UseStringDeduplication`, ele repara nos textos que já sobreviveram a três coletas e, em segundo plano, faz os iguais apontarem para o mesmo array:
+
+```cpp jdk="src/hotspot/share/gc/shared/stringdedup/stringDedupTable.cpp:600,601,602,603,604,605" {2,5}
+MutexLocker ml(StringDedupIntern_lock, Mutex::_no_safepoint_check_flag);
+if (java_lang_String::deduplication_forbidden(java_string)) {
+  return false;
+} else {
+  java_lang_String::set_value(java_string, value); // Dedup!
+  return true;
+```
+
+Os objetos `String` continuam separados, então um `==` entre eles segue dando `false`. Só o array é compartilhado, o que é seguro porque ninguém consegue alterá-lo.
+
+Testei com 500 mil textos, com apenas 100 valores diferentes. A memória em uso caiu de 40 para 17 MB. Num programa com poucos textos repetidos, o ganho não paga o trabalho, e por isso a opção vem desligada.
+
+<Sources>
+<Src p="src/hotspot/share/gc/shared/stringdedup/stringDedupTable.cpp#L597-L607">deduplicate_if_permitted</Src>
+</Sources>

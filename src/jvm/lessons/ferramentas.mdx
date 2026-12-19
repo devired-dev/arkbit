@@ -1,0 +1,147 @@
+---
+title: "Investigando um programa Java"
+part: 7
+order: 31
+description: "O JDK traz ferramentas para olhar dentro de um processo que está rodando, descobrir onde ele gasta tempo e entender por que caiu. Esta lição usa as principais em casos reais."
+quiz:
+  question: "Um servidor parou de responder, mas o processo continua vivo e sem usar CPU. Por onde começar?"
+  options:
+    - text: "Por um `jcmd <pid> Thread.print`."
+      correct: true
+      why: "Ele mostra onde cada thread está. Se estiverem presas num lock ou esperando a rede, isso aparece."
+    - text: "Pelo arquivo `hs_err`."
+      correct: false
+      why: "Esse arquivo só é escrito quando a própria JVM quebra. Aqui ela continua viva."
+    - text: "Por um perfil de CPU."
+      correct: false
+      why: "Com a CPU parada, não há quase nada para mostrar. A pergunta é o que as threads estão esperando."
+---
+
+## Perguntar ao processo
+
+O `jcmd` conversa com uma JVM que já está rodando. Sem argumentos, lista os processos Java. Com o número de um deles e a palavra `help`, mostra o que dá para pedir.
+
+Por trás, há um acordo simples. A ferramenta cria um arquivo com um nome combinado e manda um sinal ao processo. A JVM vê o arquivo, abre um canal de comunicação e passa a responder:
+
+```cpp jdk="src/hotspot/os/posix/attachListener_posix.cpp:416,417,0,428,0,431,432,433,434" {1,6-7}
+os::snprintf_checked(fn, sizeof(fn), ".attach_pid%d",
+                     os::current_process_id());
+// ...
+if (ret == 0) {
+  // ...
+  if (os::Posix::matches_effective_uid_or_root(st.st_uid)) {
+    init();
+    log_trace(attach)("Attach triggered by %s", fn);
+    return true;
+```
+
+A conferência do dono do arquivo impede que outro usuário da máquina se conecte.
+
+<Diagram id="j-jcmd">
+Depois da primeira vez, o canal fica aberto e os pedidos vão direto.
+</Diagram>
+
+## Onde está cada thread
+
+Fiz um programa em que uma thread pega um lock e dorme, e a principal fica esperando. O `jcmd <pid> Thread.print` conta a história toda:
+
+```text
+"main" #3 ... waiting for monitor entry
+   java.lang.Thread.State: BLOCKED (on object monitor)
+	at Cinco.main(Cinco.java:1)
+	- waiting to lock <0x000000071f217110> (a [Ljava.lang.Object;)
+
+"dona" #25 ... waiting on condition
+   java.lang.Thread.State: TIMED_WAITING (sleeping)
+	at java.lang.Thread.sleep(java.base@25.0.5.1/Thread.java:540)
+	at Cinco.lambda$main$0(Cinco.java:1)
+	- locked <0x000000071f217110> (a [Ljava.lang.Object;)
+```
+
+O endereço é o mesmo nas duas. A `main` espera pelo objeto que a `dona` travou. Se duas threads esperassem uma pela outra, um *deadlock*, a ferramenta avisaria no fim da listagem.
+
+Outros dois pedidos úteis são `GC.class_histogram`, que lista as classes que mais ocupam a heap, e `GC.heap_dump`, que grava a heap inteira num arquivo. Os dois param o programa enquanto trabalham.
+
+## Onde o tempo é gasto
+
+O **JFR**, de *Flight Recorder*, grava eventos de dentro da JVM: coletas, compilações, locks, uso de CPU. O custo é baixo o suficiente para deixar ligado em produção.
+
+```text
+$ java -XX:StartFlightRecording=filename=q.jfr,settings=profile Quente2
+$ jfr view hot-methods q.jfr
+
+Method                         Samples Percent
+------------------------------ ------- -------
+Quente2.pesado(int)                471  95,93%
+Quente2.leve(int)                   20   4,07%
+```
+
+De tempos em tempos, uma thread da JVM escolhe algumas threads que estão executando Java e anota o que faziam. O método que aparece mais vezes é o que mais usa a CPU:
+
+```cpp jdk="src/hotspot/share/jfr/periodic/sampling/jfrThreadSampler.cpp:308,0,310,311,312,0,314,315" {3,7-8}
+bool JfrSamplerThread::sample_java_thread(JavaThread* jt) {
+  // ...
+  if (jt->thread_state() != _thread_in_Java) {
+    return false;
+  }
+  // ...
+  OSThreadSampler sampler(jt);
+  sampler.request_sample();
+```
+
+Isso é **amostragem**. Ela não conta chamadas e pode nem ver um método muito rápido, mas quase não atrapalha o programa.
+
+Perfiladores mais antigos só conseguiam observar uma thread quando ela parava num [safepoint](/jvm/safepoints/). Como o compilador tira essa conferência dos laços apertados, eles culpavam o método errado. O JFR interrompe a thread onde ela estiver e guarda a posição. A pilha completa é lida logo depois, num ponto seguro. O [async-profiler](https://github.com/async-profiler/async-profiler), que não vem com o JDK, também foge desse problema e ainda mostra o código nativo.
+
+<Sources>
+<Src p="src/hotspot/share/jfr/periodic/sampling/jfrThreadSampler.cpp#L306-L333">sample_java_thread</Src>
+<Src p="src/hotspot/share/jfr/periodic/sampling/jfrThreadSampling.cpp#L444-L473">A leitura da pilha, feita depois</Src>
+</Sources>
+
+## Quando a própria JVM cai
+
+Um erro no seu código Java gera uma exceção. Se a JVM inteira cai, o motivo costuma ser código nativo, o uso de `Unsafe` ou, mais raramente, um defeito dela mesma. Nesses casos, ela escreve um arquivo `hs_err_pid<número>.log`.
+
+Provoquei uma queda escrevendo no endereço 16 com `Unsafe`. O começo do arquivo já diz quase tudo:
+
+```text
+#  SIGSEGV (0xb) at pc=0x00007f40e5346a45, pid=1919258, tid=1919260
+# Problematic frame:
+# V  [libjvm.so+0xf46a45]  Unsafe_PutInt+0xb5
+```
+
+Mais abaixo vem a pilha da thread. A letra no começo de cada linha indica o tipo do quadro:
+
+```text
+V  [libjvm.so+0xf46a45]  Unsafe_PutInt+0xb5
+j  jdk.internal.misc.Unsafe.putInt(Ljava/lang/Object;JI)V+0
+j  sun.misc.Unsafe.putInt(JI)V+8
+j  Cai.quebra(J)V+23
+j  Cai.main([Ljava/lang/String;)V+3
+C  [libjli.so+0x820e]  invokeStaticMainWithArgs+0x4e
+```
+
+`V` é código da JVM, `j` é Java interpretado e `C` é uma biblioteca nativa. Um `J` maiúsculo seria um método compilado. Lendo de cima para baixo, chega-se ao `Cai.quebra`, que fez a escrita. E a linha `si_addr: 0x0000000000000010` confirma o endereço.
+
+Se o quadro problemático for `C` com o nome de uma biblioteca, comece por ela.
+
+<Note>
+Esse arquivo também traz variáveis de ambiente, opções de linha de comando e caminhos da máquina. Leia antes de publicar num fórum.
+</Note>
+
+## Por onde começar
+
+| Sintoma | Primeira ferramenta |
+| --- | --- |
+| CPU alta | JFR, com `jfr view hot-methods` |
+| Travou sem usar CPU | `jcmd <pid> Thread.print` |
+| Heap crescendo | `jcmd <pid> GC.class_histogram`, duas vezes |
+| Processo maior que a heap | NMT, da lição sobre a [memória do processo](/jvm/processo/) |
+| Pausas | `-Xlog:gc*` e `-Xlog:safepoint` |
+| A JVM caiu | O arquivo `hs_err` |
+
+<Sources>
+<Src p="src/hotspot/os/posix/attachListener_posix.cpp#L407-L440">is_init_trigger</Src>
+<Src p="src/hotspot/share/utilities/vmError.cpp#L606-L1332">Como o hs_err é montado, passo a passo</Src>
+<Src p="src/hotspot/share/services/diagnosticCommand.hpp#L262-L380">Alguns dos comandos do jcmd</Src>
+</Sources>

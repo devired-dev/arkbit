@@ -1,0 +1,115 @@
+---
+title: "A pilha e o StackOverflowError"
+part: 2
+order: 10
+description: "Cada chamada de método ocupa um pedaço da pilha da thread. Veja o que há dentro desse pedaço e como a JVM percebe que a pilha acabou sem derrubar o programa."
+quiz:
+  question: "Como a JVM descobre que uma recursão passou do fim da pilha?"
+  options:
+    - text: "Ela conta as chamadas e para em 1.024."
+      correct: false
+      why: "O 1.024 é o limite de linhas no stack trace. A recursão do teste passou de dez mil chamadas."
+    - text: "O coletor de lixo percebe que a pilha cresceu demais."
+      correct: false
+      why: "A pilha fica fora da heap. O coletor lê as referências que estão nela, mas não controla o tamanho."
+    - text: "Uma escrita cai em páginas de memória proibidas, e o sistema avisa a JVM."
+      correct: true
+      why: "As páginas do fim da pilha não podem ser lidas nem escritas. O acesso gera um sinal, que a JVM transforma em exceção."
+---
+
+## Um quadro por chamada
+
+Cada thread tem uma **pilha**, um pedaço contínuo de memória que cresce a cada chamada e encolhe a cada retorno. O espaço de uma chamada se chama **quadro**, ou *frame*. No meu computador, a pilha de uma thread tem 1 MB.
+
+Num quadro do interpretador ficam as variáveis locais, a pilha de operandos e algumas anotações da própria JVM. Estas últimas são escritas na entrada do método:
+
+```cpp jdk="src/hotspot/cpu/x86/templateInterpreterGenerator_x86.cpp:564,565,566,0,576,0,599,0,604,0,609,0,612" {1-2,5,7,11}
+__ push(rax);         // save return address
+__ enter();           // save old & set new rbp
+__ push(rbcp);        // set sender sp
+// ...
+__ push(rbx);        // save Method*
+// ...
+__ push(rdx);
+// ...
+__ push(rax); // set relativized rlocals, see frame::interpreter_frame_locals()
+  // ...
+  __ push(rbcp); // set bcp
+// ...
+__ push(frame::interpreter_frame_initial_sp_offset);
+```
+
+São onze valores de 8 bytes. Os dois primeiros permitem voltar para quem chamou. Os outros dizem qual é o método, onde está o constant pool cache dele e em que instrução ele parou. Com isso, a JVM consegue olhar para uma pilha e reconstruir a lista de métodos, que é o que aparece num stack trace.
+
+<Diagram id="j-quadro">
+O quadro de uma chamada no interpretador. Endereços maiores ficam à esquerda, e a pilha cresce para a direita.
+</Diagram>
+
+O quadro de um método compilado é mais simples. O compilador já sabe o que precisa guardar, e boa parte das variáveis nem passa pela memória.
+
+<Sources>
+<Src p="src/hotspot/cpu/x86/frame_x86.hpp#L33-L80">O desenho completo do quadro</Src>
+<Src p="src/hotspot/cpu/x86/templateInterpreterGenerator_x86.cpp#L562-L613">generate_fixed_frame</Src>
+</Sources>
+
+## Até o fundo
+
+Escrevi um método que só conta e chama a si mesmo, até dar erro:
+
+| Como rodou | Chamadas até o erro |
+| --- | --- |
+| Só interpretador (`-Xint`) | 10.731 |
+| Normal | de 10 mil a 59 mil |
+| Normal, com pilha de 4 MB (`-Xss4m`) | de 100 mil a 255 mil |
+
+Dividindo 1 MB por 10.731, dá uns 98 bytes por chamada, quase só as anotações da JVM. O código compilado usa quadros menores e vai mais longe. O número muda de uma execução para outra porque depende de quando a compilação terminou.
+
+Esse é o motivo de uma recursão que funciona num teste poder falhar em outro computador. A especificação do Java não promete uma profundidade.
+
+## Páginas proibidas
+
+Testar o limite a cada chamada seria caro. A JVM prefere usar a proteção de memória do sistema operacional. Ela marca as últimas páginas da pilha como proibidas, e qualquer acesso ali gera um sinal.
+
+<Diagram id="j-guarda">
+O fim da pilha, com páginas de 4 KB. A pilha cresce da direita para a esquerda.
+</Diagram>
+
+Há três zonas, com papéis diferentes. Quando o acesso cai na amarela, ainda dá para se recuperar. A JVM libera as páginas, para que exista espaço para lançar a exceção, e desvia a thread:
+
+```cpp jdk="src/hotspot/os/posix/os_posix.cpp:1215,1216,1217,1218,0,1224,0,1227,1228" {3-4,6,9}
+    // Throw a stack overflow exception.  Guard pages will be re-enabled
+    // while unwinding the stack.
+    overflow_state->disable_stack_yellow_reserved_zone();
+    *stub = SharedRuntime::continuation_for_implicit_exception(thread, pc, SharedRuntime::STACK_OVERFLOW);
+  // ...
+} else if (overflow_state->in_stack_red_zone(addr)) {
+  // ...
+  overflow_state->disable_stack_red_zone();
+  tty->print_raw_cr("An irrecoverable stack overflow has occurred.");
+```
+
+Depois que o programa trata o erro e a pilha encolhe, as páginas voltam a ser proibidas. Se o acesso chegar à zona vermelha, a situação é grave e o processo termina.
+
+A zona reservada, entre as duas, atende a alguns métodos do JDK que não podem ser interrompidos no meio, como o `unlock` de um `ReentrantLock`. Eles podem usar esse espaço para terminar.
+
+## Olhar antes de pular
+
+Falta um detalhe. Um quadro grande poderia pular por cima das páginas proibidas e cair numa memória que não é da pilha. Para evitar isso, cada método toca a pilha mais adiante antes de começar, numa técnica chamada *stack banging*. Ela é a primeira instrução do código que o C1 gera para esse método:
+
+```ir
+mov  [rsp-0x14000], eax     // escreve 80 KB adiante
+push rbp
+sub  rsp, 0x40
+```
+
+São 20 páginas de 4 KB, a chamada zona de sombra. Se esse espaço existe, o método e qualquer código da JVM que ele chame têm onde rodar. Se a escrita falhar, o erro acontece ali, num ponto que a JVM sabe tratar.
+
+<Note>
+Aumentar a pilha com `-Xss` vale para todas as threads que o programa criar. Se a recursão não tem um limite claro, costuma ser melhor trocar por um laço com uma fila própria.
+</Note>
+
+<Sources>
+<Src p="src/hotspot/share/runtime/stackOverflow.hpp#L87-L139">As zonas, num desenho do próprio código</Src>
+<Src p="src/hotspot/os/posix/os_posix.cpp#L1183-L1258">handle_stack_overflow</Src>
+<Src p="src/hotspot/share/runtime/stackOverflow.cpp#L79-L111">create_stack_guard_pages</Src>
+</Sources>

@@ -1,7 +1,7 @@
 ---
 title: "Como uma classe entra na JVM"
 part: 1
-order: 3
+order: 4
 description: "A JVM só carrega uma classe quando precisa dela, e confere o arquivo antes de confiar nele. Também vemos por que um bloco `static` às vezes roda mais tarde do que você espera."
 quiz:
   question: "A classe `Config` tem um bloco `static` que imprime \"oi\". Qual destas linhas faz o texto aparecer?"
@@ -64,7 +64,7 @@ guarantee_property(magic == JAVA_CLASSFILE_MAGIC,
 
 Só que o cabeçalho certo não garante o resto. O arquivo pode ter vindo de qualquer lugar, e um bytecode malfeito poderia ler memória que não devia. Por isso existe o **verificador**. Antes de executar, ele percorre cada método simulando os tipos que estariam na pilha e nas variáveis.
 
-Fiz um teste. Peguei a função `dobra` da lição anterior e troquei um byte do `.class`: o `iconst_2` virou `nop`, que não faz nada. Agora o `imul` só encontra um número na pilha. A JVM recusou a classe:
+Fiz um teste. Peguei a função `dobra` da lição sobre [bytecode](/jvm/bytecode/) e troquei um byte do `.class`: o `iconst_2` virou `nop`, que não faz nada. Agora o `imul` só encontra um número na pilha. A JVM recusou a classe:
 
 ```text
 java.lang.VerifyError: Operand stack underflow
@@ -131,7 +131,7 @@ Essa garantia é usada em muito código Java para criar um objeto único sem esc
 
 O programa mais simples carrega mais de 400 classes do JDK. Ler e verificar todas a cada execução seria desperdício, já que elas nunca mudam. Por isso o JDK traz um arquivo com essas classes já prontas na memória, o **CDS**. No log, elas aparecem com `source: shared objects file`.
 
-Desligar o CDS com `-Xshare:off` fez o meu programa passar de 20 para 47 ms.
+Desligar o CDS com `-Xshare:off` fez o meu programa passar de 20 para 47 ms. A lição sobre [partida](/jvm/startup/) mostra como criar um arquivo desses para o seu próprio programa.
 
 <Sources>
 <Src p="src/hotspot/share/oops/instanceKlass.cpp#L1176-L1356">InstanceKlass::initialize_impl, passo a passo</Src>

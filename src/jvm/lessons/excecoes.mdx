@@ -1,0 +1,142 @@
+---
+title: "O caminho de uma exceção"
+part: 2
+order: 11
+description: "Um `try` não custa nada enquanto tudo dá certo. Quando algo falha, a JVM percorre a pilha procurando quem trata o erro, e boa parte do custo está em anotar por onde passou."
+quiz:
+  question: "Um método tem um `try/catch`, mas nenhuma exceção é lançada. O que a JVM executa por causa dele?"
+  options:
+    - text: "Uma instrução na entrada do bloco e outra na saída."
+      correct: false
+      why: "Não existe bytecode para entrar ou sair de um `try`. A informação fica numa tabela à parte."
+    - text: "Nenhuma instrução a mais."
+      correct: true
+      why: "A tabela de exceções só é consultada quando uma exceção acontece."
+    - text: "Um teste depois de cada chamada, para ver se houve erro."
+      correct: false
+      why: "Esse é o estilo de linguagens que devolvem códigos de erro. A JVM desvia a execução só quando há uma exceção."
+---
+
+## Uma tabela ao lado do código
+
+```java
+static int tenta(String s) {
+    try { return Integer.parseInt(s); }
+    catch (NumberFormatException e) { return -1; }
+    finally { System.out.print(""); }
+}
+```
+
+No bytecode desse método não há nenhuma instrução de `try`. Em vez disso, o `javac` grava uma **tabela de exceções**:
+
+```text
+from    to  target type
+   0     5    15   Class java/lang/NumberFormatException
+   0     5    28   any
+  15    18    28   any
+```
+
+A primeira linha diz: se uma `NumberFormatException` acontecer entre as instruções 0 e 5, continue na 15. As outras duas cuidam do `finally`, que precisa rodar com qualquer erro, até com um lançado pelo próprio `catch`.
+
+O bloco do `finally` aparece três vezes no bytecode: depois do `return` normal, depois do `catch` e no caminho do erro. É a forma que o `javac` usa para garantir que ele sempre execute.
+
+## Procurar quem trata
+
+Quando uma exceção é lançada, a JVM percorre a tabela do método em ordem, e fica com a primeira linha que servir:
+
+```cpp jdk="src/hotspot/share/oops/method.cpp:246,0,249,250,0,255,0,259,260,0,285,0,295,0,301" {6,11,13,15}
+for (int i = 0; i < length; i ++) {
+  // ...
+  int beg_bci = table.start_pc(i);
+  int end_bci = table.end_pc(i);
+  // ...
+  if (beg_bci <= throw_bci && throw_bci < end_bci) {
+    // ...
+    int handler_bci = table.handler_pc(i);
+    int klass_index = table.catch_type_index(i);
+      // ...
+      Klass* k = pool->klass_at(klass_index, THREAD);
+      // ...
+      if (ex_klass->is_subtype_of(k)) {
+        // ...
+        return handler_bci;
+```
+
+É por isso que um `catch (Exception e)` antes de um `catch (IOException e)` nem compila: a segunda linha nunca seria alcançada.
+
+Se nenhuma linha servir, o método é abandonado. A JVM remove o quadro dele da pilha e repete a busca em quem chamou:
+
+```cpp jdk="src/hotspot/share/interpreter/interpreterRuntime.cpp:555,0,559,0,564,0,566,0,570" {1,3,9}
+if (handler_bci < 0 || !current->stack_overflow_state()->reguard_stack((address) &continuation)) {
+  // ...
+  continuation = Interpreter::remove_activation_entry();
+  // ...
+} else {
+  // ...
+  handler_pc = h_method->code_base() + handler_bci;
+  // ...
+  continuation = Interpreter::dispatch_table(vtos)[*handler_pc];
+```
+
+O nome desse processo é *unwinding*, ou desenrolar a pilha. Com `-Xlog:exceptions=info`, dá para acompanhar um programa em que `main` chama `a`, que chama `b`, que chama `c`. O log mostra a exceção passando por cada um, e no fim:
+
+```text
+Found matching handler for exception of type "java.lang.IllegalStateException"
+  in method "main" at BCI: 6
+```
+
+<Diagram id="j-unwind">
+O método `b` até tem um `catch`, mas para outro tipo de erro. A exceção segue adiante.
+</Diagram>
+
+No código compilado, a busca é a mesma, e a JVM ainda guarda a resposta para cada combinação de ponto e tipo de exceção. Na segunda vez, vai direto.
+
+<Sources>
+<Src p="src/hotspot/share/oops/method.cpp#L234-L314">fast_exception_handler_bci_for</Src>
+<Src p="src/hotspot/share/interpreter/interpreterRuntime.cpp#L448-L584">exception_handler_for_exception</Src>
+</Sources>
+
+## O que custa caro
+
+Ao criar uma exceção, o construtor chama `fillInStackTrace`, que percorre a pilha inteira e anota o método e a instrução de cada quadro:
+
+```java jdk="src/java.base/share/classes/java/lang/Throwable.java:822,823,824,825,826,827,828,829" {4}
+public synchronized Throwable fillInStackTrace() {
+    if (stackTrace != null ||
+        backtrace != null /* Out of protocol state */ ) {
+        fillInStackTrace(0);
+        stackTrace = UNASSIGNED_STACK;
+    }
+    return this;
+}
+```
+
+O texto com nomes e linhas só é montado se alguém pedir. Mesmo assim, quanto mais funda a pilha, mais trabalho. Medi um `throw` seguido de `catch`, com e sem essa anotação:
+
+| Profundidade | Com stack trace | Sem | Só as chamadas |
+| --- | --- | --- | --- |
+| 1 | de 330 a 400 ns | de 50 a 100 ns | uns 6 ns |
+| 10 | de 700 a 850 ns | uns 290 ns | uns 12 ns |
+| 100 | de 4.650 a 5.650 ns | de 2.600 a 3.100 ns | uns 90 ns |
+
+Para um erro de verdade, alguns microssegundos são irrelevantes. O problema é usar exceções no fluxo normal, por exemplo para sair de um laço ou para testar se um texto é um número em cada linha de um arquivo enorme.
+
+Quem precisa de uma exceção barata pode desligar a anotação com o construtor de quatro parâmetros de `Throwable`, passando `false` no `writableStackTrace`. O preço é perder a pista de onde ela veio.
+
+## A exceção sem stack trace
+
+Se um mesmo ponto do código lança `NullPointerException` milhares de vezes, o C2 passa a reaproveitar um objeto pronto, sem stack trace nenhum. No meu teste, isso aconteceu por volta da volta 5.270.
+
+É uma surpresa comum ao ler logs: só o nome do erro, sem nenhuma linha embaixo. Procure as primeiras ocorrências, que ainda têm a informação completa. Com `-XX:-OmitStackTraceInFastThrow`, a JVM deixa de fazer isso, e no teste o stack trace apareceu sempre.
+
+Já a mensagem da `NullPointerException` melhorou bastante nas versões recentes, e diz o que estava vazio:
+
+```text
+Cannot invoke "String.length()" because the return value of
+"Npe2$P.nome()" is null
+```
+
+<Sources>
+<Src p="src/hotspot/share/classfile/javaClasses.cpp#L2720-L2897">fill_in_stack_trace</Src>
+<Src p="src/hotspot/share/opto/runtime.cpp#L1817-L1935">O cache de destinos no código compilado</Src>
+</Sources>

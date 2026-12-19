@@ -1,0 +1,136 @@
+---
+title: "O que uma thread vê da outra"
+part: 6
+order: 27
+description: "Uma thread muda uma variável e a outra pode nunca perceber. Esta lição explica as regras que o Java garante, o que o `volatile` faz por baixo e como somar sem perder nada."
+quiz:
+  question: "Oito threads fazem `contador++` num campo `volatile`. Por que o total sai errado?"
+  options:
+    - text: "Porque o `volatile` só funciona com duas threads."
+      correct: false
+      why: "Ele vale para qualquer número de threads. O que falta aqui é outra garantia."
+    - text: "Porque a leitura do campo pode devolver um valor antigo guardado no cache."
+      correct: false
+      why: "Com `volatile`, cada leitura vê a escrita mais recente. O erro está entre a leitura e a escrita."
+    - text: "Porque o `++` lê, soma e escreve, e outra thread pode escrever no meio."
+      correct: true
+      why: "Duas threads leem 10, as duas escrevem 11, e um incremento se perde. É preciso uma operação atômica."
+---
+
+## A thread que não percebeu
+
+```java
+static boolean pronto;
+
+// thread 1
+while (!pronto) i++;
+
+// thread principal, meio segundo depois
+pronto = true;
+```
+
+Parece que a primeira thread vai parar logo depois da mudança. Ela não parou. Dois segundos depois, continuava no laço.
+
+O C2 compilou aquele laço sem saber da outra thread. Como nada dentro dele altera `pronto`, ele leu o campo uma vez e supôs que o valor não mudaria. Para um programa com uma thread só, é uma troca correta. Com `static volatile boolean pronto`, a thread terminou. No interpretador, com `-Xint`, terminou mesmo sem o `volatile`, porque lá cada volta lê o campo de novo.
+
+É por isso que esse tipo de erro some quando você tenta observá-lo.
+
+## Duas threads, quatro resultados
+
+A CPU também muda a ordem das coisas. No programa abaixo, `x` e `y` começam em zero:
+
+```java
+// thread 1            // thread 2
+x = 1;                 y = 1;
+r1 = y;                r2 = x;
+```
+
+Pensando nas ordens possíveis, pelo menos uma das leituras deveria encontrar um 1. Se a thread 1 leu `y` antes de ele mudar, o `x = 1` já tinha acontecido.
+
+Repeti dois milhões de vezes. Em mais de 160 mil delas, o resultado foi `r1 = 0` e `r2 = 0`.
+
+A explicação está dentro do processador. Uma escrita não vai direto para a memória que todos os núcleos enxergam. Ela fica primeiro numa fila do próprio núcleo, o **store buffer**, e o núcleo segue em frente. Nesse intervalo, só ele vê o valor novo. Tente chegar ao resultado impossível:
+
+<OrderLab />
+
+## As regras do jogo
+
+O **modelo de memória** do Java diz o que uma thread pode esperar da outra. A ideia central é a relação **happens-before**, que quer dizer "acontece antes, e é visível para". Se uma ação acontece antes da outra, a segunda enxerga tudo o que a primeira fez. Estas são as mais usadas:
+
+- Dentro de uma thread, cada linha acontece antes da seguinte.
+- Escrever num campo `volatile` acontece antes de toda leitura posterior dele.
+- Sair de um `synchronized` acontece antes de a próxima thread entrar, no mesmo objeto.
+- O `start()` acontece antes de tudo o que a nova thread faz, e tudo o que ela faz acontece antes do retorno do `join()`.
+
+As relações se encadeiam. Se a thread 1 monta um objeto e depois escreve num `volatile`, quem ler esse campo vê o objeto montado, mesmo que os campos dele sejam comuns:
+
+<Diagram id="j-antes">
+A escrita e a leitura do `volatile` ligam as duas threads. Sem essa ligação, a thread 2 poderia ver `pronto` verdadeiro e `dados` antigo.
+</Diagram>
+
+Quando duas threads mexem no mesmo campo sem nenhuma dessas relações, há uma *data race*, e o resultado é imprevisível dentro de alguns limites.
+
+## O volatile por baixo
+
+Para cumprir as regras, o compilador coloca **barreiras** em volta dos acessos. Uma barreira impede que operações passem de um lado para o outro. O x64 já respeita quase todas as ordens sozinho, então várias delas viram nada no código final:
+
+```cpp jdk="src/hotspot/cpu/x86/x86_64.ad:5921,5922,5923,5924,0,5927,5928" {1,7}
+instruct membar_release()
+%{
+  match(MemBarRelease);
+  match(StoreFence);
+  // ...
+  size(0);
+  format %{ "MEMBAR-release ! (empty encoding)" %}
+```
+
+O *empty encoding* diz tudo: ela vale para o compilador, que não pode mudar a ordem das instruções, mas não ocupa nenhum byte. Uma leitura `volatile` no x64 é uma leitura comum.
+
+A escrita é diferente. É preciso esperar o store buffer esvaziar antes da próxima leitura, e para isso há uma instrução de verdade:
+
+```ir
+mov  [rsi+0xc], edx         // campo comum
+mov  [rsi+0x10], edx        // campo volatile
+lock add dword [rsp-0x40], 0
+```
+
+O `lock add` soma zero a um lugar qualquer da pilha. A conta não serve para nada. O que interessa é o `lock`, que obriga o núcleo a publicar as escritas pendentes. Com os campos `volatile`, o resultado `0, 0` não apareceu nenhuma vez.
+
+<Sources>
+<Src p="src/hotspot/cpu/x86/x86_64.ad#L5898-L5957">As barreiras no x64</Src>
+<Src p="src/hotspot/cpu/x86/assembler_x86.cpp#L208-L242">Assembler::membar, com a escolha do lock add</Src>
+<Src p="src/hotspot/cpu/x86/templateTable_x86.cpp#L2167-L2186">Um resumo das regras, escrito por quem fez o interpretador</Src>
+</Sources>
+
+## Somar sem perder
+
+O `volatile` garante que todos vejam o valor, mas um `contador++` ainda são três passos. Fiz 100 milhões de incrementos com oito threads:
+
+| Contador | Tempo | Total |
+| --- | --- | --- |
+| `volatile int` com `++` | 193 ms | uns 18 milhões |
+| `AtomicInteger` | de 208 a 217 ms | 100 milhões |
+| `compareAndSet` num laço | de 802 a 819 ms | 100 milhões |
+| `LongAdder` | de 8 a 9 ms | 100 milhões |
+
+A base de tudo é o **CAS**, *compare and swap*: escreva este valor, mas só se o atual ainda for o que eu li. Se alguém chegou antes, tente de novo. É assim que o incremento está escrito no Java:
+
+```java jdk="src/java.base/share/classes/jdk/internal/misc/Unsafe.java:2461,2462,2463,2464,2465,2466,2467" {4-5}
+public final int getAndAddInt(Object o, long offset, int delta) {
+    int v;
+    do {
+        v = getIntVolatile(o, offset);
+    } while (!weakCompareAndSetInt(o, offset, v, v + delta));
+    return v;
+}
+```
+
+O C2 reconhece esse método e coloca no lugar uma instrução única, `lock xadd`, que nunca precisa repetir. Vem daí a vantagem do `AtomicInteger` sobre o laço feito à mão. Já o `LongAdder` espalha a soma por várias células, e cada thread quase sempre mexe na sua. Só na hora de ler o total é que ele junta tudo.
+
+Para usar essas operações num campo da sua própria classe, existe o `VarHandle`. Ele oferece o CAS e também versões mais fracas de leitura e escrita, para quem sabe exatamente de que garantia precisa. Na dúvida, fique com `volatile`, `synchronized` e as classes de `java.util.concurrent`.
+
+<Sources>
+<Src p="src/java.base/share/classes/jdk/internal/misc/Unsafe.java#L2461-L2467">getAndAddInt</Src>
+<Src p="src/hotspot/cpu/x86/x86_64.ad#L8052-L8074">O incremento atômico em uma instrução</Src>
+<Src p="src/hotspot/cpu/x86/x86_64.ad#L7775-L7793">O CAS no x64</Src>
+</Sources>

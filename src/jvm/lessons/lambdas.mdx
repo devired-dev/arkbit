@@ -1,0 +1,126 @@
+---
+title: "Lambdas e invokedynamic"
+part: 2
+order: 9
+description: "Uma lambda não vira uma classe no disco. O `javac` deixa uma instrução especial no lugar, e a JVM monta a classe na primeira vez que o código passa por ali."
+quiz:
+  question: "O método `soma(int n)` devolve `x -> x + n`. Por que duas chamadas a `soma(1)` devolvem objetos diferentes?"
+  options:
+    - text: "Porque a JVM cria uma classe nova a cada chamada."
+      correct: false
+      why: "A classe é criada uma vez só, na primeira chamada. O que muda é o objeto."
+    - text: "Porque a lambda guarda o valor de `n`, e cada chamada cria um objeto para guardá-lo."
+      correct: true
+      why: "O `n` fica num campo do objeto. Sem nada para guardar, um único objeto serviria para todas as chamadas."
+    - text: "Porque lambdas nunca podem ser reaproveitadas."
+      correct: false
+      why: "Podem. Uma lambda que não usa variáveis de fora é criada uma vez e reaproveitada."
+---
+
+## O que o javac deixa no lugar
+
+```java
+static IntUnaryOperator dobra()     { return x -> x * 2; }
+static IntUnaryOperator soma(int n) { return x -> x + n; }
+```
+
+O corpo de cada lambda vira um método comum e privado, com nomes como `lambda$dobra$0` e `lambda$soma$0`. No segundo, o `n` entra como um parâmetro a mais. Já o método `dobra` ficou com duas instruções:
+
+```text
+0: invokedynamic #13, 0
+5: areturn
+```
+
+As outras instruções de chamada dizem qual método executar. O **`invokedynamic`** indica um método que vai decidir isso, o *bootstrap method*. A JVM o chama uma única vez, recebe a resposta e a guarda naquele ponto do programa. Para lambdas, o `javac` escolhe o `LambdaMetafactory`, que faz parte da biblioteca do Java.
+
+<Diagram id="j-indy">
+Só a primeira execução passa pelo bootstrap. Depois, a instrução vai direto ao resultado guardado.
+</Diagram>
+
+## Uma classe feita na hora
+
+O `LambdaMetafactory` gera o bytecode de uma classe que implementa a interface e chama o método privado. Se a lambda não usa nenhuma variável de fora, ele também cria o objeto ali mesmo:
+
+```java jdk="src/java.base/share/classes/java/lang/invoke/InnerClassLambdaMetafactory.java:214,0,225,226,227,228,229,230,231,232" {1,6-7,9}
+final Class<?> innerClass = spinInnerClass();
+        // ...
+        MethodHandle mh = caller.findConstructor(innerClass, constructorType);
+        if (factoryType.parameterCount() == 0) {
+            // In the case of a non-capturing lambda, we optimize linkage by pre-computing a single instance
+            Object inst = mh.invokeBasic();
+            return new ConstantCallSite(MethodHandles.constant(interfaceClass, inst));
+        } else {
+            return new ConstantCallSite(mh.asType(factoryType));
+        }
+```
+
+O `parameterCount` conta as variáveis capturadas. Com zero, a resposta é uma constante: sempre o mesmo objeto. Com uma ou mais, a resposta é o construtor, e cada passagem cria um objeto novo. Dá para confirmar:
+
+```text
+dobra() == dobra()      true
+soma(1) == soma(1)      false
+dobra().getClass()      class Lam$$Lambda/0x000000008b040210
+```
+
+Esse nome com uma barra é de uma **classe oculta**. Ela não pode ser encontrada pelo nome e pode ser descartada pelo coletor de lixo junto com quem a criou.
+
+<Sources>
+<Src p="src/java.base/share/classes/java/lang/invoke/InnerClassLambdaMetafactory.java#L213-L239">buildCallSite</Src>
+<Src p="src/java.base/share/classes/java/lang/invoke/InnerClassLambdaMetafactory.java#L293-L360">generateInnerClass, que escreve a classe</Src>
+</Sources>
+
+## Um ponteiro para método, com tipos
+
+A resposta do bootstrap é embrulhada num **method handle**, uma referência para algo que pode ser chamado: um método, um construtor, a leitura de um campo. Ele tem um tipo, que diz o que recebe e o que devolve, e dá para adaptar um handle para obter outro.
+
+Do lado da JVM, o `invokedynamic` é resolvido quase como uma chamada comum, e o resultado também vai para o constant pool cache que vimos em [do nome ao endereço](/jvm/ligacao/):
+
+```cpp jdk="src/hotspot/share/interpreter/interpreterRuntime.cpp:971,972,0,975" {4}
+  LinkResolver::resolve_invoke(info, Handle(), pool,
+                               index, bytecode, CHECK);
+// ...
+pool->cache()->set_dynamic_call(info, index);
+```
+
+O C2 trata um handle constante como um método conhecido. Por isso ele consegue colar o corpo da lambda dentro de quem a usa, e em código quente ela costuma custar o mesmo que uma chamada comum.
+
+## Quanto custa a primeira vez
+
+Gerar uma classe leva tempo. Medi quanto demora criar uma lambda e uma classe anônima equivalente, cada uma num programa separado:
+
+| | Primeira vez | Segunda |
+| --- | --- | --- |
+| Lambda | de 3,9 a 6,3 ms | de 1 a 6 µs |
+| Classe anônima | de 0,15 a 0,43 ms | de 1 a 6 µs |
+
+Esses milissegundos são, em grande parte, o preço de iniciar a maquinaria dos method handles. A primeira lambda do programa paga por tudo isso, e as outras encontram essa parte pronta. Num servidor, ninguém nota. Numa ferramenta de linha de comando, pode pesar, e a lição sobre [partida](/jvm/startup/) mostra como evitar.
+
+## Juntar textos
+
+Desde o Java 9, o `+` entre textos usa o mesmo mecanismo. Para `nome + " tem " + idade + " anos"`, o bytecode traz só os dois valores e um `invokedynamic`, com esta receita:
+
+```text
+\u0001 tem \u0001 anos
+```
+
+Cada `\u0001` marca o lugar de um valor. Com a receita e os tipos, a JVM monta um código sob medida, que calcula o tamanho final e copia cada parte uma vez:
+
+```java jdk="src/java.base/share/classes/java/lang/invoke/StringConcatFactory.java:391,392,393,394,395,396,397,398" {1,3,7}
+MethodHandle mh = makeSimpleConcat(concatType, constantStrings);
+if (mh == null && concatType.parameterCount() <= HIGH_ARITY_THRESHOLD) {
+    mh = generateMHInlineCopy(concatType, constantStrings);
+}
+
+if (mh == null) {
+    mh = InlineHiddenClassStrategy.generate(lookup, concatType, constantStrings);
+}
+```
+
+Antes, o `javac` escrevia uma sequência de `StringBuilder` dentro do seu `.class`, e ela ficava congelada ali. Agora, se uma versão nova do Java melhorar essa montagem, o programa ganha sem ser recompilado.
+
+O cuidado antigo continua valendo: dentro de um laço, `texto += parte` cria um texto novo a cada volta e copia tudo de novo. Nesse caso, use um `StringBuilder`.
+
+<Sources>
+<Src p="src/java.base/share/classes/java/lang/invoke/StringConcatFactory.java#L353-L408">makeConcatWithConstants</Src>
+<Src p="src/java.base/share/classes/java/lang/invoke/MethodHandleNatives.java#L245-L268">linkCallSiteImpl, chamado pela JVM</Src>
+</Sources>

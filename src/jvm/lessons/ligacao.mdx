@@ -1,0 +1,148 @@
+---
+title: "Do nome ao endereço"
+part: 2
+order: 7
+description: "O bytecode se refere a métodos e classes pelo nome. Na primeira vez que uma instrução roda, a JVM procura quem tem aquele nome e guarda a resposta para as próximas."
+quiz:
+  question: "Você apagou um método de uma biblioteca, mas o programa que o usa não foi recompilado. Quando o erro aparece?"
+  options:
+    - text: "Na primeira vez que a chamada a esse método for executada."
+      correct: true
+      why: "A busca pelo método só acontece nesse momento. Se o programa nunca passar por ali, nada dá errado."
+    - text: "Assim que a JVM inicia, antes do `main`."
+      correct: false
+      why: "A JVM não confere todas as referências de antemão. Seria preciso carregar classes que talvez nunca sejam usadas."
+    - text: "Nunca, porque o `javac` já copiou o método."
+      correct: false
+      why: "O `javac` grava só o nome do método no constant pool. O código continua na biblioteca."
+---
+
+## Um erro que espera a vez
+
+Fiz uma classe `Lib` com um método `dobro` e um programa que só o chama quando recebe um argumento. Compilei os dois, depois troquei a `Lib` por uma versão sem o método e rodei de novo, sem recompilar o programa:
+
+```text
+$ java Uso
+comecou
+terminou
+
+$ java Uso x
+comecou
+Exception in thread "main" java.lang.NoSuchMethodError: 'int Lib.dobro(int)'
+```
+
+Na primeira execução, a JVM nem percebeu que faltava alguma coisa. Procurar o método que corresponde a um nome é um trabalho chamado **resolução**, e ele é feito instrução por instrução, na primeira vez que cada uma roda.
+
+Se a classe inteira sumir, acontece algo parecido. O erro passa a ser `NoClassDefFoundError`, também só quando o programa chega naquela linha. Quando um desses dois aparece em produção, o motivo mais comum é a versão da biblioteca: compilou-se com uma e rodou-se com outra.
+
+## Encontrar a classe
+
+Tudo começa pela classe. No constant pool há apenas o nome dela. A JVM olha primeiro se alguém já fez essa busca:
+
+```cpp jdk="src/hotspot/share/oops/constantPool.cpp:636,637,638,639,640" {1,4}
+if (this_cp->tag_at(cp_index).is_klass()) {
+  Klass* klass = this_cp->resolved_klasses()->at(resolved_klass_index);
+  assert(klass != nullptr, "must be resolved");
+  return klass;
+}
+```
+
+Se ainda não, ela pede ao class loader, como vimos em [como uma classe entra na JVM](/jvm/classes/). Depois guarda o resultado e troca a tag da entrada. A partir daí, ela não contém mais um nome, e sim uma classe pronta:
+
+```cpp jdk="src/hotspot/share/oops/constantPool.cpp:696,697,0,699,700,701" {2,4}
+Klass** adr = this_cp->resolved_klasses()->adr_at(resolved_klass_index);
+Atomic::release_store(adr, k);
+// ...
+jbyte old_tag = Atomic::cmpxchg((jbyte*)this_cp->tag_addr_at(cp_index),
+                                (jbyte)JVM_CONSTANT_UnresolvedClass,
+                                (jbyte)JVM_CONSTANT_Class);
+```
+
+Duas threads podem resolver a mesma entrada juntas. Para que nenhuma veja a tag nova com a classe ainda vazia, a JVM escreve a classe antes e só então muda a tag.
+
+## Encontrar o método
+
+Com a classe na mão, a JVM procura um método com aquele nome e aquela assinatura. Ela olha na própria classe, depois nas classes de que ela herda e por último nas interfaces. Se não encontrar, monta a mensagem de erro que vimos:
+
+```cpp jdk="src/hotspot/share/interpreter/linkResolver.cpp:797,798,799,800,801,802,803,804,805" {1,7}
+if (resolved_method.is_null()) {
+  ResourceMark rm(THREAD);
+  stringStream ss;
+  ss.print("'");
+  Method::print_external_name(&ss, resolved_klass, link_info.name(), link_info.signature());
+  ss.print("'");
+  THROW_MSG_CAUSE_(vmSymbols::java_lang_NoSuchMethodError(),
+                   ss.as_string(), nested_exception, nullptr);
+}
+```
+
+Se encontrar, ainda verifica se quem chamou tem permissão. É neste ponto que um método `private` é protegido, inclusive contra um `.class` feito à mão.
+
+<Sources>
+<Src p="src/hotspot/share/oops/constantPool.cpp#L622-L711">klass_at_impl, a resolução de uma classe</Src>
+<Src p="src/hotspot/share/interpreter/linkResolver.cpp#L753-L825">LinkResolver::resolve_method</Src>
+</Sources>
+
+## Guardar a resposta
+
+Seria um desperdício repetir essa busca a cada chamada. A JVM mantém ao lado do constant pool uma segunda tabela, o **constant pool cache**, com uma entrada para cada método chamado pela classe. Enquanto a entrada está vazia, o método não foi resolvido. Depois, ela guarda tudo de que a chamada precisa.
+
+Para que o interpretador chegue rápido a essa tabela, a JVM altera o bytecode depois de carregar a classe. No arquivo, a instrução traz a posição no constant pool. Na memória, passa a trazer a posição no cache:
+
+```cpp jdk="src/hotspot/share/interpreter/rewriter.cpp:203,204,205" {1,3}
+int  cp_index    = Bytes::get_Java_u2(p);
+int  method_entry_index = _cp_map.at(cp_index);
+Bytes::put_native_u2(p, (u2)method_entry_index);
+```
+
+Isso é a **reescrita de bytecode**. O `.class` no disco fica como estava. Quando um depurador pede o bytecode de um método que já está carregado, a JVM desfaz a troca antes de responder.
+
+<Diagram id="j-resolver">
+A primeira execução faz o caminho de baixo. Todas as outras vão direto.
+</Diagram>
+
+No interpretador, o teste se resume a uma comparação. Se a entrada já tem o código da instrução anotado, o método foi resolvido:
+
+```cpp jdk="src/hotspot/cpu/x86/templateTable_x86.cpp:2217,2218,0,2220,0,2223,2224,2225,0,2227,0,2229" {1-2,8}
+__ cmpl(temp, code);  // have we resolved this bytecode?
+__ jcc(Assembler::equal, resolved);
+// ...
+// resolve first time through
+// ...
+address entry = CAST_FROM_FN_PTR(address, InterpreterRuntime::resolve_from_cache);
+__ movl(temp, code);
+__ call_VM(noreg, entry, temp);
+// ...
+__ load_method_entry(cache, index);
+// ...
+__ bind(resolved);
+```
+
+## O que fica anotado
+
+A entrada depende do tipo de chamada. A JVM escolhe entre três formatos:
+
+```cpp jdk="src/hotspot/share/interpreter/interpreterRuntime.cpp:883,884,885,886,887,888,0,890,891,0,896,897" {3,6}
+switch (info.call_kind()) {
+case CallInfo::direct_call:
+  cache->set_direct_call(bytecode, method_index, resolved_method, sender->is_interface());
+  break;
+case CallInfo::vtable_call:
+  cache->set_vtable_call(bytecode, method_index, resolved_method, info.vtable_index());
+// ...
+case CallInfo::itable_call:
+  cache->set_itable_call(
+    // ...
+    info.itable_index());
+  break;
+```
+
+Numa chamada direta, como a de um método `static`, ela guarda o endereço do método. Numa chamada que depende do objeto, guarda a posição em que o método fica nas tabelas da classe. A próxima lição mostra como essas [tabelas](/jvm/chamadas/) funcionam.
+
+Os compiladores também aproveitam essas respostas. Quando o C1 e o C2 traduzem um método, quase tudo o que ele chama já foi resolvido pelo interpretador, e o endereço pode entrar direto no código de máquina.
+
+<Sources>
+<Src p="src/hotspot/share/interpreter/rewriter.cpp#L200-L217">rewrite_method_reference</Src>
+<Src p="src/hotspot/share/interpreter/interpreterRuntime.cpp#L842-L900">update_invoke_cp_cache_entry</Src>
+<Src p="src/hotspot/cpu/x86/templateTable_x86.cpp#L2193-L2240">O teste feito pelo interpretador</Src>
+</Sources>

@@ -1,0 +1,155 @@
+---
+title: "Chamando código em C"
+part: 7
+order: 29
+description: "Bibliotecas escritas em C podem ser usadas a partir do Java de dois jeitos: o JNI, mais antigo, e a Foreign Function & Memory API. Nos dois, a thread precisa avisar a JVM de que está saindo."
+quiz:
+  question: "Uma thread está há dois segundos dentro de uma função em C. O coletor precisa parar o programa. O que ele faz?"
+  options:
+    - text: "Espera a função em C terminar."
+      correct: false
+      why: "Se fosse assim, uma leitura de rede em C travaria a JVM inteira."
+    - text: "Trabalha normalmente, e a thread espera se tentar voltar ao Java durante a pausa."
+      correct: true
+      why: "O estado da thread diz que ela está fora do Java. Enquanto estiver lá, não mexe diretamente nos objetos da heap."
+    - text: "Interrompe a função em C e a reinicia depois."
+      correct: false
+      why: "A JVM não controla código em C, e não teria como repetir com segurança o que ele já fez."
+---
+
+## O jeito clássico
+
+Com o **JNI**, de *Java Native Interface*, você declara um método sem corpo:
+
+```java
+static native int soma(int a, int b);
+```
+
+E escreve a função em C com um nome combinado:
+
+```c
+JNIEXPORT jint JNICALL Java_Nativo_soma(JNIEnv *env, jclass c, jint a, jint b) {
+    return a + b;
+}
+```
+
+A JVM monta esse nome a partir da classe e do método, e procura nas bibliotecas carregadas:
+
+```cpp jdk="src/hotspot/share/prims/nativeLookup.cpp:170,171,172,173,174,0,177,178,179,0,182" {3,8}
+stringStream st;
+// Prefix
+st.print("Java_");
+// Klass name
+if (!map_escaped_name_on(&st, method->klass_name())) {
+// ...
+st.print("_");
+// Method name
+if (!map_escaped_name_on(&st, method->name())) {
+// ...
+return st.as_string();
+```
+
+A busca acontece na primeira chamada. Se ninguém tiver a função, o erro é `UnsatisfiedLinkError`.
+
+O `env` é uma tabela de funções que o C usa para conversar com a JVM: criar objetos, ler campos, chamar métodos. O código nativo não recebe o endereço de um objeto Java, porque o coletor pode mudá-lo de lugar. Recebe um **handle**, uma referência indireta que a JVM mantém atualizada.
+
+## Mudando de estado
+
+Antes de entrar no C, a thread anota que está saindo do Java:
+
+```cpp jdk="src/hotspot/cpu/x86/sharedRuntime_x86_64.cpp:2245,2246,0,2248,2249,0,2251,0,2282,0,2296,0,2322,2323" {5,7,9,11,14}
+// get JNIEnv* which is first argument to native
+__ lea(c_rarg0, Address(r15_thread, in_bytes(JavaThread::jni_environment_offset())));
+// ...
+// Now set thread in native
+__ movl(Address(r15_thread, JavaThread::thread_state_offset()), _thread_in_native);
+// ...
+__ call(RuntimeAddress(native_func));
+// ...
+__ movl(Address(r15_thread, JavaThread::thread_state_offset()), _thread_in_native_trans);
+  // ...
+  __ safepoint_poll(slow_path, true /* at_return */, false /* in_nmethod */);
+// ...
+// change thread state
+__ movl(Address(r15_thread, JavaThread::thread_state_offset()), _thread_in_Java);
+```
+
+Enquanto o estado for `_thread_in_native`, um [safepoint](/jvm/safepoints/) não precisa esperar por ela. O coletor sabe que ali ninguém toca na heap sem pedir.
+
+Na volta é preciso cuidado. A thread passa para um estado de transição e confere se há uma pausa em andamento. Se houver, espera. Só depois volta a ser uma thread Java.
+
+<Diagram id="j-nativo">
+A coleta começa com a thread 2 dentro do C, sem esperar por ela. A thread só para quando tenta voltar antes do fim.
+</Diagram>
+
+<Sources>
+<Src p="src/hotspot/cpu/x86/sharedRuntime_x86_64.cpp#L2243-L2323">A entrada e a saída do código nativo</Src>
+<Src p="src/hotspot/share/prims/nativeLookup.cpp#L169-L183">O nome da função em C</Src>
+</Sources>
+
+## O jeito novo
+
+O JNI exige escrever e compilar C. Desde o Java 22, há uma alternativa feita só em Java, a **Foreign Function & Memory API**, ou FFM. Você descreve a função e recebe um method handle, aquele da lição sobre [lambdas](/jvm/lambdas/):
+
+```java
+Linker linker = Linker.nativeLinker();
+MethodHandle strlen = linker.downcallHandle(
+    linker.defaultLookup().find("strlen").get(),
+    FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.ADDRESS));
+
+try (Arena arena = Arena.ofConfined()) {
+    MemorySegment texto = arena.allocateFrom("olá");
+    System.out.println((long) strlen.invokeExact(texto));
+}
+```
+
+O programa imprime 4. A `strlen` do C conta bytes, e o `á` ocupa dois em UTF-8.
+
+O `FunctionDescriptor` descreve os parâmetros e o retorno, e precisa bater com a função de verdade. Se você errar, a JVM não tem como saber, e o programa pode quebrar feio. Por isso o Java mostra um aviso quando um programa usa esses recursos sem a opção `--enable-native-access`.
+
+## Memória com dono
+
+Memória fora da heap sempre foi perigosa: ler depois do fim, usar depois de liberar. Na FFM, um bloco é um `MemorySegment`, que conhece o próprio tamanho e pertence a uma **arena**. Fechar a arena libera tudo de uma vez.
+
+Cada acesso passa por esta conferência:
+
+```java jdk="src/java.base/share/classes/jdk/internal/foreign/MemorySessionImpl.java:199,200,201,202,203,204,205,206" {2,5}
+public void checkValidStateRaw() {
+    if (owner != null && owner != Thread.currentThread()) {
+        throw WRONG_THREAD;
+    }
+    if (state < OPEN) {
+        throw ALREADY_CLOSED;
+    }
+}
+```
+
+Testei os três erros mais comuns:
+
+```text
+ler fora do bloco        Out of bound access on segment MemorySegment{ ... byteSize: 5 }
+ler com a arena fechada  IllegalStateException: Already closed
+ler de outra thread      WrongThreadException: Attempted access outside owning thread
+```
+
+Em C, qualquer um deles poderia passar despercebido. Dentro de laços, o C2 retira boa parte dessas conferências, do mesmo jeito que faz com [arrays](/jvm/lacos/).
+
+## Quanto custa atravessar
+
+Medi uma função em C que só soma dois números:
+
+| Como | Por chamada |
+| --- | --- |
+| JNI | 3,4 ns |
+| FFM | 3,2 ns |
+| FFM com `Linker.Option.critical` | 2,5 ns |
+
+É pouco, mas somar dois números em Java custa bem menos que isso, e o C2 não consegue colar uma função em C no seu código. Compensa quando a função faz bastante trabalho por chamada.
+
+O modo *critical* pula a mudança de estado. Em compensação, a JVM passa a esperar por essa thread em cada pausa, e ele só serve para funções muito curtas, que não bloqueiam.
+
+<Sources>
+<Src p="src/java.base/share/classes/java/lang/foreign/Linker.java#L86">A documentação do Linker</Src>
+<Src p="src/java.base/share/classes/jdk/internal/foreign/MemorySessionImpl.java#L199-L206">checkValidStateRaw</Src>
+<Src p="src/java.base/share/classes/jdk/internal/foreign/AbstractMemorySegmentImpl.java#L401-L408">checkBounds</Src>
+</Sources>

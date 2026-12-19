@@ -1,7 +1,7 @@
 ---
 title: "Um objeto na memória"
-part: 2
-order: 6
+part: 3
+order: 12
 description: "Quantos bytes ocupa um objeto Java? Aqui olhamos um por dentro, do cabeçalho que você não vê até a ordem em que os campos são guardados."
 quiz:
   question: "Por que um `new Object()`, que não tem nenhum campo, ocupa 16 bytes?"
@@ -76,7 +76,7 @@ A referência ocupa só 4 bytes, mesmo num computador de 64 bits. Como todo obje
 
 ## O que há no cabeçalho
 
-O cabeçalho tem duas partes. O **klass** aponta para a descrição da classe, e é por ele que a JVM chega à vtable da lição anterior. O **mark word** tem 64 bits divididos entre várias informações:
+O cabeçalho tem duas partes. O **klass** aponta para a descrição da classe, e é por ele que a JVM chega à vtable, a tabela da lição sobre [chamadas](/jvm/chamadas/). O **mark word** tem 64 bits divididos entre várias informações:
 
 ```cpp jdk="src/hotspot/share/oops/markWord.hpp:45"
 //  unused:22 hash:31 -->| unused_gap:4  age:4  self-fwd:1  lock:2 (normal object)

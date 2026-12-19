@@ -1,0 +1,105 @@
+---
+title: "Para onde vai a memória do processo"
+part: 3
+order: 14
+description: "Você limita a heap a 512 MB e o sistema mostra outro número. Esta lição faz o inventário de tudo o que a JVM guarda fora da heap e ensina a medir cada parte."
+quiz:
+  question: "Um container tem 512 MB de memória, e você roda a JVM com `-Xmx512m`. Qual é o risco?"
+  options:
+    - text: "Nenhum, porque o `-Xmx` limita o processo inteiro."
+      correct: false
+      why: "Ele limita só a heap. Threads, código compilado e dados das classes ficam fora dela."
+    - text: "A JVM se recusa a iniciar, porque falta espaço para as pilhas."
+      correct: false
+      why: "Ela inicia normalmente. A memória vai sendo ocupada aos poucos."
+    - text: "O sistema pode matar o processo, porque a heap cheia mais o resto passam do limite."
+      correct: true
+      why: "Deixe uma folga entre o `-Xmx` e o limite do container para caber o que não é heap."
+---
+
+## Pedir não é usar
+
+O programa deste teste cria 50 arrays de 1 MB e dorme. Rodei com `-Xmx512m` e perguntei ao sistema operacional:
+
+```text
+VmSize:  3562492 kB
+VmRSS:     90748 kB
+```
+
+São 3,5 GB contra 90 MB. O primeiro número conta os endereços que o processo **reservou**, um tipo de promessa. O segundo conta a memória física que ele ocupa de fato. Entre os dois há um estágio intermediário, a memória **entregue**, que o processo já pode usar, mas que só ocupa espaço físico quando alguém escreve nela.
+
+A JVM reserva muito e usa pouco de propósito. Com os endereços garantidos, cada área pode crescer sem mudar de lugar.
+
+## O inventário
+
+A JVM anota o que pede ao sistema se você ligar o **NMT**, de *Native Memory Tracking*:
+
+```text
+$ java -XX:NativeMemoryTracking=summary -Xmx512m Dorme
+$ jcmd <pid> VM.native_memory summary
+
+Total: reserved=1988554KB, committed=332638KB
+-             Java Heap (reserved=524288KB, committed=247808KB)
+-                 Class (reserved=1048633KB, committed=185KB)
+-                Thread (reserved=18495KB, committed=899KB)
+-                  Code (reserved=247741KB, committed=7593KB)
+-                    GC (reserved=64212KB, committed=58812KB)
+-                Symbol (reserved=1130KB, committed=1130KB)
+-    Shared class space (reserved=16384KB, committed=13884KB)
+-             Metaspace (reserved=65548KB, committed=204KB)
+```
+
+Deixei só as linhas principais. O *committed* é a memória entregue.
+
+<Diagram id="j-processo">
+O mesmo inventário, com um quadrado para cada 8 MB. A maior reserva é a das classes, e quase nada dela está em uso.
+</Diagram>
+
+## O que é cada parte
+
+<Terms>
+<Term name="Heap">Onde ficam os objetos. É a única parte que o `-Xmx` limita.</Term>
+<Term name="Metaspace">As classes carregadas: métodos, bytecode, constant pool, vtables. Cresce com o número de classes e só encolhe quando um class loader inteiro é descartado. Não tem limite por padrão, e dá para definir um com `-XX:MaxMetaspaceSize`.</Term>
+<Term name="Class">Uma fatia do Metaspace com as descrições apontadas pelo cabeçalho dos objetos. Reserva 1 GB de endereços para que esse ponteiro caiba em 4 bytes.</Term>
+<Term name="Code">O **code cache**, com tudo o que é código de máquina: o interpretador e os métodos compilados.</Term>
+<Term name="Thread">As pilhas. Cada thread reserva 1 MB e só ocupa o que usar.</Term>
+<Term name="GC">As anotações do coletor sobre a heap. Crescem junto com ela.</Term>
+</Terms>
+
+O nome Metaspace apareceu no Java 8. Antes existia o PermGen, com tamanho fixo e dentro da área da heap, e programas com muitas classes precisavam ajustá-lo à mão.
+
+## O code cache
+
+Ele é dividido em três partes, para que códigos com tempos de vida diferentes não se misturem:
+
+```cpp jdk="src/hotspot/share/code/codeBlob.hpp:44,45,46,47,48,49,50" {2-4}
+enum class CodeBlobType {
+  MethodNonProfiled   = 0,    // Execution level 1 and 4 (non-profiled) nmethods (including native nmethods)
+  MethodProfiled      = 1,    // Execution level 2 and 3 (profiled) nmethods
+  NonNMethod          = 2,    // Non-nmethods like Buffers, Adapters and Runtime Stubs
+  All                 = 3,    // All types (No code cache segmentation)
+  NumTypes            = 4     // Number of CodeBlobTypes
+};
+```
+
+O código do nível 3, que carrega contadores, costuma durar pouco, porque o do C2 logo o substitui. Deixá-lo numa área própria evita buracos no meio do código que vai ficar. Se não lembra dos níveis, eles estão em [dois compiladores e um placar](/jvm/niveis/).
+
+Cada uma das duas áreas de métodos tem uns 120 MB reservados. Se enchem, a JVM passa a descartar métodos pouco usados. Em aplicações enormes isso pode derrubar o desempenho, e vale olhar com `jcmd <pid> Compiler.codecache`.
+
+## Um detalhe de 16 bytes
+
+O programa criou 50 MB de arrays, mas o relatório da heap mostrou 105 MB em uso. O motivo está no tamanho: cada array tinha exatamente 1 MB de dados, mais 16 bytes de cabeçalho. A região do G1 também tinha 1 MB, e o array não cabia em uma. Cada um ocupou duas, e a segunda ficou quase vazia.
+
+O G1 chama de **humongous** todo objeto maior que metade de uma região, e o guarda em regiões só dele. Se o seu programa usa muitos buffers grandes, regiões maiores podem ajudar. O tamanho muda com `-XX:G1HeapRegionSize`.
+
+## Quanto reservar
+
+Não existe uma fórmula que sirva para todos. Os suspeitos de sempre são as threads, quando há centenas delas, e os buffers diretos de bibliotecas de rede, que também ficam fora da heap. O caminho mais seguro é medir com o NMT em situação parecida com a real e deixar uma folga.
+
+O NMT só mostra o que a própria JVM pediu. Memória alocada por uma biblioteca em C não aparece nele, e por isso a soma pode ficar abaixo do que o sistema informa.
+
+<Sources>
+<Src p="src/hotspot/share/nmt/memTag.hpp#L30-L62">As categorias do NMT</Src>
+<Src p="src/hotspot/share/code/codeBlob.hpp#L42-L50">As áreas do code cache</Src>
+<Src p="src/hotspot/share/code/codeCache.cpp#L199-L376">initialize_heaps, que decide os tamanhos</Src>
+</Sources>

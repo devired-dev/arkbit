@@ -1,0 +1,143 @@
+---
+title: "Laços, vetores e atalhos"
+part: 4
+order: 18
+description: "Boa parte do tempo de um programa é gasta em laços pequenos. O C2 tira os testes do caminho, faz oito contas numa instrução só e troca alguns métodos do Java por uma instrução da CPU."
+quiz:
+  question: "Por que o laço `t = t * 31 + v[i]` foi bem mais lento que `t += v[i]` no teste?"
+  options:
+    - text: "Porque a conferência de limites do array não pode ser removida."
+      correct: false
+      why: "Ela sai nos dois casos. O índice é o mesmo contador simples."
+    - text: "Porque cada volta precisa do resultado da anterior, e as multiplicações ficam em fila."
+      correct: true
+      why: "A próxima conta só começa quando a atual termina. Repetir o corpo do laço não ajuda a fugir disso."
+    - text: "Porque o C2 não compila multiplicações dentro de laços."
+      correct: false
+      why: "Compila. Ele só não encontra um jeito de fazer várias ao mesmo tempo aqui."
+---
+
+## Conferir sem conferir
+
+Em Java, todo acesso a um array confere se o índice é válido. Num laço, isso significaria um teste por elemento. O C2 quase sempre consegue evitar.
+
+Ele divide o laço em três. O primeiro faz as voltas iniciais com todos os testes. O último faz as que sobraram, também com testes. O do meio, o **principal**, é onde o programa passa a maior parte do tempo, e fica sem nenhum. Os limites dele são calculados antes, de modo que o índice não tenha como sair do array.
+
+<Diagram id="j-prepos">
+Os três laços saem do mesmo `for`. Nenhum elemento é pulado, e só o do meio roda sem testes.
+</Diagram>
+
+O próprio código explica o plano:
+
+```cpp jdk="src/hotspot/share/opto/loopTransform.cpp:3691,0,3693,3694,3695,3696,3697,3698" {3-4,7}
+  phase->insert_pre_post_loops(this, old_new, peel_only);
+// ...
+// Adjust the pre- and main-loop limits to let the pre and  post loops run
+// with full checks, but the main-loop with no checks.  Remove said checks
+// from the main body.
+if (should_rce) {
+  phase->do_range_check(this);
+}
+```
+
+Depois disso vem o *unrolling*: repetir o corpo do laço para testar a condição de saída menos vezes. Vimos na lição sobre o [C2](/jvm/c2/) que o `soma` ganhou 16 cópias.
+
+<Sources>
+<Src p="src/hotspot/share/opto/loopTransform.cpp#L3553-L3722">iteration_split_impl, que decide a ordem das transformações</Src>
+<Src p="src/hotspot/share/opto/loopTransform.cpp#L1353-L1563">insert_pre_post_loops</Src>
+</Sources>
+
+## Oito de uma vez
+
+Somar dois arrays, posição por posição, tem uma qualidade especial: nenhuma conta depende da outra.
+
+```java
+static void junta(int[] a, int[] b, int[] c) {
+    for (int i = 0; i < a.length; i++) a[i] = b[i] + c[i];
+}
+```
+
+As CPUs atuais têm registradores largos e instruções que operam em todas as partes deles ao mesmo tempo. No meu computador, esses registradores têm 32 bytes, espaço para oito `int`. O C2 percebeu e gerou isto:
+
+```ir
+vmovdqu ymm0, [rcx + rbx*4 + 0x10]        // lê 8 números de c
+vpaddd  ymm0, ymm0, [rdx + rbx*4 + 0x10]  // soma com 8 de b
+vmovdqu [rsi + rbx*4 + 0x10], ymm0        // grava 8 em a
+```
+
+<Diagram id="j-vetor">
+Um `int` por vez ou oito por vez. O trio de instruções acima aparece oito vezes no laço principal, o que dá 64 números por volta.
+</Diagram>
+
+A parte do C2 que faz isso se chama **SuperWord**. Ela procura no laço já desenrolado operações iguais em posições vizinhas, forma pares e vai juntando:
+
+```cpp jdk="src/hotspot/share/opto/superword.cpp:468,0,480,0,482,0,489,490,491,492,493" {1,3,5}
+create_adjacent_memop_pairs();
+// ...
+extend_pairset_with_more_pairs_by_following_use_and_def();
+// ...
+combine_pairs_to_longer_packs();
+// ...
+filter_packs_for_power_of_2_size();
+filter_packs_for_mutual_independence();
+filter_packs_for_alignment();
+filter_packs_for_implemented();
+filter_packs_for_profitable();
+```
+
+Os filtros do final descartam o que não compensa ou não é seguro.
+
+## Quando funciona
+
+Medi laços sobre mil números:
+
+| Laço | Tempo |
+| --- | --- |
+| `a[i] = b[i] + c[i]` | uns 62 ns |
+| O mesmo, com `-XX:-UseSuperWord` | uns 262 ns |
+| `t += v[i]` | 234 ns |
+| `t += v[idx[i]]` | 247 ns |
+| `t = t * 31 + v[i]` | 688 ns |
+
+O primeiro ficou quatro vezes mais rápido com vetores. A soma simples, `t += v[i]`, levou o mesmo tempo com e sem SuperWord. Para esse laço, o C2 desta versão não ganhou nada com vetores. No acesso por `idx[i]`, os testes de limite continuam lá, já que o índice pode ser qualquer número.
+
+O último tem uma corrente: cada volta usa o `t` da anterior. A CPU não tem como adiantar a próxima multiplicação.
+
+<Note>
+Não é preciso escrever nada de especial para ter vetores. Laços com contador simples, arrays comuns e sem chamadas complicadas no meio já dão ao C2 o que ele procura.
+</Note>
+
+## Métodos que viram instruções
+
+Alguns métodos da biblioteca têm uma versão que a JVM conhece de cor. `Integer.bitCount` conta os bits ligados de um número. Em Java, são várias somas e deslocamentos. A CPU tem uma instrução que faz só isso, o `popcnt`.
+
+O C2 reconhece a chamada e, em vez de colar o código Java, coloca o nó correspondente no grafo:
+
+```cpp jdk="src/hotspot/share/opto/library_call.cpp:2174,2175,0,2184" {1,4}
+case vmIntrinsics::_bitCount_i:               n = new PopCountINode(          arg); break;
+case vmIntrinsics::_bitCount_l:               n = new PopCountLNode(          arg); break;
+// ...
+set_result(_gvn.transform(n));
+```
+
+Na hora de gerar código, esse nó vira a instrução:
+
+```cpp jdk="src/hotspot/cpu/x86/x86_64.ad:5844,5845,5846,0,5850,5851,5852" {3,6}
+instruct popCountI(rRegI dst, rRegI src, rFlagsReg cr) %{
+  predicate(UsePopCountInstruction);
+  match(Set dst (PopCountI src));
+  // ...
+  ins_encode %{
+    __ popcntl($dst$$Register, $src$$Register);
+  %}
+```
+
+Métodos assim são chamados de **intrínsecos**. Na biblioteca do JDK, eles têm a anotação `@IntrinsicCandidate`. Há centenas: comparação de arrays, criptografia, funções matemáticas, operações atômicas.
+
+Desliguei esse atalho para medir a diferença num laço com mil `bitCount`, sem vetores. Passou de 226 para uns 1.150 ns. Com tudo ligado, o C2 ainda junta as duas técnicas, e o laço cai para 141 ns.
+
+<Sources>
+<Src p="src/hotspot/share/opto/superword.cpp#L464-L499">SLP_extract</Src>
+<Src p="src/hotspot/share/opto/library_call.cpp#L2166-L2186">inline_number_methods</Src>
+<Src p="src/hotspot/share/classfile/vmIntrinsics.hpp#L255">bitCount na lista de intrínsecos</Src>
+</Sources>

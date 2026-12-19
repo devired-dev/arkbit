@@ -1,7 +1,7 @@
 ---
 title: "Parar todas as threads"
-part: 4
-order: 13
+part: 6
+order: 25
 description: "Às vezes a JVM precisa que o programa inteiro pare por um instante. Ela não consegue forçar ninguém: cada thread é que confere, de tempos em tempos, se deve parar."
 quiz:
   question: "Uma pausa demorou 80 ms, mas o coletor só trabalhou 5 ms. O que pode explicar o resto?"
@@ -19,7 +19,7 @@ quiz:
 
 ## Por que parar
 
-Na coleta da lição anterior, os objetos mudaram de lugar. Se uma thread estivesse no meio de uma leitura, poderia usar um endereço que já não vale. Para copiar com segurança, a JVM precisa que todas as threads parem num ponto conhecido, em que ela saiba dizer onde está cada referência. Esse ponto é o **safepoint**.
+Nas coletas do [G1](/jvm/g1/), os objetos mudam de lugar. Se uma thread estivesse no meio de uma leitura, poderia usar um endereço que já não vale. Para copiar com segurança, a JVM precisa que todas as threads parem num ponto conhecido, em que ela saiba dizer onde está cada referência. Esse ponto é o **safepoint**.
 
 O coletor é o motivo mais comum, mas outras operações usam o mesmo mecanismo, como tirar um *heap dump*.
 

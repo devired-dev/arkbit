@@ -1,0 +1,129 @@
+---
+title: "Os outros coletores"
+part: 5
+order: 23
+description: "A JVM vem com vários coletores de lixo, e nenhum é o melhor para tudo. Comparamos cinco deles no mesmo programa e vemos como dois conseguem mover objetos com o programa rodando."
+quiz:
+  question: "Um serviço não pode parar nem por 5 ms, e o servidor tem CPU e memória sobrando. Qual coletor combina mais?"
+  options:
+    - text: "Serial, porque usa uma thread só e atrapalha menos."
+      correct: false
+      why: "O programa fica parado até essa thread terminar a coleta toda. As pausas dele foram as mais longas do teste."
+    - text: "Parallel, porque usa todos os núcleos."
+      correct: false
+      why: "Ele termina a coleta mais rápido que o Serial, mas com o programa parado o tempo todo."
+    - text: "ZGC ou Shenandoah, que fazem quase tudo com o programa rodando."
+      correct: true
+      why: "As pausas ficam bem abaixo de um milissegundo. Em troca, eles usam CPU enquanto o programa trabalha."
+---
+
+## Três desejos que brigam
+
+Um coletor gostaria de gastar pouca CPU, parar o programa por pouco tempo e ocupar pouca memória extra. Melhorar um desses pontos costuma piorar outro. Por isso existem vários coletores, e você escolhe com uma opção ao iniciar.
+
+<Terms>
+<Term name="Serial">Uma thread faz tudo, com o programa parado. É simples e quase não ocupa memória. Bom para programas pequenos.</Term>
+<Term name="Parallel">A mesma ideia, com várias threads. Prefere terminar o trabalho total mais cedo, mesmo que cada pausa seja longa.</Term>
+<Term name="G1">O padrão na maioria das máquinas. Trabalha por regiões e tenta respeitar uma meta de pausa, como vimos em [G1](/jvm/g1/).</Term>
+<Term name="ZGC e Shenandoah">Movem os objetos enquanto o programa roda. Cada pausa é curtíssima e não cresce com o tamanho da heap.</Term>
+</Terms>
+
+Se você não escolher, a JVM olha para a máquina:
+
+```cpp jdk="src/hotspot/share/gc/shared/gcConfig.cpp:98,99,100,0,106,0,108" {1,3,7}
+  if (os::is_server_class_machine()) {
+#if INCLUDE_G1GC
+    FLAG_SET_ERGO_IF_DEFAULT(UseG1GC, true);
+    // ...
+  } else {
+    // ...
+    FLAG_SET_ERGO_IF_DEFAULT(UseSerialGC, true);
+```
+
+Uma máquina é considerada *server class* se tem ao menos dois processadores e cerca de 2 GB de memória. Vale conferir isso em containers pequenos. Com um processador só, a JVM escolheu o Serial no meu teste.
+
+<Sources>
+<Src p="src/hotspot/share/gc/shared/gcConfig.cpp#L97-L111">select_gc_ergonomically</Src>
+<Src p="src/hotspot/share/runtime/os.cpp#L1928-L1961">is_server_class_machine</Src>
+</Sources>
+
+## O mesmo programa, cinco vezes
+
+O teste cria 20 milhões de arrays de 200 bytes e mantém 200 mil vivos, trocando um ao acaso a cada vez. A heap tem 512 MB. Repeti três vezes e anotei a faixa:
+
+| Coletor | Tempo total | Maior pausa | Soma das pausas |
+| --- | --- | --- | --- |
+| Serial | 1,9 a 2,1 s | 95 a 121 ms | 1.270 a 1.410 ms |
+| Parallel | 1,1 a 1,2 s | 14 a 15 ms | 460 a 471 ms |
+| G1 | 0,9 s | 14 a 15 ms | 164 a 184 ms |
+| ZGC | 1,3 a 2,3 s | em geral, até 0,3 ms | em geral, uns 10 ms |
+| Shenandoah | 1,0 a 1,3 s | 0,3 a 0,5 ms | 11 a 14 ms |
+
+No ZGC, algumas execuções tiveram uma ou mais paradas bem maiores, de 1 a 40 ms. Olhando o log das que investiguei, o coletor trabalhava menos de 0,1 ms, e o resto era a espera para a thread do programa chegar a um ponto em que pudesse parar. A lição sobre [safepoints](/jvm/safepoints/) explica essa espera.
+
+<Note>
+Este programa só cria lixo, um caso extremo. Numa aplicação comum, a diferença de tempo total tende a ser bem menor. Meça com a sua.
+</Note>
+
+## Mover com o programa andando
+
+Copiar um objeto enquanto o programa o usa parece impossível. Alguém pode ter guardado o endereço antigo.
+
+A saída é conferir na hora de **ler** uma referência. O ZGC guarda, dentro do próprio ponteiro, alguns bits que dizem em que fase da coleta ele foi visto pela última vez. São os **ponteiros coloridos**:
+
+<Diagram id="j-cor">
+Os 16 bits de baixo de um ponteiro do ZGC. O endereço do objeto fica acima deles.
+</Diagram>
+
+Cada vez que o programa lê uma referência de um campo, o código gerado testa esses bits:
+
+```cpp jdk="src/hotspot/cpu/x86/gc/z/zBarrierSetAssembler_x86.cpp:307,0,317,0,320" {3,5}
+__ movptr(dst, Address(scratch, 0));
+  // ...
+  __ testptr(dst, load_bad_mask_from_thread(r15_thread));
+// ...
+__ jcc(Assembler::zero, uncolor);
+```
+
+Se a cor é a atual, o endereço está em dia e o programa segue. São poucas instruções. Se não é, o programa entra num caminho lento: descobre para onde o objeto foi, e conserta o campo de onde leu, para que a próxima leitura não precise passar por isso.
+
+```cpp jdk="src/hotspot/share/gc/z/zBarrier.inline.hpp:327,328,329,0,335,0,340,0,344" {1,5,9}
+if (fast_path(o)) {
+  return ZPointer::uncolor(o);
+}
+// ...
+const zaddress good_addr = slow_path(load_good_addr);
+  // ...
+  const zpointer good_ptr = color(good_addr, o);
+  // ...
+  self_heal(fast_path, p, o, good_ptr, allow_null);
+```
+
+Esse conserto é chamado de *self healing*. Quando o coletor quer que todo mundo volte a conferir os ponteiros, ele muda qual cor é a boa. É uma alteração numa variável, e por isso a pausa é tão curta.
+
+## O jeito do Shenandoah
+
+O Shenandoah chega ao mesmo lugar sem colorir ponteiros. Quando move um objeto, ele anota o endereço novo no cabeçalho da cópia antiga:
+
+```cpp jdk="src/hotspot/share/gc/shenandoah/shenandoahForwarding.inline.hpp:59,60,61,0,63,64,65,66" {2,5}
+markWord mark = obj->mark();
+if (mark.is_marked()) {
+  HeapWord* fwdptr = (HeapWord*) mark.clear_lock_bits().to_pointer();
+  // ...
+  return cast_to_oop(fwdptr);
+} else {
+  return obj;
+}
+```
+
+Quem chega com um endereço velho lê o cabeçalho e encontra o caminho. Como os ponteiros ficam comuns, ele funciona junto com as referências de 4 bytes que vimos na lição sobre [objetos](/jvm/objeto/). O ZGC precisa de 8 bytes em cada uma e acaba usando mais memória em programas com muitas referências.
+
+## Como escolher
+
+Comece pelo G1, que já vem ligado, e meça. Se o programa é um processamento em lote e só o tempo total importa, teste o Parallel. Se pausas de dezenas de milissegundos atrapalham, teste o ZGC com um pouco mais de memória. Num utilitário pequeno, o Serial costuma bastar.
+
+<Sources>
+<Src p="src/hotspot/share/gc/z/zAddress.hpp#L48-L128">O desenho do ponteiro colorido</Src>
+<Src p="src/hotspot/share/gc/z/zBarrier.inline.hpp#L322-L348">ZBarrier::barrier</Src>
+<Src p="src/hotspot/share/gc/shenandoah/shenandoahForwarding.inline.hpp#L54-L67">get_forwardee_mutator</Src>
+</Sources>
