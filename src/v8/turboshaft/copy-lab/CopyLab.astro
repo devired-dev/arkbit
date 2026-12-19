@@ -1,0 +1,100 @@
+---
+import '~/lesson/lab.css';
+import { PROGRAMS } from './engine';
+const REDUCERS = [['lower', 'MachineLowering'], ['machine', 'MachineOptimization'], ['gvn', 'ValueNumbering']];
+---
+<ark-copy-lab class="lab">
+  <div class="lab-ops" role="group" aria-label="Programa">
+    {PROGRAMS.map((p, i) => <button type="button" data-program={i} aria-pressed={i === 0 ? 'true' : 'false'}><code>{p.label}</code></button>)}
+  </div>
+  <div class="copy-stack" role="group" aria-label="Reducers ligados">
+    {REDUCERS.map(([k, t]) => <label><input type="checkbox" data-reducer={k} checked /><span>{t}</span></label>)}
+  </div>
+  <div class="copy-bar">
+    <button type="button" data-do="back">Voltar</button>
+    <button type="button" class="primary" data-do="next">Próxima operação</button>
+    <button type="button" data-do="again">Copiar a saída</button>
+    <span data-count></span>
+  </div>
+  <div class="copy-graphs">
+    <div><h3>Entrada</h3><ol data-in></ol></div>
+    <div><h3>Saída</h3><ol data-out></ol></div>
+  </div>
+  <div class="copy-log" aria-live="polite"><h3 data-title></h3><ol data-log></ol></div>
+</ark-copy-lab>
+<style is:global>
+  ark-copy-lab h3 { margin: 0 0 10px !important; font: 400 19px/1.2 var(--display) !important; color: var(--muted); letter-spacing: 0; }
+  .copy-stack { display: flex; flex-wrap: wrap; border-bottom: 1px solid var(--line); }
+  .copy-stack label { flex: 1 1 auto; display: flex; align-items: center; gap: 10px; padding: 12px 20px; font: 400 15px/1.4 var(--mono); color: var(--head); cursor: pointer; }
+  .copy-stack label + label { border-left: 1px solid var(--line); }
+  .copy-stack input { width: 16px; height: 16px; margin: 0; appearance: none; border: 2px solid var(--muted); border-radius: 0; background: none; cursor: pointer; }
+  .copy-stack input:checked { border-color: var(--accent); background: var(--accent); }
+  .copy-graphs { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); border-bottom: 1px solid var(--line); }
+  .copy-graphs > div { min-height: 21.5em; padding: 18px 20px; overflow-x: auto; }
+  .copy-graphs > div + div { border-left: 1px solid var(--line); }
+  .prose .copy-graphs ol, .prose .copy-log ol { margin: 0; padding: 0; list-style: none; }
+  .prose .copy-graphs li { display: grid; grid-template-columns: 2.6em max-content minmax(1.5em, 1fr); gap: 8px; margin: 0; padding: 3px 10px; color: var(--head); font: 400 15px/1.6 var(--mono); white-space: nowrap; }
+  .copy-graphs li b { color: var(--muted); font-weight: 400; }
+  .copy-graphs li em { color: var(--accent); font-style: normal; text-align: right; }
+  .copy-graphs li.wait { opacity: .45; }
+  .copy-graphs li.skip span { text-decoration: line-through; color: var(--muted); }
+  .copy-graphs li.cur { background: var(--blue); color: #fff; }
+  .copy-graphs li.cur :is(b, em) { color: #fff; }
+  .copy-graphs li.new { background: var(--ivory); color: var(--ink); }
+  .copy-graphs li.new b { color: var(--ink); }
+  .copy-log { min-height: 15.5em; padding: 18px 20px; }
+  .prose .copy-log li { display: grid; grid-template-columns: 190px minmax(0, 1fr); gap: 0 18px; margin: 0; padding: 4px 0; font-size: 16px; line-height: 1.5; }
+  .copy-log li span:only-child { grid-column: 1 / -1; }
+  .copy-log li b { color: var(--accent); font: 400 15px/1.6 var(--mono); }
+  .copy-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 14px 20px; border-bottom: 1px solid var(--line); }
+  .copy-bar button { padding: 7px 14px; border: 1px solid var(--line-2); border-radius: 2px; background: var(--raise); color: var(--head); font-size: 15px; line-height: 1.5; }
+  .copy-bar button:hover:not(:disabled) { border-color: var(--accent); }
+  .copy-bar button:disabled { opacity: .45; cursor: default; }
+  .copy-bar .primary { border-color: var(--accent); background: var(--accent); color: var(--ink); font-weight: 600; }
+  .copy-bar span { margin-left: auto; color: var(--muted); font-size: 15px; }
+  @media (max-width: 640px) { .copy-stack { flex-direction: column; } .copy-stack label + label { border-left: 0; border-top: 1px solid var(--line); } .copy-graphs { grid-template-columns: minmax(0, 1fr); } .copy-graphs > div { min-height: 0; padding-inline: 12px; } .copy-graphs > div + div { border-left: 0; border-top: 1px solid var(--line); min-height: 19em; } .prose .copy-graphs li { font-size: 14px; padding-inline: 6px; } .prose .copy-log li { grid-template-columns: minmax(0, 1fr); } .copy-log { min-height: 21em; } }
+</style>
+<script>
+  import { PROGRAMS, copy, print, type Op, type Reducers, type Step } from './engine';
+  customElements.define('ark-copy-lab', class extends HTMLElement {
+    input: Op[] = PROGRAMS[0].ops;
+    steps: Step[] = [];
+    at = 0;
+    round = 1;
+    connectedCallback() {
+      this.addEventListener('click', (e) => {
+        const b = (e.target as HTMLElement).closest<HTMLElement>('[data-program], [data-do]');
+        if (!b) return;
+        if (b.dataset.program) {
+          this.querySelectorAll('[data-program]').forEach((x) => x.setAttribute('aria-pressed', String(x === b)));
+          this.load(PROGRAMS[Number(b.dataset.program)].ops, 1);
+        } else if (b.dataset.do === 'again') this.load(this.steps.at(-1)!.out, this.round + 1);
+        else this.go(this.at + (b.dataset.do === 'next' ? 1 : -1));
+      });
+      this.addEventListener('change', () => this.load(this.input, this.round));
+      this.load(this.input, 1);
+    }
+    load(input: Op[], round: number) {
+      const on = Object.fromEntries([...this.querySelectorAll<HTMLInputElement>('[data-reducer]')].map((c) => [c.dataset.reducer, c.checked])) as unknown as Reducers;
+      this.input = input;
+      this.round = round;
+      this.steps = copy(input, on);
+      this.go(0);
+    }
+    go(at: number) {
+      this.at = Math.max(0, Math.min(at, this.steps.length));
+      const cur = this.steps[this.at - 1], before = this.steps[this.at - 2]?.out.length ?? 0, out = cur?.out ?? [];
+      this.querySelector('[data-in]')!.innerHTML = this.input.map((o, i) => {
+        const s = this.steps[i], seen = i < this.at;
+        return `<li class="${i === this.at - 1 ? 'cur' : seen ? '' : 'wait'} ${seen && s.to === null ? 'skip' : ''}"><b>#${i}</b><span>${print(o)}</span><em>${seen && s.to !== null ? `→ #${s.to}` : ''}</em></li>`;
+      }).join('');
+      this.querySelector('[data-out]')!.innerHTML = out.map((o, i) => `<li class="${i >= before ? 'new' : ''}"><b>#${i}</b><span>${print(o)}</span></li>`).join('');
+      this.querySelector('[data-title]')!.textContent = cur ? `#${cur.src} ${print(this.input[cur.src])}` : 'Nada copiado ainda';
+      this.querySelector('[data-log]')!.innerHTML = cur ? cur.log.map((l) => `<li><b>${l.who}</b><span>${l.text}</span></li>`).join('') : '<li><span>O grafo de saída começa vazio.</span></li>';
+      this.querySelector('[data-count]')!.textContent = `${this.round}ª cópia, ${this.at} de ${this.steps.length}`;
+      this.querySelector<HTMLButtonElement>('[data-do=back]')!.disabled = this.at === 0;
+      this.querySelector<HTMLButtonElement>('[data-do=next]')!.disabled = this.at === this.steps.length;
+      this.querySelector<HTMLButtonElement>('[data-do=again]')!.disabled = this.at < this.steps.length;
+    }
+  });
+</script>
