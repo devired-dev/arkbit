@@ -1,0 +1,103 @@
+---
+title: "Recursos"
+part: 1
+order: 4
+description: "Como R.string.toques vira um número, o que esse número significa e como o Android escolhe entre a versão em português e a versão em inglês de um texto."
+quiz:
+  question: "O que muda no seu código quando você adiciona a tradução de um texto?"
+  options:
+    - text: "O número do recurso passa a ser outro para cada idioma."
+      correct: false
+      why: "O número é o mesmo. Se ele mudasse, o código precisaria saber qual é o idioma do aparelho."
+    - text: "Nada. O número é o mesmo, e o sistema escolhe o valor quando o texto é lido."
+      correct: true
+      why: "As duas versões ficam sob o mesmo número na tabela de recursos, cada uma marcada com a sua configuração."
+    - text: "O Android passa a instalar um DEX para cada idioma."
+      correct: false
+      why: "O código é um só. O que varia é a entrada escolhida na tabela de recursos."
+---
+
+## Um número para cada recurso
+
+Textos, cores, tamanhos, imagens e layouts ficam fora do código, na pasta `res`. No código, você usa nomes como `R.string.toques`. A classe `R` é gerada na compilação por uma ferramenta chamada aapt2, e cada nome é só uma constante inteira. No nosso aplicativo:
+
+```text
+0x7f010000  id/botao
+0x7f020000  layout/tela
+0x7f030000  string/nome
+0x7f030001  string/toques
+```
+
+O número tem três partes, e o sistema separa cada uma com um deslocamento de bits:
+
+```cpp android="frameworks/base/libs/androidfw/include/androidfw/ResourceUtils.h:44,45,46,0,49,50,51,0,53,54,55" {2,6,10}
+inline uint8_t get_package_id(uint32_t resid) {
+  return static_cast<uint8_t>((resid >> 24) & 0x000000ffu);
+}
+// ...
+inline uint8_t get_type_id(uint32_t resid) {
+  return static_cast<uint8_t>((resid >> 16) & 0x000000ffu);
+}
+// ...
+inline uint16_t get_entry_id(uint32_t resid) {
+  return static_cast<uint16_t>(resid & 0x0000ffffu);
+}
+```
+
+<Diagram id="a-recurso">
+As três partes do número de `R.string.toques`.
+</Diagram>
+
+Os recursos do seu aplicativo usam o pacote `7f`. Os do próprio Android usam `01`. É por isso que `android.R.string.ok` e os seus textos convivem sem conflito.
+
+No código compilado não sobra nenhum nome. O `onCreate` carrega o número direto em um registrador, como `const v1, #0x7f030001`.
+
+## A escolha da versão
+
+O nosso aplicativo tem o texto em duas línguas. Na tabela de recursos, as duas ficam sob o mesmo número:
+
+```text
+resource 0x7f030001 string/toques
+  ()   "Toques: %d"
+  (en) "Taps: %d"
+```
+
+O que está entre parênteses é a configuração. Vazio significa que o valor serve para qualquer aparelho. Além do idioma, uma configuração pode pedir um tamanho de tela, uma densidade, o modo escuro, a orientação e várias outras coisas.
+
+Quando o código pede o texto, o sistema percorre as versões. Primeiro ele descarta as que contradizem o aparelho. Entre as que sobram, fica com a mais específica:
+
+```cpp android="frameworks/base/libs/androidfw/AssetManager2.cpp:964,965,966,967,0,971,972,973,974" {3,8}
+const ResTable_config& this_config = type_entry->config;
+if (!((use_filtered && (configurations_.size() == 1))
+    || ignore_configuration || this_config.match(desired_config))) {
+  continue;
+// ...
+if (best_config == nullptr) {
+  resolution_type = Resolution::Step::Type::INITIAL;
+} else if (this_config.isBetterThan(*best_config, &desired_config)) {
+  resolution_type = Resolution::Step::Type::BETTER_MATCH;
+```
+
+`match` é o filtro, e `isBetterThan` compara duas candidatas. Em um celular em inglês, as duas versões passam pelo filtro, e a inglesa ganha por ser mais específica. Em um celular em português, a versão `(en)` é descartada, e sobra a que serve para todos.
+
+<Note>
+Deixar a pasta `values` sem algum texto é perigoso. Se o aparelho estiver em um idioma que você não traduziu, nenhuma versão serve, e o pedido lança `Resources.NotFoundException`.
+</Note>
+
+A comparação segue uma ordem fixa de critérios. O idioma vem antes da orientação, por exemplo. Se uma versão ganha em um critério anterior, os seguintes nem são olhados.
+
+## O layout
+
+O arquivo `res/layout/tela.xml` é um recurso do tipo layout. Na tabela, o valor dele é só o caminho do arquivo dentro do APK. O `setContentView` abre esse arquivo, que já está na forma binária, e cria um objeto para cada elemento.
+
+Nesse formato, os atributos também são números. O atributo `name` do manifesto do nosso aplicativo aparece como `0x01010003`. Para ler um botão, o Android compara números em vez de comparar textos.
+
+## Quando a configuração muda
+
+Se você girar o celular ou trocar o idioma, os recursos que já foram lidos podem ter ficado errados. A solução padrão do Android é destruir a tela e criar outra, o que faz todos os recursos serem lidos de novo com a configuração nova. A lição sobre o ciclo de vida mostra essa sequência.
+
+<Sources>
+<Src p="frameworks/base/libs/androidfw/AssetManager2.cpp#L910-L1042">A busca de um valor, com todas as configurações</Src>
+<Src p="frameworks/base/libs/androidfw/ResourceTypes.cpp#L3004">O filtro, que começa pela operadora e pelo idioma</Src>
+<Src p="frameworks/base/libs/androidfw/ResourceTypes.cpp#L2737">A comparação entre duas versões</Src>
+</Sources>

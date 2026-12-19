@@ -1,0 +1,93 @@
+---
+title: "SurfaceFlinger"
+part: 6
+order: 22
+description: "Cada janela é desenhada por um processo diferente. O SurfaceFlinger recebe todas e monta a imagem que vai para a tela."
+quiz:
+  question: "Um vídeo em tela cheia gasta menos energia quando tem a própria camada. Por quê?"
+  options:
+    - text: "Porque o vídeo é reproduzido com menos quadros."
+      correct: false
+      why: "O número de quadros é o mesmo. O que muda é quem junta as camadas."
+    - text: "Porque o SurfaceFlinger para de funcionar durante o vídeo."
+      correct: false
+      why: "Ele continua a entregar quadros, mas quase sem trabalho para fazer."
+    - text: "Porque o controlador da tela lê a camada direto da memória, sem usar a GPU."
+      correct: true
+      why: "É a composição por dispositivo. Copiar o vídeo para outra imagem com a GPU custaria energia a cada quadro."
+---
+
+## Várias janelas, uma imagem
+
+Olhe para a tela do celular com um aplicativo aberto. A barra de cima pertence a um processo. O aplicativo é outro. O teclado, se estiver aberto, é um terceiro. Cada um desenha a própria janela sem saber dos outros.
+
+O SurfaceFlinger é o processo que junta tudo. Ele foi iniciado pelo `init` e recebe de cada janela um buffer com os pixels prontos, a posição, a ordem e a transparência. Cada item dessa lista se chama camada.
+
+## A fila de buffers
+
+Desenhar e mostrar acontecem em momentos diferentes. Se houvesse um buffer só, o aplicativo estaria escrevendo nele enquanto a tela o lê. Por isso, cada janela tem alguns buffers que se revezam, e cada um está sempre em um destes estados:
+
+```cpp android="frameworks/native/libs/gui/include/gui/BufferSlot.h:52,53,54,55,56,57" {3,4,5,6}
+//         | mShared | mDequeueCount | mQueueCount | mAcquireCount |
+// --------|---------|---------------|-------------|---------------|
+// FREE    |  false  |       0       |      0      |       0       |
+// DEQUEUED|  false  |       1       |      0      |       0       |
+// QUEUED  |  false  |       0       |      1      |       0       |
+// ACQUIRED|  false  |       0       |      0      |       1       |
+```
+
+<Diagram id="a-buffers">
+Três buffers se revezando. A cada intervalo, um está na tela enquanto outro é desenhado.
+</Diagram>
+
+<Terms>
+<Term name="FREE">Livre, à espera de um dono.</Term>
+<Term name="DEQUEUED">Com o aplicativo, que está desenhando nele.</Term>
+<Term name="QUEUED">Pronto, à espera de ser mostrado.</Term>
+<Term name="ACQUIRED">Com o SurfaceFlinger, talvez na tela.</Term>
+</Terms>
+
+Se não há nenhum livre, o aplicativo espera. Isso impede que ele corra na frente e desenhe quadros que ninguém verá.
+
+## Entregar junto
+
+A fila fica dentro do próprio aplicativo. Quando um buffer está pronto, ele é enviado ao SurfaceFlinger em uma transação, que é uma lista de mudanças:
+
+```cpp android="frameworks/native/libs/gui/BLASTBufferQueue.cpp:868,869,870" {1}
+t->setBuffer(surfaceControl, buffer, fence, bufferItem.mFrameNumber, mState.producerId,
+             releaseBufferCallback, dequeueTime);
+t->setDataspace(surfaceControl, static_cast<ui::Dataspace>(bufferItem.mDataSpace));
+```
+
+A vantagem é que tudo em uma transação passa a valer ao mesmo tempo. Se você redimensiona uma janela, o tamanho novo e o conteúdo novo aparecem no mesmo quadro. Enviados separadamente, haveria um instante com o conteúdo antigo esticado.
+
+O buffer em si não é copiado. O que passa pelo Binder é um descritor, e os dois processos acessam a mesma memória.
+
+## Quem junta as camadas
+
+A cada sinal, o SurfaceFlinger reúne as mudanças e monta a imagem. Ele tem duas maneiras de fazer isso.
+
+A primeira é usar a GPU para desenhar todas as camadas em um buffer só. Funciona sempre, mas gasta energia.
+
+A segunda é deixar o trabalho com o controlador da tela. Esse circuito consegue ler algumas camadas diretamente da memória e juntá-las enquanto envia os pixels ao painel. Ele tem um limite de camadas e nem sempre sabe fazer todos os efeitos.
+
+O SurfaceFlinger pergunta ao controlador o que ele consegue fazer:
+
+```cpp android="frameworks/native/services/surfaceflinger/CompositionEngine/src/Display.cpp:275" {1}
+if (status_t result = hwc.getDeviceCompositionChanges(*halDisplayId, requiresClientComposition,
+```
+
+A resposta diz quais camadas precisam da GPU. É comum ter uma mistura: as camadas simples vão direto, e as que têm cantos arredondados ou desfoque são juntadas antes.
+
+## Até a luz
+
+No fim, o SurfaceFlinger avisa o controlador de que a imagem está pronta. No sinal seguinte, o controlador começa a lê-la e a enviá-la ao painel. O buffer que estava na tela é devolvido com uma cerca, que abre quando a última linha dele tiver sido lida.
+
+Na primeira lição, você tocou em um ícone. Este é o momento em que a tela do aplicativo aparece.
+
+<Sources>
+<Src p="frameworks/native/services/surfaceflinger/SurfaceFlinger.cpp#L3248">A reunião das mudanças</Src>
+<Src p="frameworks/native/services/surfaceflinger/SurfaceFlinger.cpp#L3641">A montagem da imagem</Src>
+<Src p="frameworks/native/libs/gui/include/gui/BufferSlot.h#L50-L87">Os estados de um buffer</Src>
+<Src p="frameworks/native/libs/gui/BufferQueueProducer.cpp#L458-L470">A espera por um buffer livre</Src>
+</Sources>

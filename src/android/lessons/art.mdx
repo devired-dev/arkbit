@@ -1,0 +1,117 @@
+---
+title: "ART: interpretar e compilar"
+part: 5
+order: 15
+description: "O ART é a máquina virtual do Android. Esta lição mostra como ele interpreta o DEX e em que momento decide transformar uma função em código do processador."
+quiz:
+  question: "Uma função tem um laço que roda por 10 minutos e é chamada uma vez só. Ela chega a rodar compilada?"
+  options:
+    - text: "Não, porque a contagem só aumenta quando a função é chamada."
+      correct: false
+      why: "As voltas do laço também contam. Sem isso, um laço longo ficaria no interpretador até o fim."
+    - text: "Não, porque o ART só compila na instalação."
+      correct: false
+      why: "O ART também compila durante a execução, em uma thread separada."
+    - text: "Sim. O ART compila a função e troca a execução no meio do laço."
+      correct: true
+      why: "A troca se chama on-stack replacement (OSR). Os registradores do interpretador são copiados para onde o código compilado espera encontrá-los."
+---
+
+## O que é o ART
+
+O processador do celular não entende DEX. O ART (*Android Runtime*) é o programa que executa esse formato. Ele faz o papel que o HotSpot faz no Java do computador: interpreta, compila o que é muito usado e libera a memória dos objetos esquecidos.
+
+Ele roda dentro de cada aplicativo, herdado do Zygote. Se você viu a trilha da JVM, vai reconhecer a maioria das ideias. O que muda são as condições: memória limitada, bateria e aplicativos que abrem e fecham o dia inteiro.
+
+## O interpretador
+
+O interpretador principal se chama nterp e é escrito em assembly. Cada instrução do DEX tem um trecho próprio de código. Este é o modelo usado pelas contas com uma constante pequena, como o `add-int/lit8` da lição sobre DEX:
+
+```asm android="art/runtime/interpreter/mterp/arm64ng/arithmetic.S:111,112,113,114,115,118,120,121,122,123" {4,7,9,10}
+FETCH_S w3, 1                       // w3<- ssssCCBB (sign-extended for CC)
+lsr     w9, wINST, #8               // w9<- AA
+and     w2, w3, #255                // w2<- BB
+GET_VREG w0, w2                     // w0<- vBB
+$extract                            // optional; typically w1<- ssssssCC (sign extended)
+FETCH_ADVANCE_INST 2                // advance rPC, load rINST
+$instr                              // $result<- op, w0-w3 changed
+PREPARE_OPCODE_DISPATCH             // insert opcode to xIBASE
+SET_VREG $result, w9                // vAA<- $result
+GOTO_OPCODE                         // jump to next instruction
+```
+
+O trecho lê da instrução quais são os registradores, busca o valor de um deles, faz a conta e guarda o resultado. No fim, `GOTO_OPCODE` salta direto para o trecho da próxima instrução.
+
+Os registradores do DEX ficam na memória, um ao lado do outro. Buscar o `v2` é ler a posição 2:
+
+```asm android="art/runtime/interpreter/mterp/arm64ng/main.S:228,229,230" {2}
+.macro GET_VREG reg, vreg
+    ldr     \reg, [xFP, \vreg, uxtw #2]
+.endm
+```
+
+A soma em si é uma instrução só. As outras existem para descobrir o que somar. É esse custo que a compilação elimina.
+
+## Contar para decidir
+
+Compilar tudo gastaria tempo e memória com funções que rodam uma vez. O ART conta. Cada função tem um contador que começa em um valor e diminui a cada chamada e a cada volta de um laço:
+
+```asm android="art/runtime/interpreter/mterp/arm64ng/main.S:488,492,493,494,495" {1,3,4}
+ldrh w2, [x0, #ART_METHOD_HOTNESS_COUNT_OFFSET]
+// If the counter is at zero, handle this in the runtime.
+cbz w2, 3f
+add x2, x2, #-1
+strh w2, [x0, #ART_METHOD_HOTNESS_COUNT_OFFSET]
+```
+
+Quando chega a zero, o interpretador avisa o JIT (*just in time*), o compilador que trabalha durante a execução. O pedido vai para uma fila, e uma thread separada compila. Enquanto isso, a função continua no interpretador.
+
+## Compiladores em etapas
+
+Compilar bem demora. O ART divide o trabalho:
+
+<Diagram id="a-jit">
+As etapas por que uma função pode passar. A etapa fast só aparece em aplicativos que chegaram sem código pronto. Nos outros, o interpretador passa direto para o baseline.
+</Diagram>
+
+O compilador *baseline* gera código simples e coloca contadores nele. O código também anota os tipos que aparecem em cada chamada. Com essas anotações, o compilador *optimizing* gera uma versão melhor, que troca chamadas pelo corpo da função e elimina verificações repetidas.
+
+No Android 17 há uma etapa a mais, que o código chama de *fast*. Ela serve para aplicativos que ainda não têm nenhum código compilado, como os recém-instalados, e age muito cedo. Ela existe só nos processadores ARM de 64 bits e depende de uma opção escolhida quando o sistema é compilado:
+
+```cpp android="art/runtime/jit/jit.cc:1312,1313,1314,1315,1316" {4}
+if (jit == nullptr || !jit->UseFastCompiler()) {
+  return runtime->GetJITOptions()->GetWarmupThreshold();
+}
+static constexpr uint16_t kFastThreshold = 4;
+return kFastThreshold;
+```
+
+Com esse compilador, basta que o contador desça de 4 a zero. Sem ele, o valor inicial padrão é 65.535.
+
+Ainda assim, ele espera a abertura do aplicativo terminar, para não disputar o processador justo nesse momento:
+
+```cpp android="art/runtime/jit/jit.cc:1867,1868,1869,1870,1871" {2,5}
+if (UseFastCompiler() && !options_->UseFastCompilerOnly()) {
+  if (!Runtime::Current()->GetStartupCompleted()) {
+    // If startup hasn't completed yet, avoid JIT compiling to not be in the
+    // way of startup.
+    return;
+```
+
+## Trocar no meio do laço
+
+Uma função que está em um laço longo não vai ser chamada de novo tão cedo. Para ela, o ART prepara uma versão que começa no meio. O interpretador pergunta por ela nas voltas do laço e, se existir, copia os registradores e salta. É o OSR, que também existe na JVM.
+
+## A memória do JIT
+
+O código compilado fica em uma área de até 64 MB, que começa pequena. Quando ela enche, o ART descarta o que não está sendo usado, e essas funções voltam para o interpretador.
+
+Tudo isso vive na memória do processo. Quando ele termina, o código compilado pelo JIT se perde. Se não houvesse outra solução, cada abertura começaria do zero, e a próxima lição mostra como o Android resolve isso.
+
+<Sources>
+<Src p="art/runtime/interpreter/mterp/nterp.cc#L1020-L1054">O que acontece quando o contador chega a zero</Src>
+<Src p="art/runtime/jit/jit.cc#L1303-L1317">Quando a etapa fast existe</Src>
+<Src p="art/runtime/jit/jit.cc#L1519-L1534">A passagem para o compilador optimizing</Src>
+<Src p="art/runtime/jit/jit.cc#L506">A troca no meio do laço</Src>
+<Src p="art/runtime/jit/jit_code_cache.h#L185-L198">O tamanho da área de código</Src>
+</Sources>

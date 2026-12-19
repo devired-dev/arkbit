@@ -1,0 +1,136 @@
+---
+title: "Zygote"
+part: 2
+order: 7
+description: "Todo aplicativo começa como uma cópia de um processo chamado Zygote. A cópia é rápida e economiza memória, e esta lição mostra por quê."
+quiz:
+  question: "Dois aplicativos usam a classe `TextView`, carregada pelo Zygote. Quantas cópias dela ocupam a memória?"
+  options:
+    - text: "Uma, enquanto nenhum dos dois escrever nas páginas onde ela está."
+      correct: true
+      why: "O fork não copia a memória. Os processos usam as mesmas páginas físicas até que um deles escreva em uma, e só essa página é duplicada."
+    - text: "Duas, uma para cada processo."
+      correct: false
+      why: "Seria assim se cada processo carregasse a classe por conta própria. É isso que o Zygote evita."
+    - text: "Três, contando a do próprio Zygote."
+      correct: false
+      why: "O Zygote e os dois aplicativos apontam para as mesmas páginas físicas."
+---
+
+## O problema
+
+Para rodar um aplicativo, é preciso iniciar a máquina virtual, carregar milhares de classes do Android e abrir os recursos do sistema. Fazer isso a cada toque em um ícone demoraria, e cada processo teria a sua própria cópia de tudo.
+
+O Zygote faz esse trabalho uma vez, quando o celular liga, e fica esperando. Quando um aplicativo precisa de um processo, o Zygote se duplica. Zigoto é a primeira célula de um organismo, a que se divide para formar as outras.
+
+## Preparar
+
+O Zygote é um programa pequeno em C++ que inicia a máquina virtual e chama o `main` da classe `ZygoteInit`. O preparo está em uma função chamada `preload`:
+
+```java android="frameworks/base/core/java/com/android/internal/os/ZygoteInit.java:130,0,136,0,142,0,144" {1,3}
+preloadClasses();
+// ...
+Resources.preloadResources();
+// ...
+maybePreloadGraphicsDriver();
+// ...
+preloadTextResources();
+```
+
+A lista de classes é um arquivo de texto com um nome por linha. Para cada linha, o Zygote carrega a classe e já roda o código de inicialização dela:
+
+```java android="frameworks/base/core/java/com/android/internal/os/ZygoteInit.java:324,325" {1}
+Class.forName(line, true, null);
+count++;
+```
+
+No fim, ele roda o coletor de lixo, para que os objetos que sobraram do preparo não sejam herdados por todos os aplicativos.
+
+## Duplicar
+
+O `fork` é a chamada do Linux que cria um processo novo como cópia do atual. Os dois continuam a executar da mesma linha, com as mesmas variáveis. A diferença é o valor devolvido: o filho recebe 0, e o pai recebe o número do filho.
+
+```cpp android="frameworks/base/core/jni/com_android_internal_os_Zygote.cpp:2549,0,2551,0,2576,2577" {1,3}
+pid_t pid = fork();
+// ...
+if (pid == 0) {
+  // ...
+  // The child process.
+  PreApplicationInit();
+```
+
+Copiar a memória inteira seria lento, e o Linux não faz isso. Ele marca todas as páginas como somente leitura e deixa os dois processos apontando para elas. Uma página é um bloco de 4 KB ou 16 KB, conforme o aparelho. Quando um dos dois tenta escrever, o kernel duplica só aquela página:
+
+<Diagram id="a-zygote">
+A memória física antes e depois do fork. Cada quadrado é uma página.
+</Diagram>
+
+Antes de se duplicar pela primeira vez, a máquina virtual separa os objetos do preparo em uma região própria, que recebe o nome de *zygote space*. Os objetos novos de cada aplicativo vão para outro lugar. Se eles ficassem misturados, cada objeto novo obrigaria o kernel a duplicar uma página compartilhada.
+
+## Virar o aplicativo
+
+Logo depois do `fork`, o filho ainda é idêntico ao pai, com todos os privilégios dele. A função `SpecializeCommon` os retira e dá uma identidade ao processo. Estas são algumas das etapas, na ordem em que acontecem:
+
+```cpp android="frameworks/base/core/jni/com_android_internal_os_Zygote.cpp:2067,0,2072,2073,2074,0,2191,2192,2193,2194" {1,3,7}
+SetUpSeccompFilter(uid, is_child_zygote);
+// ...
+if (setresuid(uid, uid, uid) == -1) {
+    fail_fn(CREATE_ERROR("setresuid(%d) failed: %s", uid, strerror(errno)));
+}
+// ...
+if (selinux_android_setcontext(uid, is_system_server, se_info_ptr, nice_name_ptr) == -1) {
+    fail_fn(CREATE_ERROR("selinux_android_setcontext(%d, %d, \"%s\", \"%s\") failed", uid,
+                         is_system_server, se_info_ptr, nice_name_ptr));
+}
+```
+
+<Terms>
+<Term name="seccomp">Um filtro do kernel com a lista de chamadas que o processo pode fazer. As que nenhum aplicativo deveria usar são bloqueadas.</Term>
+<Term name="setresuid">Troca o usuário do processo, de root para o UID do aplicativo. Depois disso, não há como voltar.</Term>
+<Term name="setcontext">Coloca o processo no grupo de regras do SELinux para aplicativos comuns.</Term>
+</Terms>
+
+A ordem é importante. O filtro do `seccomp` precisa de um privilégio que o processo perde ao deixar de ser root, e por isso vem antes.
+
+Só depois de tudo isso o código do aplicativo entra em cena. O processo chama o `main` da `ActivityThread`, que você viu na primeira lição.
+
+## Como chega o pedido
+
+Quem pede um processo é o `system_server`. O pedido não usa o Binder, e sim um socket local: um canal por onde dois processos do mesmo aparelho trocam bytes. O Zygote espera nele:
+
+```java android="frameworks/base/core/java/com/android/internal/os/ZygoteServer.java:403,0,486,0,508,510,0,520,521" {3,8}
+while (true) {
+        // ...
+        pollReturnValue = Os.poll(pollFDs, pollTimeoutMs);
+            // ...
+            if (pollIndex == 0) {
+                ZygoteConnection newPeer = acceptCommandPeer(abiList);
+                    // ...
+                    final Runnable command =
+                            connection.processCommand(this, multipleForksOK);
+```
+
+O motivo está no `fork`, que copia apenas a thread que o chamou. Se outra thread estivesse segurando um lock naquele instante, o filho nasceria com o lock fechado e sem ninguém para abrir. O Binder precisa de threads próprias. O Zygote evita o problema ficando com uma thread só na hora de se duplicar.
+
+<Note>
+O Android também consegue manter alguns processos já duplicados, à espera de um aplicativo. No código eles se chamam USAP, de *unspecialized app process*. O recurso pode estar ligado ou não, conforme a configuração do aparelho.
+</Note>
+
+## Se o system_server cair
+
+O `system_server` também é um filho do Zygote. O pai guarda o número dele e, se esse filho morrer, encerra a si mesmo:
+
+```cpp android="frameworks/base/core/jni/com_android_internal_os_Zygote.cpp:486,0,489" {1,3}
+if (pid == gSystemServerPid) {
+    // ...
+    kill(getpid(), SIGKILL);
+```
+
+Parece exagero, mas quase todo aplicativo depende dos serviços que estavam ali. É mais seguro começar tudo de novo, e o `init` cuida disso.
+
+<Sources>
+<Src p="frameworks/base/core/java/com/android/internal/os/ZygoteInit.java#L791-L908">O main do Zygote</Src>
+<Src p="frameworks/base/core/jni/com_android_internal_os_Zygote.cpp#L2474-L2600">ForkCommon</Src>
+<Src p="frameworks/base/core/jni/com_android_internal_os_Zygote.cpp#L1924">SpecializeCommon</Src>
+<Src p="art/runtime/gc/heap.cc#L2602">A separação do zygote space</Src>
+</Sources>

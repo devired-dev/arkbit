@@ -1,0 +1,129 @@
+---
+title: "Looper, Handler e a fila"
+part: 4
+order: 11
+description: "A thread principal de um aplicativo é um laço que tira mensagens de uma fila. Esta lição mostra esse laço, como ele dorme e por que uma mensagem lenta trava a tela."
+quiz:
+  question: "Você chama `handler.postDelayed(tarefa, 100)`. Quando a tarefa roda?"
+  options:
+    - text: "Exatamente 100 ms depois, interrompendo o que estiver rodando."
+      correct: false
+      why: "O laço nunca interrompe uma mensagem. Ele só olha a próxima quando a atual termina."
+    - text: "Em outra thread, 100 ms depois."
+      correct: false
+      why: "A tarefa roda na thread do Looper ligado ao Handler, que costuma ser a principal."
+    - text: "No mínimo 100 ms depois, quando a thread estiver livre."
+      correct: true
+      why: "O número é o horário a partir do qual a mensagem pode sair da fila. Se a thread estiver ocupada, ela espera."
+---
+
+## Um laço que não termina
+
+O `main` de um aplicativo Android não chega ao fim. A última coisa que ele faz é entrar neste laço:
+
+```java android="frameworks/base/core/java/android/os/Looper.java:389,390,391,392,393" {1,2}
+for (;;) {
+    if (!loopOnce(me, ident, thresholdOverride)) {
+        return;
+    }
+}
+```
+
+Cada volta tira uma mensagem da fila e executa o trabalho dela. Tudo o que acontece na thread principal é uma mensagem: um toque, o `onCreate`, o desenho de um quadro, o clique de um botão.
+
+Três classes participam. O Looper é o laço. A MessageQueue é a fila, ordenada por horário. O Handler é usado para colocar mensagens na fila e para receber as que chegam.
+
+Uma mensagem só começa quando a anterior termina. Se uma delas leva 200 ms, a thread não desenha nem responde a toques por 200 ms. O laboratório mostra essa situação, com os quadros da tela ao lado:
+
+<LooperLab />
+
+## Entrar na fila
+
+Todas as maneiras de enviar uma mensagem acabam na mesma função, que recebe o horário em que ela deve rodar. Nesta versão da fila, a inserção procura o lugar certo em uma lista:
+
+```java android="frameworks/base/core/java/android/os/LegacyMessageQueue/MessageQueue.java:731,0,734,735,0,739,740,741,742,743,0,753,754" {1,3,9,12}
+if (when >= mLast.when) {
+    // ...
+    mLast.next = msg;
+    mLast = msg;
+    // ...
+    for (;;) {
+        prev = p;
+        p = p.next;
+        if (p == null || when < p.when) {
+            break;
+    // ...
+    msg.next = p; // invariant: p == prev.next
+    prev.next = msg;
+```
+
+O horário é contado desde que o celular ligou, sem incluir o tempo em que ele dormiu. Por isso, mudar o relógio do aparelho não afeta a fila.
+
+## Dormir
+
+Quando não há nada para fazer, a thread não fica girando. Ela pede ao Linux para dormir até que o horário da próxima mensagem chegue ou alguém a acorde:
+
+```java android="frameworks/base/core/java/android/os/LegacyMessageQueue/MessageQueue.java:379,0,393,394,395,396,0,398,399" {1,6}
+nativePollOnce(ptr, nextPollTimeoutMillis);
+    // ...
+    if (msg != null) {
+        if (now < msg.when) {
+            // Next message is not ready.  Set a timeout to wake up when it is ready.
+            nextPollTimeoutMillis = (int) Math.min(msg.when - now, Integer.MAX_VALUE);
+            // ...
+            // Got a message.
+            mBlocked = false;
+```
+
+O `nativePollOnce` chega ao `epoll_wait`, uma chamada do kernel que espera por vários arquivos ao mesmo tempo. Quem envia uma mensagem urgente escreve em um desses arquivos, e a thread acorda.
+
+Essa é a razão de um aplicativo parado quase não gastar processador, mesmo estando dentro de um laço infinito. E também explica por que os toques funcionam na mesma thread: o canal que traz os toques é mais um arquivo na lista do `epoll`.
+
+## Passar na frente
+
+A fila tem um recurso que os aplicativos comuns não podem usar: a barreira. Ela é uma mensagem sem destinatário. Enquanto estiver no começo da fila, as mensagens normais ficam paradas atrás dela, e só passam as marcadas como assíncronas:
+
+```java android="frameworks/base/core/java/android/os/LegacyMessageQueue/MessageQueue.java:386,387,388,389,390,391,392" {1,6}
+if (msg != null && msg.target == null) {
+    // Stalled by a barrier.  Find the next asynchronous message in the queue.
+    do {
+        prevMsg = msg;
+        msg = msg.next;
+    } while (msg != null && !msg.isAsynchronous());
+}
+```
+
+O sistema coloca uma barreira quando a tela precisa ser desenhada de novo. O desenho é uma mensagem assíncrona, e assim ele não espera na fila atrás de tarefas menos urgentes. Uma mensagem que já começou, porém, ninguém consegue ultrapassar.
+
+## A fila do Android 17
+
+A fila que você viu usa um lock: só uma thread mexe nela por vez. Se uma thread de baixa prioridade está com o lock e perde o processador, a thread principal espera por ela.
+
+O código do Android 17 tem uma segunda implementação, chamada DeliQueue. Quem envia uma mensagem a coloca no topo de uma pilha, sem lock. Depois, a thread do Looper organiza essas mensagens por horário:
+
+```java android="frameworks/base/core/java/android/os/CombinedDeliMessageQueue/MessageQueue.java:406" {1}
+if (!mStack.pushMessage(msg)) {
+```
+
+```java android="frameworks/base/core/java/android/os/MessageStack.java:75,76,77,0,81,82,83" {3,5,6}
+Message current;
+do {
+    current = mTopValue;
+    // ...
+    m.next = current;
+} while (!sTop.weakCompareAndSetRelease(this, current, m));
+return true;
+```
+
+A última linha do laço, um `compareAndSet`, troca o topo da pilha apenas se ninguém o mudou nesse meio-tempo. Se mudou, a operação tenta de novo.
+
+<Note>
+A escolha entre as duas versões depende de como o sistema foi compilado e da versão do Android que o aplicativo declara como alvo. As regras são as mesmas nas duas: ordem por horário, barreira e mensagens assíncronas.
+</Note>
+
+<Sources>
+<Src p="frameworks/base/core/java/android/os/Looper.java#L219">Uma volta do laço</Src>
+<Src p="frameworks/base/core/java/android/os/LegacyMessageQueue/MessageQueue.java#L363-L479">A retirada da próxima mensagem</Src>
+<Src p="frameworks/base/core/java/android/os/LegacyMessageQueue/MessageQueue.java#L590">A barreira</Src>
+<Src p="frameworks/base/core/java/android/os/CombinedDeliMessageQueue/MessageQueue.java#L776-L852">A mesma operação na DeliQueue</Src>
+</Sources>

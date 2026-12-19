@@ -1,0 +1,107 @@
+---
+title: "Dormir para economizar"
+part: 7
+order: 26
+description: "Um celular parado passa a maior parte do tempo suspenso. Esta lição mostra o que o mantém acordado e o que o sistema faz quando um aplicativo abusa disso."
+quiz:
+  question: "Um aplicativo pega um wakelock e o processo dele é encerrado. O celular fica acordado para sempre?"
+  options:
+    - text: "Sim, até que o aplicativo seja aberto de novo."
+      correct: false
+      why: "Seria um desastre para a bateria, e o sistema não depende da boa vontade do aplicativo."
+    - text: "Não. O sistema é avisado pelo Binder de que o processo morreu e solta o wakelock."
+      correct: true
+      why: "O PowerManagerService registra um aviso de morte para cada wakelock. É o mesmo mecanismo da lição sobre AIDL."
+    - text: "Não, porque todo wakelock dura no máximo um minuto."
+      correct: false
+      why: "O tempo máximo é opcional. Sem ele, o wakelock dura até ser solto."
+---
+
+## O estado normal é dormir
+
+Quando a tela apaga e não há trabalho a fazer, o Linux suspende o aparelho. O processador para, os processos ficam congelados no ponto em que estavam, e só a memória continua alimentada. Um alarme, uma ligação ou um toque no botão acorda tudo de novo.
+
+Nesse estado, o consumo é muito pequeno. Por isso, a duração da bateria depende menos de quanto o celular trabalha e mais de quantas vezes ele é acordado.
+
+## Manter acordado
+
+Um aplicativo que baixa um arquivo com a tela apagada não pode parar no meio. Para isso existe o wakelock, um pedido para que o processador continue ligado:
+
+```java android="frameworks/base/services/core/java/com/android/server/power/PowerManagerService.java:1768,1769,1770,1771" {1,3,4}
+wakeLock = new WakeLock(lock, displayId, flags, tag, packageName, ws, historyTag,
+        uid, pid, state, callback);
+mWakeLocks.add(wakeLock);
+setWakeLockDisabledStateLocked(wakeLock);
+```
+
+O PowerManagerService guarda a lista de todos os pedidos. Enquanto houver pelo menos um válido, ele mantém um único bloqueio no kernel:
+
+```java android="frameworks/base/services/core/java/com/android/server/power/PowerManagerService.java:4351,4352,4353,4354" {1,2}
+if (needWakeLockSuspendBlocker && !mHoldingWakeLockSuspendBlocker) {
+    mWakeLockSuspendBlocker.acquire();
+    mHoldingWakeLockSuspendBlocker = true;
+}
+```
+
+Com isso, os aplicativos não falam diretamente com o kernel, e o sistema tem a chance de recusar um pedido.
+
+Se o aplicativo morre com um wakelock na mão, o sistema recebe o aviso de morte pelo Binder e retira o pedido da lista:
+
+```java android="frameworks/base/services/core/java/com/android/server/power/PowerManagerService.java:6044,6045" {2}
+public void binderDied() {
+    PowerManagerService.this.handleWakeLockDeath(this);
+```
+
+## Ignorar quem não deveria
+
+Ter um wakelock não garante nada. O sistema reavalia a cada mudança de estado, e pode marcá-lo como desativado. Se o processo está *cached* ou congelado, o pedido não vale:
+
+```java android="frameworks/base/services/core/java/com/android/server/power/PowerManagerService.java:4899,4900,0,4903,0,4907" {1,4}
+if (wakeLock.isAttributedUidCached()) {
+    disabled = true;
+// ...
+if (wakeLock.isFrozenLocked()) {
+    // ...
+    disabled = true;
+```
+
+## Doze
+
+Se o celular fica parado, com a tela apagada e fora da tomada, ele entra em um modo chamado Doze. Nele, a rede e os wakelocks da maioria dos aplicativos deixam de valer. De tempos em tempos, o sistema abre uma janela curta em que todos podem trabalhar, e os intervalos entre elas vão ficando maiores.
+
+A verificação está na mesma função:
+
+```java android="frameworks/base/services/core/java/com/android/server/power/PowerManagerService.java:4921,0,4925,4926,4927,4928,4929,4930" {1,3,7}
+if (mDeviceIdleMode) {
+    // ...
+    if (Arrays.binarySearch(mDeviceIdleWhitelist, appid) < 0 &&
+            Arrays.binarySearch(mDeviceIdleTempWhitelist, appid) < 0 &&
+            state.mProcState != ActivityManager.PROCESS_STATE_NONEXISTENT &&
+            state.mProcState >
+                    ActivityManager.PROCESS_STATE_BOUND_FOREGROUND_SERVICE) {
+        disabled = true;
+```
+
+Um aplicativo escapa se estiver em uma lista de exceções ou se estiver fazendo algo que o usuário percebe, como um serviço em primeiro plano.
+
+<Diagram id="a-doze">
+Uma noite com o celular parado. As barras curtas são as janelas em que os aplicativos podem trabalhar. As durações são ilustrativas.
+</Diagram>
+
+Juntar o trabalho é o que economiza energia. Dez aplicativos que acordam o celular em horários diferentes custam dez vezes a subida e a descida. Acordando juntos, custam uma.
+
+## Pedir em vez de insistir
+
+Por causa disso, o jeito certo de fazer algo em segundo plano é descrever o que você precisa: "sincronizar quando houver Wi-Fi e o celular estiver carregando". O JobScheduler, ou a biblioteca WorkManager por cima dele, escolhe a hora e junta os pedidos parecidos. A compilação da noite, da lição sobre perfis, usa esse mesmo serviço.
+
+Para mensagens, o sistema mantém uma conexão só, usada por todos os aplicativos. Quando chega uma mensagem marcada como urgente, o aplicativo ganha alguns segundos para tratá-la, mesmo durante o Doze.
+
+## De volta ao ícone
+
+Na primeira lição, um toque abriu um aplicativo. Agora você conhece quem participou: o painel acordou a thread de entrada, o `system_server` escolheu a tela, o Zygote criou o processo, o ART executou o código, e o SurfaceFlinger mostrou o resultado. Quando você apaga a tela, o caminho termina aqui, com tudo suspenso até o próximo toque.
+
+<Sources>
+<Src p="frameworks/base/services/core/java/com/android/server/power/PowerManagerService.java#L1720-L1789">A entrada de um wakelock</Src>
+<Src p="frameworks/base/services/core/java/com/android/server/power/PowerManagerService.java#L4897-L4967">Quando um wakelock é ignorado</Src>
+<Src p="frameworks/base/services/core/java/com/android/server/power/PowerManagerService.java#L4326">O bloqueio no kernel</Src>
+</Sources>

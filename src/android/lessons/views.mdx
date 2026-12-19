@@ -1,0 +1,109 @@
+---
+title: "Medir, posicionar e desenhar"
+part: 6
+order: 20
+description: "Antes de desenhar, o Android precisa saber o tamanho e a posição de cada elemento. Esta lição mostra as três passagens pela árvore e como ele evita repetir trabalho."
+quiz:
+  question: "Você chama `invalidate()` em um botão. O que é refeito no próximo quadro?"
+  options:
+    - text: "O desenho do botão. O resto usa as gravações que já existem."
+      correct: true
+      why: "Cada elemento guarda a lista dos seus comandos de desenho. Só a lista do botão é gravada de novo."
+    - text: "A medição, a posição e o desenho da tela inteira."
+      correct: false
+      why: "Medir de novo só é necessário quando o tamanho pode mudar, e para isso existe o `requestLayout()`."
+    - text: "O desenho da tela inteira."
+      correct: false
+      why: "Era assim antes da aceleração por hardware. Hoje cada elemento tem a sua própria gravação."
+---
+
+## Uma árvore de elementos
+
+Uma tela feita com Views é uma árvore. No topo fica um elemento criado pelo sistema, dentro dele está o seu layout, e dentro do layout estão os botões e os textos.
+
+A cada quadro, a função `performTraversals` percorre essa árvore em até três passagens: medir, posicionar e desenhar. Se nada mudou, uma passagem pode ser pulada.
+
+<Diagram id="a-arvore">
+As três passagens sobre a mesma árvore.
+</Diagram>
+
+## Medir
+
+O pai diz a cada filho quanto espaço existe, e o filho responde o tamanho que quer. A pergunta vem em um inteiro que junta duas informações: um tamanho em pixels e um modo.
+
+<Terms>
+<Term name="EXACTLY">Você vai ter exatamente este tamanho.</Term>
+<Term name="AT_MOST">Escolha, mas não passe deste tamanho.</Term>
+<Term name="UNSPECIFIED">Peça o que quiser. Aparece dentro de listas que rolam.</Term>
+</Terms>
+
+Um elemento que já foi medido com a mesma pergunta não precisa ser medido de novo:
+
+```java android="frameworks/base/core/java/android/view/View.java:29163,0,29168,29169,0,29177,0,29201,29202" {1,6,9}
+final boolean forceLayout = (mPrivateFlags & PFLAG_FORCE_LAYOUT) == PFLAG_FORCE_LAYOUT;
+// ...
+final boolean specChanged = widthMeasureSpec != mOldWidthMeasureSpec
+        || heightMeasureSpec != mOldHeightMeasureSpec;
+// ...
+if (forceLayout || needsLayout) {
+        // ...
+        // measure ourselves, this should set the measured dimension flag back
+        onMeasure(widthMeasureSpec, heightMeasureSpec);
+```
+
+Alguns pais medem o mesmo filho duas vezes, primeiro para descobrir o tamanho desejado e depois com o espaço definitivo. Se esses pais estiverem um dentro do outro, o número de medições dobra a cada nível. É por isso que árvores muito fundas são lentas.
+
+Se a sua função `onMeasure` não informar um tamanho, o sistema lança uma exceção com o nome da classe. O código dessa verificação vem logo depois do trecho que você viu.
+
+## Posicionar
+
+Com os tamanhos decididos, cada pai diz aos filhos onde eles ficam, em pixels, a partir do próprio canto. É uma passagem mais simples, sem negociação.
+
+## Desenhar sem desenhar
+
+A terceira passagem não produz pixels. Cada elemento grava uma lista de comandos, como "retângulo azul aqui" e "este texto ali":
+
+```java android="frameworks/base/core/java/android/view/View.java:24711,0,24740,0,24749" {1,3,5}
+final RecordingCanvas canvas = renderNode.beginRecording(width, height);
+            // ...
+            draw(canvas);
+    // ...
+    renderNode.endRecording();
+```
+
+A gravação fica guardada em um objeto chamado RenderNode. Enquanto o elemento não mudar, a mesma gravação é usada em todos os quadros. Algumas mudanças nem precisam gravar de novo: mover, girar ou deixar transparente altera só uma propriedade do RenderNode.
+
+## O que invalida o quê
+
+O `invalidate()` diz que a aparência mudou. O elemento é marcado e terá a lista gravada de novo.
+
+O `requestLayout()` diz que o tamanho pode ter mudado. Isso afeta o pai, que talvez precise mudar também, e a marca sobe até o topo:
+
+```java android="frameworks/base/core/java/android/view/View.java:29106,29107,0,29109,29110" {1,5}
+mPrivateFlags |= PFLAG_FORCE_LAYOUT;
+mPrivateFlags |= PFLAG_INVALIDATED;
+// ...
+if (mParent != null && !mParent.isLayoutRequested()) {
+    mParent.requestLayout();
+```
+
+A subida para quando encontra um pai que já está marcado, porque dali para cima o trabalho já foi pedido.
+
+## Só uma thread
+
+Nada na árvore usa locks. Para que isso seja seguro, só a thread que a criou pode mexer nela. A verificação está na raiz:
+
+```java android="frameworks/base/core/java/android/view/ViewRootImpl.java:12695,12696,12697,12698" {3}
+void checkThread() {
+    Thread current = Thread.currentThread();
+    if (mThread != current) {
+        throwCalledFromWrongThreadException();
+```
+
+A exceção que ela lança é conhecida de quem já tentou mudar um texto a partir de outra thread. Como a verificação fica na raiz, um elemento que ainda não foi ligado a uma janela não passa por ela.
+
+<Sources>
+<Src p="frameworks/base/core/java/android/view/ViewRootImpl.java#L4258">performTraversals</Src>
+<Src p="frameworks/base/core/java/android/view/View.java#L29149-L29231">A medição de um elemento</Src>
+<Src p="frameworks/base/core/java/android/view/View.java#L24678-L24762">A gravação dos comandos</Src>
+</Sources>

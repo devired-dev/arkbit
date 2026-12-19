@@ -1,0 +1,116 @@
+---
+title: "A caixa de cada aplicativo"
+part: 7
+order: 24
+description: "Um aplicativo não consegue ler os arquivos de outro, e quem garante isso é o kernel. Esta lição mostra as camadas de proteção: usuário, SELinux, permissões e chaves."
+quiz:
+  question: "Um aplicativo tem código em C++ que chama o kernel diretamente. Ele consegue abrir a câmera sem permissão?"
+  options:
+    - text: "Sim, porque a verificação é feita em Java."
+      correct: false
+      why: "A verificação é feita em outro processo, o que controla a câmera. O código do aplicativo não passa por cima dela."
+    - text: "Não. O kernel não deixa o processo abrir o dispositivo, e o serviço da câmera confere a permissão pelo UID."
+      correct: true
+      why: "As regras do SELinux impedem o acesso direto. Pelo serviço, o UID vem do kernel e não pode ser falsificado."
+    - text: "Não, porque aplicativos não podem ter código em C++."
+      correct: false
+      why: "Podem, com o NDK. As proteções não dependem da linguagem."
+---
+
+## Cada aplicativo é um usuário
+
+O Linux foi feito para computadores com várias pessoas, e impede que um usuário leia os arquivos de outro. O Android usa essa proteção de um jeito diferente: cada aplicativo é um usuário.
+
+Na instalação, o aplicativo recebe um número a partir de 10.000, o UID. O processo roda com ele, e a pasta de dados pertence a ele. Se outro aplicativo tentar abrir um arquivo dali, o kernel recusa.
+
+```java android="frameworks/base/core/java/android/os/Process.java:314" {1}
+public static final int FIRST_APPLICATION_UID = 10000;
+```
+
+Se o celular tem mais de um perfil, como o pessoal e o de trabalho, o UID também separa os dois. A conta é `perfil * 100000 + aplicativo`, e cada cópia tem a sua pasta.
+
+<Diagram id="a-camadas">
+As barreiras entre um aplicativo e a câmera. Cada uma é verificada fora do processo do aplicativo.
+</Diagram>
+
+## SELinux
+
+A proteção por usuário tem uma falha: o dono de um arquivo pode liberar o acesso a ele, e o root pode tudo. O SELinux acrescenta regras que ninguém pode mudar com o sistema ligado, nem o root.
+
+Cada processo tem um domínio, e cada arquivo tem um tipo. Só é permitido o que está escrito nas regras. O domínio de um aplicativo comum depende da versão do Android que ele declara como alvo:
+
+```text android="system/sepolicy/private/seapp_contexts:210,211,212" {1}
+user=_app minTargetSdkVersion=37 domain=untrusted_app type=app_data_file levelFrom=all
+user=_app minTargetSdkVersion=34 domain=untrusted_app_34 type=app_data_file levelFrom=all
+user=_app minTargetSdkVersion=32 domain=untrusted_app_32 type=app_data_file levelFrom=all
+```
+
+Assim, uma regra nova pode valer só para os aplicativos que se prepararam para ela. Também existem proibições que valem para todos:
+
+```text android="system/sepolicy/private/app_neverallows.te:32,33,34,35" {4}
+# Do not allow untrusted apps to register services.
+# Only trusted components of Android should be registering
+# services.
+neverallow all_untrusted_apps service_manager_type:service_manager add;
+```
+
+O `neverallow` é verificado quando o sistema é compilado. Se um fabricante escrever uma regra que contrarie essa, a compilação falha.
+
+## Permissões
+
+A câmera, a localização e os contatos não são arquivos do aplicativo. O acesso passa por um serviço, e é ele que confere a permissão.
+
+Cada permissão tem um nível. As marcadas como `dangerous` precisam ser aceitas por você:
+
+```xml android="frameworks/base/core/res/AndroidManifest.xml:1923,1924,1925,1926,1927,1928,1929" {6}
+<permission android:name="android.permission.CAMERA"
+    android:permissionGroup="android.permission-group.UNDEFINED"
+    android:label="@string/permlab_camera"
+    android:description="@string/permdesc_camera"
+    android:backgroundPermission="android.permission.BACKGROUND_CAMERA"
+    android:protectionLevel="dangerous|instant"
+    android:permissionFlags="allowedInPrivateComputeCore" />
+```
+
+Quando o pedido chega pelo Binder, o serviço pergunta se aquele UID tem a permissão. O UID foi escrito pelo kernel. A janela que aparece na tela só registra a sua resposta. A decisão acontece a cada chamada, do outro lado:
+
+```java android="frameworks/base/core/java/android/app/ActivityManager.java:5655,5656,5657,0,5711" {2,5}
+// Root, system server get to do everything.
+if (canAccessUnexportedComponents(uid)) {
+    return PackageManager.PERMISSION_GRANTED;
+    // ...
+    return AppGlobals.getPermissionManager().checkUidPermission(uid, permission, deviceId);
+```
+
+<Note>
+Algumas permissões são implementadas como grupos do Linux. A internet é o exemplo mais conhecido: sem ela, o processo não consegue criar um socket de rede.
+</Note>
+
+## Chaves que não saem do chip
+
+Um aplicativo pode precisar guardar uma chave de criptografia. Se ela estivesse em um arquivo, quem conseguisse copiar o arquivo teria a chave.
+
+O Keystore resolve isso gerando a chave em uma área isolada do processador ou em um chip separado. O aplicativo recebe apenas uma referência. Para assinar ou decifrar algo, ele envia os dados, e a operação acontece lá dentro:
+
+```rust android="system/security/keystore2/src/security_level.rs:239,240,241,242,243,244,245" {1,7}
+fn create_operation(
+    &self,
+    key: &KeyDescriptor,
+    operation_parameters: &[KeyParameter],
+    forced: bool,
+) -> Result<CreateOperationResponse> {
+    let caller_uid = AppUid::calling();
+```
+
+Este serviço é escrito em Rust. Repare que a primeira coisa que ele faz é perguntar quem está chamando. Uma chave pertence ao UID que a criou, e pode exigir a digital antes de cada uso.
+
+## Camadas
+
+Nenhuma dessas proteções é perfeita sozinha. Uma falha em uma biblioteca de imagens pode dar a um invasor o controle do processo do aplicativo. Ele ainda estaria preso ao UID, às regras do SELinux e ao filtro de chamadas que você viu na lição sobre o Zygote. Para chegar a outro aplicativo, precisaria de uma segunda falha, no kernel ou em um serviço do sistema.
+
+<Sources>
+<Src p="system/sepolicy/private/seapp_contexts#L210-L217">O domínio de cada tipo de aplicativo</Src>
+<Src p="system/sepolicy/private/app_neverallows.te#L20-L45">As proibições</Src>
+<Src p="frameworks/base/core/java/android/app/ActivityManager.java#L5653-L5715">A verificação de uma permissão</Src>
+<Src p="system/security/keystore2/src/security_level.rs#L680">A criação de uma chave</Src>
+</Sources>

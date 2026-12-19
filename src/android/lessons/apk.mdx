@@ -1,0 +1,120 @@
+---
+title: "O que há dentro de um APK"
+part: 1
+order: 2
+description: "Um APK é um arquivo zip com o código, os recursos e uma assinatura. Nesta lição abrimos um, vemos o que cada arquivo faz e testamos o que a assinatura protege."
+quiz:
+  question: "Por que a assinatura de um APK não fica em um arquivo dentro do zip, nas versões 2 em diante?"
+  options:
+    - text: "Porque assim ela cobre os bytes do arquivo inteiro, e não só o conteúdo de cada item."
+      correct: true
+      why: "A assinatura fica em um bloco próprio, antes do índice do zip. Com isso, ela pode cobrir todo o resto do arquivo, inclusive o índice."
+    - text: "Porque o formato zip não aceita arquivos que não estejam comprimidos."
+      correct: false
+      why: "O zip aceita. No nosso APK, o arquivo de recursos está guardado sem compressão."
+    - text: "Para que o desenvolvedor possa mudar o código sem assinar de novo."
+      correct: false
+      why: "É o contrário. Basta mudar um bit do código para a verificação falhar, como mostra o teste desta lição."
+---
+
+## Abrindo o arquivo
+
+Um APK é um arquivo zip. Compilamos o aplicativo da lição anterior com as ferramentas do SDK (versão 36.0.0) e o resultado tem 8.485 bytes e quatro arquivos:
+
+| Arquivo | Tamanho | Dentro do zip |
+| --- | --- | --- |
+| `AndroidManifest.xml` | 1.748 | 640 |
+| `res/layout/tela.xml` | 508 | 255 |
+| `resources.arsc` | 1.092 | 1.092 |
+| `classes.dex` | 3.068 | 1.666 |
+
+<Terms>
+<Term name="AndroidManifest.xml">A ficha do aplicativo. Diz o nome do pacote, quais telas existem, qual delas abre pelo ícone e quais permissões são pedidas.</Term>
+<Term name="classes.dex">Todo o código Java e Kotlin, em um formato próprio do Android. É o assunto da próxima lição.</Term>
+<Term name="resources.arsc">Uma tabela com os textos, as cores e os endereços dos outros recursos.</Term>
+</Terms>
+
+O arquivo de recursos está sem compressão de propósito. Um arquivo comprimido precisa ser aberto na memória antes do uso. Um arquivo guardado como está pode ser mapeado: o sistema finge que ele já está na memória e só lê do disco os pedaços que alguém consultar.
+
+Se você abrir o `AndroidManifest.xml` em um editor de texto, vai ver bytes sem sentido. Os arquivos XML são convertidos para uma forma binária na compilação, com os nomes trocados por números. O celular não precisa interpretar texto para ler um layout.
+
+## A assinatura
+
+Todo APK é assinado com uma chave que só o desenvolvedor tem. A assinatura não prova que o aplicativo é bom. Ela prova que o arquivo não mudou e que duas versões vieram da mesma pessoa. É assim que o Android impede que um estranho publique uma atualização do seu aplicativo.
+
+O índice de um zip fica no fim do arquivo. As assinaturas modernas usam o espaço logo antes dele, onde os programas de zip não olham:
+
+<Diagram id="a-apk">
+Os 8.485 bytes do nosso APK, na ordem em que estão no disco.
+</Diagram>
+
+O bloco de assinatura ocupa 4.096 bytes e termina com o texto `APK Sig Block 42`. Nós assinamos com as versões 2 e 3 do formato, e cada uma ocupa 1.881 bytes lá dentro. O resto é enchimento, para o bloco ter um tamanho redondo.
+
+## O que é verificado
+
+Na instalação, o Android divide tudo que está fora do bloco em pedaços de até 1 MB e calcula um resumo de cada pedaço. Um resumo (*hash*) é um número que muda completamente se qualquer bit da entrada mudar. Depois ele compara o resultado com o que está assinado:
+
+```java android="frameworks/base/core/java/android/util/apk/ApkSigningBlockUtils.java:239,240,241,242,243,244" {2,5}
+DataSource beforeApkSigningBlock =
+        DataSource.create(apkFileDescriptor, 0, signatureInfo.apkSigningBlockOffset);
+DataSource centralDir =
+        DataSource.create(
+                apkFileDescriptor, signatureInfo.centralDirOffset,
+                signatureInfo.eocdOffset - signatureInfo.centralDirOffset);
+```
+
+```java android="frameworks/base/core/java/android/util/apk/ApkSigningBlockUtils.java:214,215,216,217,218" {1}
+if (!MessageDigest.isEqual(expectedDigest, actualDigest)) {
+    throw new SecurityException(
+            getContentDigestAlgorithmJcaDigestAlgorithm(digestAlgorithm)
+                    + " digest of contents did not verify");
+}
+```
+
+Para testar, trocamos um único bit dentro do `classes.dex` e rodamos o verificador do SDK:
+
+```text
+DOES NOT VERIFY
+ERROR: APK Signature Scheme v3 signer #1: APK integrity check failed.
+CHUNKED_SHA256 digest mismatch. Expected: <18b6447a…>, actual: <2be5d67c…>
+```
+
+<Note>
+O aviso fala em "chunked" por causa dos pedaços de 1 MB. Separar em pedaços permite calcular vários ao mesmo tempo e não exige o arquivo inteiro na memória.
+</Note>
+
+## Várias versões da assinatura
+
+O formato mudou algumas vezes. O celular tenta da versão mais nova para a mais antiga e fica com a primeira que encontrar:
+
+```java android="frameworks/base/core/java/android/util/apk/ApkSignatureVerifier.java:360,361,362,363,364,0,379,380,381,382,0,398,399" {3,9,13}
+// try v3
+try {
+    return verifyV3Signature(input, fd, apkPath, verifyFull, metrics);
+} catch (SignatureNotFoundException e) {
+    // not signed with v3, try older if allowed
+// ...
+// try v2
+try {
+    return verifyV2Signature(input, fd, apkPath, verifyFull, metrics);
+} catch (SignatureNotFoundException e) {
+// ...
+// v2 didn't work, try jarsigner
+return verifyV1Signature(input, fd, apkPath, verifyFull, metrics);
+```
+
+A versão 1 assinava cada arquivo do zip separadamente. Sobravam partes do zip sem proteção, e foi por isso que a versão 2 passou a cobrir o arquivo todo. A versão 3 permite trocar a chave: o bloco guarda uma prova, assinada pela chave antiga, de que a nova também é sua. A versão 4 fica em um arquivo separado e serve para começar a usar um aplicativo antes de o download terminar.
+
+Só vale cair para uma versão mais antiga quando a nova não existe. Se ela existe e está errada, a instalação para.
+
+<Sources>
+<Src p="frameworks/base/core/java/android/util/apk/ApkSignatureVerifier.java#L356-L400">A ordem das tentativas</Src>
+<Src p="frameworks/base/core/java/android/util/apk/ApkSigningBlockUtils.java#L193-L220">A comparação dos resumos</Src>
+<Src p="frameworks/base/core/java/android/util/apk/ApkSigningBlockUtils.java#L760-L761">O texto que marca o bloco, escrito como dois números</Src>
+</Sources>
+
+## O arquivo da loja
+
+Quem publica na Play Store normalmente envia outro formato, o AAB. Ele contém o código e os recursos para todos os aparelhos. A loja usa esse arquivo para gerar APKs menores, cada um com o idioma, a densidade de tela e o processador de um tipo de celular.
+
+Por isso um aplicativo instalado pode ser formado por vários APKs. Para o Android, todos fazem parte do mesmo pacote e precisam ter a mesma assinatura.

@@ -1,0 +1,98 @@
+---
+title: "Compilar enquanto o celular carrega"
+part: 5
+order: 16
+description: "O ART anota quais funções você mais usa e as compila à noite, com o celular na tomada. Esta lição explica os perfis e por que um aplicativo fica mais rápido com os dias."
+quiz:
+  question: "Por que não compilar o aplicativo inteiro na instalação?"
+  options:
+    - text: "Porque o código compilado ocupa muito mais espaço, demora a ser gerado e a maior parte quase não é usada."
+      correct: true
+      why: "O Android 5 fazia isso. A instalação era lenta, e cada atualização do sistema recompilava todos os aplicativos."
+    - text: "Porque o código compilado é sempre mais lento na primeira vez."
+      correct: false
+      why: "O código compilado é mais rápido desde a primeira execução."
+    - text: "Porque a loja de aplicativos não permite."
+      correct: false
+      why: "A compilação acontece no aparelho e é feita pelo próprio sistema."
+---
+
+## Três momentos para compilar
+
+O Android já tentou várias respostas para a mesma pergunta. O Dalvik compilava durante a execução, e o trabalho se perdia no fim. O Android 5 trocou isso por compilar tudo na instalação. Desde o Android 7, ele combina as duas coisas: interpreta, compila o que esquenta e anota para compilar de vez depois.
+
+## O perfil
+
+Enquanto o aplicativo roda, o ART sabe quais funções foram muito usadas e quais rodaram na abertura. Uma thread grava essa lista em um arquivo, o perfil:
+
+```cpp android="art/runtime/jit/profile_saver_options.h:24,0,28,29" {1,3,4}
+static constexpr uint32_t kMinSavePeriodMs = 40 * 1000;  // 40 seconds
+// ...
+static constexpr uint32_t kMinMethodsToSave = 10;
+static constexpr uint32_t kMinClassesToSave = 10;
+```
+
+O intervalo mínimo entre duas gravações é de 40 segundos. E se houver menos de 10 funções novas, não vale a pena gravar.
+
+<Diagram id="a-perfil">
+O ciclo do perfil. O resultado da noite melhora as aberturas do dia seguinte.
+</Diagram>
+
+## A compilação da noite
+
+Um trabalho do sistema roda uma vez por dia. Ele exige que o celular esteja carregando, com bateria suficiente e sem uso:
+
+```java android="art/libartservice/service/java/com/android/server/art/BackgroundDexoptJob.java:189,190,0,192,193" {1,2,5}
+                .setRequiresCharging(true)
+                .setRequiresBatteryNotLow(true);
+// ...
+if (jobType == JobType.BG_DEXOPT) {
+    builder.setRequiresDeviceIdle(true).setPeriodic(JOB_INTERVAL_MS);
+```
+
+Esse trabalho chama o `dex2oat`, um programa separado que recebe o DEX e o perfil e gera um arquivo com código do processador. Só as funções do perfil são compiladas:
+
+```cpp android="art/dex2oat/driver/compiler_driver.cc:414,415,0,423" {1,4}
+bool result = profile_compilation_info->IsMethodForCompilation(
+    profile_index, method_ref.index, Runtime::Current()->GetHeap()->IsLowMemoryMode());
+// ...
+return result;
+```
+
+As outras continuam disponíveis para o interpretador e para o JIT. O DEX original está sempre lá.
+
+## Os motivos
+
+O nível de compilação depende da ocasião. Cada uma tem um nome, e o sistema tem uma configuração para cada nome:
+
+```java android="art/libartservice/service/java/com/android/server/art/ReasonMapping.java:74,0,80,0,82,0,86" {3,5,7}
+public static final String REASON_FIRST_BOOT = "first-boot";
+// ...
+public static final String REASON_INSTALL = "install";
+// ...
+public static final String REASON_BG_DEXOPT = "bg-dexopt";
+// ...
+public static final String REASON_INACTIVE = "inactive";
+```
+
+Durante a instalação, a pressa é maior. Durante a noite, há tempo. Um aplicativo que você não abre há muito tempo pode até perder o código compilado, para liberar espaço.
+
+## A primeira abertura
+
+Um aplicativo recém-instalado não tem perfil. A primeira abertura seria a mais lenta, e é a que forma a opinião de quem usa. Existem duas soluções.
+
+O desenvolvedor pode incluir um perfil no APK, com as funções usadas na abertura. Isso se chama *baseline profile*. E a loja pode enviar um perfil montado com os dados de quem já usa aquela versão. Nos dois casos, o `dex2oat` já tem o que compilar na instalação.
+
+O perfil ajuda ainda de outra forma. Ele permite reorganizar o arquivo para deixar juntas as classes usadas na abertura, e assim o sistema lê menos páginas do disco.
+
+## Quando o código compilado não vale mais
+
+O código gerado embute suposições sobre as classes do sistema, como a posição de um campo dentro de um objeto. Se o sistema muda, essas suposições podem estar erradas. Por isso, o arquivo guarda uma identificação das bibliotecas com que foi compilado. Se ela não confere, o ART ignora o arquivo e volta a interpretar.
+
+É uma das razões de o celular parecer mais lento logo depois de uma atualização. Os aplicativos precisam ser compilados de novo. Nos aparelhos que instalam a atualização em uma segunda partição, parte desse trabalho é feita antes de reiniciar.
+
+<Sources>
+<Src p="art/libartservice/service/java/com/android/server/art/ReasonMapping.java#L74-L111">Todos os motivos</Src>
+<Src p="art/dex2oat/driver/compiler_driver.cc#L395-L425">A consulta ao perfil</Src>
+<Src p="art/libartservice/service/java/com/android/server/art/BackgroundDexoptJob.java#L184-L193">As condições da noite</Src>
+</Sources>

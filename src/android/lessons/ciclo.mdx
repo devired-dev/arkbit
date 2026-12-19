@@ -1,0 +1,123 @@
+---
+title: "O ciclo de vida"
+part: 4
+order: 12
+description: "O sistema decide o estado de cada tela, e o aplicativo calcula quais funções chamar para chegar lá. Esta lição mostra esse cálculo."
+quiz:
+  question: "Uma tela está parada (`onStop`) e o usuário volta para ela. Quais funções são chamadas?"
+  options:
+    - text: "`onRestart`, `onStart` e `onResume`."
+      correct: true
+      why: "O objeto da Activity ainda existe, então não há `onCreate`. O `onRestart` só aparece nesse caminho de volta."
+    - text: "`onCreate`, `onStart` e `onResume`."
+      correct: false
+      why: "Esse é o caminho de uma Activity nova. Ele acontece se o processo tiver sido encerrado enquanto a tela estava parada."
+    - text: "Apenas `onResume`."
+      correct: false
+      why: "Esse é o caminho de volta de uma pausa, quando a tela continuou visível."
+---
+
+## Quem manda
+
+Uma Activity não decide quando pausar ou terminar. O sistema sabe o que está na frente da tela, e ele informa cada aplicativo do estado em que a tela dele deve ficar. O aplicativo obedece e chama as funções que você escreveu.
+
+Os estados são números em ordem:
+
+```java android="frameworks/base/core/java/android/app/servertransaction/ActivityLifecycleItem.java:49,50,51,52,53,54,55" {3,4,5}
+public static final int ON_CREATE = 1;
+public static final int ON_START = 2;
+public static final int ON_RESUME = 3;
+public static final int ON_PAUSE = 4;
+public static final int ON_STOP = 5;
+public static final int ON_DESTROY = 6;
+public static final int ON_RESTART = 7;
+```
+
+<Terms>
+<Term name="onCreate">A tela foi criada. É a hora de montar a interface.</Term>
+<Term name="onStart">A tela vai ficar visível.</Term>
+<Term name="onResume">A tela está na frente e recebe os toques.</Term>
+<Term name="onPause">Outra tela está assumindo a frente, mas esta ainda pode estar visível.</Term>
+<Term name="onStop">A tela não está mais visível.</Term>
+<Term name="onDestroy">A tela vai deixar de existir.</Term>
+</Terms>
+
+## O caminho entre dois estados
+
+O sistema não manda uma lista de funções. Ele manda o destino. Se a Activity é nova e o destino é ON_RESUME, cabe ao aplicativo perceber que precisa passar por ON_START no caminho.
+
+Esse cálculo é uma função pequena. Quando o destino está à frente, ela percorre os números em ordem:
+
+```java android="frameworks/base/core/java/android/app/servertransaction/TransactionExecutorHelper.java:81,82,0,85,0,88,89,90" {2,4,6}
+if (finish >= start) {
+    if (start == ON_START && finish == ON_STOP) {
+        // ...
+        mLifecycleSequence.add(ON_STOP);
+        // ...
+        for (int i = start + 1; i <= finish; i++) {
+            mLifecycleSequence.add(i);
+        }
+```
+
+Quando o destino está atrás, existem casos especiais:
+
+```java android="frameworks/base/core/java/android/app/servertransaction/TransactionExecutorHelper.java:93,0,95,96,0,100,101,102,103,104,105,106,107,108" {1,3,9}
+if (start == ON_PAUSE && finish == ON_RESUME) {
+    // ...
+    mLifecycleSequence.add(ON_RESUME);
+} else if (start <= ON_STOP && finish >= ON_START) {
+    // ...
+    for (int i = start + 1; i <= ON_STOP; i++) {
+        mLifecycleSequence.add(i);
+    }
+    // Restart
+    mLifecycleSequence.add(ON_RESTART);
+    // Go to required state
+    for (int i = ON_START; i <= finish; i++) {
+        mLifecycleSequence.add(i);
+    }
+```
+
+O laboratório usa essas mesmas regras. Escolha o que o usuário faz e veja quais funções são chamadas:
+
+<LifecycleLab />
+
+## Uma mensagem com várias ordens
+
+As ordens chegam pelo Binder, em uma chamada `oneway`. O sistema junta a criação e o destino em um só envio:
+
+```java android="frameworks/base/services/core/java/com/android/server/wm/ActivityTaskSupervisor.java:1106,1107,0,1110,1111" {1,4}
+final boolean isSuccessful = mService.getLifecycleManager().scheduleTransactionItems(
+        proc.getThread(),
+        // ...
+        true /* shouldDispatchImmediately */,
+        launchActivityItem, lifecycleItem);
+```
+
+A chamada chega em uma thread do Binder. O aplicativo só guarda o pedido na fila da thread principal, e o Looper o executa quando for a vez dele. É por isso que o `onCreate` sempre roda na thread principal.
+
+## Trocar de tela
+
+Quando a tela A abre a tela B do mesmo aplicativo, a ordem costuma surpreender. A é pausada, B é criada e chega ao ON_RESUME, e só então A recebe o `onStop`.
+
+O sistema espera a pausa terminar antes de iniciar a próxima:
+
+```java android="frameworks/base/services/core/java/com/android/server/wm/ActivityTaskSupervisor.java:837,0,844" {1,3}
+if (!mRootWindowContainer.allPausedActivitiesComplete()) {
+    // ...
+    return false;
+```
+
+Isso significa que um `onPause` lento atrasa a tela seguinte. Já o `onStop` fica para depois, quando a thread principal tiver uma folga, e por isso é o lugar mais indicado para salvar dados demorados.
+
+## Girar o celular
+
+Girar a tela muda o tamanho e talvez os recursos: outro layout, outras dimensões. O comportamento padrão é destruir a Activity e criar outra, para que ela leia os recursos de novo.
+
+O objeto antigo se perde, e os campos dele também. Para manter o que importa, o sistema chama `onSaveInstanceState` antes e entrega os dados salvos ao `onCreate` da nova. Esses dados ficam guardados no `system_server`, e não no aplicativo. Assim, eles sobrevivem mesmo se o processo for encerrado. E, como viajam pelo Binder, precisam ser pequenos.
+
+<Sources>
+<Src p="frameworks/base/core/java/android/app/servertransaction/TransactionExecutorHelper.java#L68-L129">O cálculo do caminho</Src>
+<Src p="frameworks/base/core/java/android/app/servertransaction/TransactionExecutor.java#L198-L245">A chamada de cada função</Src>
+<Src p="frameworks/base/core/java/android/app/ActivityThread.java#L2538">As mensagens que a ActivityThread recebe</Src>
+</Sources>

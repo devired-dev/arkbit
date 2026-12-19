@@ -1,0 +1,149 @@
+---
+title: "O sistema liga"
+part: 2
+order: 6
+description: "O kernel inicia um único programa, o init, e ele inicia todos os outros. Esta lição segue essa sequência até os serviços do Android estarem prontos."
+quiz:
+  question: "O que o init faz depois que todos os serviços já foram iniciados?"
+  options:
+    - text: "Termina, porque o trabalho dele acabou."
+      correct: false
+      why: "O kernel do Linux não permite que o primeiro processo termine. Se isso acontece, o sistema inteiro para."
+    - text: "Vira o system_server."
+      correct: false
+      why: "O system_server é um filho do Zygote, e não do init."
+    - text: "Continua em um laço, esperando eventos e reiniciando os serviços que morrem."
+      correct: true
+      why: "Ele dorme até que algo aconteça: um serviço termina, uma propriedade muda ou alguém pede para desligar."
+---
+
+## O primeiro processo
+
+Ao ligar, o celular executa um carregador gravado pelo fabricante. Ele verifica o kernel do Linux e passa o controle para ele. O kernel reconhece o hardware e, no fim, executa um programa só: `/init`. Todos os outros programas descendem dele.
+
+O mesmo programa é executado três vezes seguidas, com argumentos diferentes:
+
+```cpp android="system/core/init/main.cpp:73,74,75,0,77,78,79,0,83" {2,6,9}
+    if (!strcmp(argv[1], "selinux_setup")) {
+        return SetupSelinux(argv);
+    }
+    // ...
+    if (!strcmp(argv[1], "second_stage")) {
+        return SecondStageMain(argc, argv);
+    }
+// ...
+return FirstStageMain(argc, argv);
+```
+
+Na primeira vez, ele monta as partições onde está o sistema. Na segunda, carrega as regras do SELinux, o conjunto de permissões que limita até os processos privilegiados. A lição sobre segurança explica essas regras. Na terceira, começa o trabalho principal.
+
+A divisão existe porque, no início, quase nada está disponível. O programa só consegue ler as regras depois que a partição está montada, e só vale a pena continuar depois que as regras estão valendo.
+
+## Os arquivos .rc
+
+O que o `init` deve fazer está escrito em arquivos de texto com a extensão `.rc`. Eles contêm serviços, que são programas para executar, e ações, que são comandos para rodar quando algo acontece. Esta é uma parte real do arquivo principal:
+
+```text android="system/core/rootdir/init.rc:1058,1059,1060,1061" {1,4}
+on zygote-start
+    wait_for_prop odsign.verification.done 1
+    start statsd
+    start zygote
+```
+
+A primeira linha diz qual evento dispara a ação. As outras são comandos. O `wait_for_prop` espera uma propriedade ficar com o valor pedido. Propriedades são pares de nome e valor que qualquer processo pode ler, e o Android as usa para avisar que uma etapa terminou.
+
+Um evento pode disparar outros. O evento `late-init` é uma lista deles, e a ordem importa. A partição `/data`, por exemplo, precisa estar montada antes do Zygote:
+
+```text android="system/core/rootdir/init.rc:501,502,503,504,505,506,507,508,509" {3,9}
+# Now we can mount /data. File encryption requires keymaster to decrypt
+# /data, which in turn can only be loaded when system properties are present.
+trigger post-fs-data
+
+# Should be before netd, but after apex, properties and logging is available.
+trigger load-bpf-programs
+
+# Now we can start zygote.
+trigger zygote-start
+```
+
+<Diagram id="a-boot">
+A ordem dos processos até a tela inicial. As barras mostram a sequência, e não quanto tempo cada etapa leva.
+</Diagram>
+
+## Um comando de cada vez
+
+Depois de ler os arquivos, o `init` entra em um laço. A cada volta, ele executa um comando da fila, verifica se algum serviço precisa ser reiniciado e dorme até o próximo evento:
+
+```cpp android="system/core/init/init.cpp:1307,0,1321,1322,1323,1324,1325,1326,0,1332,0,1349" {4,10,12}
+while (true) {
+    // ...
+    if (!(prop_waiter_state.MightBeWaiting() || Service::is_exec_service_running())) {
+        am.ExecuteOneCommand();
+        // If there's more work to do, wake up again immediately.
+        if (am.HasMoreCommands()) {
+            next_action_time = boot_clock::now();
+        }
+        // ...
+        auto next_process_action_time = HandleProcessActions();
+    // ...
+    auto epoll_result = epoll.Wait(epoll_timeout);
+```
+
+Os comandos rodam um por vez, sem paralelismo. Um comando lento atrasa a inicialização inteira. É por isso que os serviços são processos separados: iniciar um serviço só cria o processo, e o `init` segue para o próximo comando.
+
+Quando um serviço morre, o kernel avisa o pai dele, que é o `init`. O serviço é iniciado de novo, depois de um intervalo. Se ele estiver marcado como `critical` e cair mais de quatro vezes antes de o sistema terminar de ligar, ou em um intervalo curto depois disso, o `init` desiste e reinicia o celular:
+
+```cpp android="system/core/init/service.cpp:365,366" {1,2}
+if (now < time_crashed_ + fatal_crash_window_ || !boot_completed) {
+    if (++crash_count_ > 4) {
+```
+
+<Sources>
+<Src p="system/core/init/init.cpp#L1083-L1360">A terceira execução, do começo ao laço</Src>
+<Src p="system/core/init/service.cpp#L587">Como um serviço é iniciado</Src>
+<Src p="system/core/rootdir/init.zygote64.rc#L1-L23">A definição do serviço zygote</Src>
+</Sources>
+
+## O system_server
+
+Um dos serviços iniciados é o Zygote, assunto da próxima lição. A primeira coisa que ele cria é o `system_server`, o processo com os serviços escritos em Java. A função principal os inicia em grupos:
+
+```java android="frameworks/base/services/java/com/android/server/SystemServer.java:1049,1050,1051,1052" {1,3}
+startBootstrapServices(t);
+startCoreServices(t);
+startOtherServices(t);
+startApexServices(t);
+```
+
+Primeiro vêm os que dependem uns dos outros, como o gerenciador de telas, o de energia e o de pacotes. Depois vêm os outros, que são bem mais numerosos. Cada serviço é um objeto com um método `onStart`:
+
+```java android="frameworks/base/services/core/java/com/android/server/SystemServiceManager.java:278,279,0,284" {4}
+// Register it.
+mServices.add(service);
+    // ...
+    service.onStart();
+```
+
+Um serviço novo não pode contar com os que ainda não começaram. Para resolver isso, o Android divide o boot em fases numeradas. Quando uma fase começa, todos os serviços já criados são avisados. Na fase 500, os serviços básicos do sistema já podem ser usados. Na fase 600, aplicativos de terceiros já podem rodar. A fase 1.000 é o fim.
+
+```java android="frameworks/base/services/core/java/com/android/server/SystemService.java:100,0,119,0,129" {3}
+public static final int PHASE_SYSTEM_SERVICES_READY = 500;
+// ...
+public static final int PHASE_THIRD_PARTY_APPS_CAN_START = 600;
+// ...
+public static final int PHASE_BOOT_COMPLETED = 1000;
+```
+
+Quando o gerenciador de telas fica pronto, ele abre a tela inicial da mesma forma que abre qualquer outra: pedindo um processo ao Zygote.
+
+## O vigia
+
+O `system_server` é essencial. Se ele travar, o celular inteiro para de responder. Por isso, uma das primeiras coisas que ele inicia é uma thread chamada Watchdog. Ela pergunta de tempos em tempos se as threads importantes estão respondendo.
+
+Se uma delas fica presa por 60 segundos, o valor padrão, o Watchdog grava o que cada thread estava fazendo e encerra o processo. O Zygote encerra junto, e o `init` inicia os dois de novo. Para quem está usando, parece que o celular reiniciou, só que mais rápido, porque o kernel não precisou carregar outra vez.
+
+<Sources>
+<Src p="frameworks/base/services/java/com/android/server/SystemServer.java#L860-L1098">A função principal do system_server</Src>
+<Src p="frameworks/base/services/core/java/com/android/server/SystemService.java#L79-L129">As fases do boot</Src>
+<Src p="frameworks/base/services/core/java/com/android/server/Watchdog.java#L103">O tempo máximo do Watchdog</Src>
+</Sources>

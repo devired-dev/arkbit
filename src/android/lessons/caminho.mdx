@@ -1,0 +1,107 @@
+---
+title: "Do ícone à tela"
+part: 1
+order: 1
+description: "Um resumo do que acontece entre tocar no ícone de um aplicativo e ver a tela dele. Cada etapa deste resumo tem a sua própria lição mais adiante."
+quiz:
+  question: "Quem cria o processo de um aplicativo quando você toca no ícone dele?"
+  options:
+    - text: "A tela inicial, que executa o arquivo APK."
+      correct: false
+      why: "A tela inicial é um aplicativo comum. Ela só pede ao sistema que abra outra tela, e não tem permissão para criar o processo do vizinho."
+    - text: "O Zygote, a pedido do system_server."
+      correct: true
+      why: "O system_server decide que o processo é necessário e manda o pedido. O Zygote faz uma cópia de si mesmo, e essa cópia vira o aplicativo."
+    - text: "O kernel, assim que o APK é instalado."
+      correct: false
+      why: "Instalar um aplicativo não cria processo nenhum. O processo só nasce quando alguma parte do aplicativo precisa rodar."
+---
+
+## O aplicativo desta trilha
+
+Vamos acompanhar um aplicativo com uma única tela. Ela tem um botão que conta os toques:
+
+```java
+public class Tela extends Activity {
+    int toques;
+
+    @Override protected void onCreate(Bundle estado) {
+        super.onCreate(estado);
+        setContentView(R.layout.tela);
+        Button b = findViewById(R.id.botao);
+        b.setOnClickListener(v -> b.setText(getString(R.string.toques, ++toques)));
+        b.setText(getString(R.string.toques, toques));
+    }
+}
+```
+
+`Activity` é o nome que o Android dá a uma tela. O método `onCreate` é chamado pelo sistema quando a tela está sendo criada, e `setContentView` escolhe o arquivo que descreve o que aparece nela.
+
+Repare que não existe um `main`. Você escreve pedaços, e o Android chama cada um na hora certa. Boa parte desta trilha é descobrir quem faz essas chamadas.
+
+## Quem participa
+
+Um aplicativo Android nunca trabalha sozinho. Estes são os processos envolvidos quando a nossa tela abre:
+
+<Diagram id="a-caminho">
+Os processos envolvidos na abertura da tela. Eles não compartilham variáveis, e por isso precisam trocar mensagens para pedir qualquer coisa.
+</Diagram>
+
+<Terms>
+<Term name="launcher">A tela inicial, com os ícones. É um aplicativo como os outros.</Term>
+<Term name="system_server">O processo onde moram quase todos os serviços do Android: o que cuida das telas abertas, o das instalações, o da bateria e muitos outros.</Term>
+<Term name="Zygote">Um processo que já tem a máquina virtual carregada. Todo aplicativo começa como uma cópia dele.</Term>
+<Term name="SurfaceFlinger">O processo que junta as imagens de todas as janelas e entrega o resultado para a tela.</Term>
+</Terms>
+
+## As etapas
+
+Quando você toca no ícone, o launcher pede ao `system_server` que abra a nossa tela. A conversa entre os dois passa pelo Binder, o mecanismo do Android para um processo chamar uma função de outro.
+
+O `system_server` confere se o processo do aplicativo já existe. Esta é a decisão mais importante do caminho:
+
+```java android="frameworks/base/services/core/java/com/android/server/wm/ActivityTaskSupervisor.java:1199,1200,1201,0,1204,1206,1207,0,1249,1250,1251" {3,5,6,9}
+// Is this activity's application already running?
+final WindowProcessController wpc =
+        mService.getProcessController(r.processName, r.getUid());
+// ...
+if (wpc != null && wpc.hasThread()) {
+        realStartActivityLocked(r, wpc, andResume, checkConfig);
+        return;
+// ...
+mService.startProcessAsync(r, knownToBeDead, isTop,
+        isTop ? HostingRecord.HOSTING_TYPE_TOP_ACTIVITY
+                : HostingRecord.HOSTING_TYPE_ACTIVITY);
+```
+
+Se o processo existe, basta mandar a tela nova para ele. É por isso que voltar para um aplicativo que você acabou de usar costuma ser rápido. Se não existe, o `system_server` pede um ao Zygote, e o caminho fica bem mais longo. O Android chama isso de abertura a frio.
+
+O processo novo começa executando a função `main` de uma classe chamada `ActivityThread`. Esse é o `main` que faltava no nosso código:
+
+```java android="frameworks/base/core/java/android/app/ActivityThread.java:9868,9870,9871,0,9884,9886" {1,3,5}
+Looper.prepareMainLooper();
+ActivityThread thread = new ActivityThread();
+thread.attach(false, startSeq);
+// ...
+Looper.loop();
+throw new RuntimeException("Main thread loop unexpectedly exited");
+```
+
+Ela prepara uma fila de mensagens, se apresenta ao `system_server` e entra em um laço que só termina quando o processo acaba. A partir daí, tudo o que acontece na tela chega como uma mensagem nessa fila, inclusive a ordem para chamar o seu `onCreate`.
+
+<Sources>
+<Src p="frameworks/base/services/core/java/com/android/server/wm/ActivityTaskSupervisor.java#L1198-L1252">startSpecificActivity, que decide entre usar o processo ou criar um</Src>
+<Src p="frameworks/base/core/java/android/app/ActivityThread.java#L9826-L9887">O main de todo aplicativo</Src>
+</Sources>
+
+## Até os pixels
+
+Depois do `onCreate`, o Android sabe quais elementos a tela tem, mas nada foi desenhado. O aplicativo espera um aviso de que a tela física está pronta para uma nova imagem. Quando o aviso chega, ele calcula o tamanho e a posição de cada elemento e prepara uma lista com o que deve ser desenhado.
+
+Uma segunda thread do aplicativo transforma essa lista em uma imagem, usando a GPU. A imagem pronta vai para o SurfaceFlinger, que a junta com a barra de status e com as outras janelas visíveis.
+
+## Como ler esta trilha
+
+Os trechos de código são do Android 17 e trazem um link para a linha exata. Eles vêm de vários repositórios, porque o Android é montado a partir de centenas deles. Os nomes dos caminhos dizem de onde cada um é: `frameworks/base` é a parte em Java que os aplicativos usam, `frameworks/native` tem os serviços em C++, `art` é a máquina virtual e `kernel` é o Linux com as mudanças do Android.
+
+Os fabricantes podem mudar quase tudo isso no celular que vendem. O que está aqui é a versão publicada pelo projeto.

@@ -1,0 +1,123 @@
+---
+title: "Compose por dentro"
+part: 6
+order: 23
+description: "No Jetpack Compose, a tela é descrita por funções. Esta lição mostra o que o compilador acrescenta a elas e como uma mudança executa de novo só as que precisam."
+quiz:
+  question: "Uma função `@Composable` lê um estado dentro de um bloco `Modifier.drawBehind { }`. O estado muda. O que roda de novo?"
+  options:
+    - text: "A função inteira e todas que ela chama."
+      correct: false
+      why: "A leitura não aconteceu durante a composição, então a função não foi registrada como leitora."
+    - text: "Só o desenho daquele elemento."
+      correct: true
+      why: "O Compose anota em qual fase a leitura aconteceu. Uma leitura no desenho refaz só o desenho."
+    - text: "Nada, porque o estado foi lido fora da função."
+      correct: false
+      why: "A leitura é anotada também no desenho. O que muda é o que será refeito."
+---
+
+## Uma tela feita de funções
+
+Com Views, você cria objetos e depois muda as propriedades deles. No Compose, você escreve funções que descrevem como a tela deve ficar para os dados atuais:
+
+```kotlin {3,4}
+@Composable
+fun Contador() {
+    var total by remember { mutableIntStateOf(0) }
+    Button(onClick = { total++ }) {
+        Text("Total: $total")
+    }
+}
+```
+
+Quando `total` muda, você não procura o texto para atualizá-lo. O trecho que lê o valor é executado outra vez e descreve o novo texto. Isso se chama recomposição.
+
+Executar tudo a cada mudança seria lento. O trabalho do Compose é descobrir o mínimo a executar.
+
+O Compose não faz parte do Android. É uma biblioteca que vai dentro do APK, com um plugin para o compilador do Kotlin.
+
+## O que o compilador acrescenta
+
+O plugin muda a assinatura das funções marcadas com `@Composable`. Elas ganham um parâmetro a mais, o `Composer`, e o corpo fica entre duas chamadas. De forma simplificada, o resultado é este:
+
+```kotlin {1,2,4,7}
+fun Saudacao(nome: String, composer: Composer, mudou: Int) {
+    composer.startRestartGroup(123)
+    if (nomeMudou || !composer.skipping) {
+        Text("Olá, $nome", composer)
+    } else {
+        composer.skipToGroupEnd()
+    }
+    composer.endRestartGroup()?.updateScope { c, _ ->
+        Saudacao(nome, c, mudou)
+    }
+}
+```
+
+<Note>
+O trecho acima foi escrito para esta lição, para mostrar a estrutura. O código gerado de verdade tem mais detalhes, como a soma de bits em `mudou`.
+</Note>
+
+Há duas ideias aqui. Se os argumentos são iguais aos da última vez, o corpo é pulado. E, no fim, a função entrega uma lambda que sabe como executá-la de novo, com os mesmos argumentos. É o que permite recomeçar do meio da árvore.
+
+## A memória da composição
+
+Uma variável local se perde quando a função termina. Mesmo assim, o `remember` devolve o valor da execução anterior. Ele está guardado em uma tabela mantida pelo Compose.
+
+A tabela é um registro do que aconteceu na execução, em ordem: quais funções foram chamadas, com quais argumentos e quais valores foram lembrados. Na recomposição, o Composer percorre a tabela junto com o código e compara.
+
+<Diagram id="a-slots">
+A tabela depois da primeira execução de Contador. O conteúdo é uma simplificação.
+</Diagram>
+
+É por isso que a ordem das chamadas importa. Em uma lista que pode mudar de ordem, você usa `key` para dizer qual item é qual.
+
+## Quem leu o quê
+
+Um estado criado com `mutableStateOf` avisa quando é lido. Durante a composição, o Compose anota qual trecho fez a leitura. Quando o valor muda, os trechos que o leram são marcados:
+
+```kotlin android="androidx/compose/runtime/runtime/src/commonMain/kotlin/androidx/compose/runtime/RecomposeScopeImpl.kt:241,242,243" {2}
+override fun invalidate() {
+    owner?.invalidate(this, null)
+}
+```
+
+Para executar de novo, ele usa a lambda que foi guardada:
+
+```kotlin android="androidx/compose/runtime/runtime/src/commonMain/kotlin/androidx/compose/runtime/RecomposeScopeImpl.kt:204,205,206" {2}
+fun compose(composer: Composer) {
+    block?.invoke(composer, 1) ?: error("Invalid restart scope")
+}
+```
+
+## Uma vez por quadro
+
+Mudar três estados não causa três recomposições. Um laço chamado Recomposer junta as mudanças e espera o próximo quadro:
+
+```kotlin android="androidx/compose/runtime/runtime/src/commonMain/kotlin/androidx/compose/runtime/Recomposer.kt:629,630,0,635,0,641,0,669,670" {2,6,9}
+while (shouldKeepRecomposing) {
+    awaitWorkAvailable()
+    // ...
+    // Align work with the next frame to coalesce changes.
+    // ...
+    parentFrameClock.withFrameNanos { frameTime ->
+                    // ...
+                    toRecompose.fastForEach { composition ->
+                        performRecompose(composition, modifiedValues)?.let {
+```
+
+No Android, o `withFrameNanos` usa o Choreographer. A recomposição acontece na etapa das animações, antes do percurso da árvore.
+
+## Três fases
+
+Depois da composição vêm o layout e o desenho, como nas Views. A diferença é que cada fase anota as próprias leituras. Se um estado só é lido no desenho, mudá-lo não refaz a composição nem o layout.
+
+Daqui para a frente, o caminho é o que você já conhece. Para o sistema, uma tela em Compose é uma única View, que grava comandos, passa pela RenderThread e chega ao SurfaceFlinger.
+
+<Sources>
+<Src p="androidx/compose/runtime/runtime/src/commonMain/kotlin/androidx/compose/runtime/Recomposer.kt#L580-L641">O laço do Recomposer</Src>
+<Src p="androidx/compose/runtime/runtime/src/commonMain/kotlin/androidx/compose/runtime/Composer.kt#L187">A pergunta sobre pular</Src>
+<Src p="androidx/compose/runtime/runtime/src/commonMain/kotlin/androidx/compose/runtime/Composer.kt#L591">O valor lembrado</Src>
+<Src p="androidx/compose/runtime/runtime/src/commonMain/kotlin/androidx/compose/runtime/GapComposer.kt#L842">A comparação de um argumento</Src>
+</Sources>

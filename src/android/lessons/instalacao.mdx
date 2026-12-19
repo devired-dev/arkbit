@@ -1,0 +1,118 @@
+---
+title: "Instalar um aplicativo"
+part: 1
+order: 5
+description: "O que o Android faz com um APK na instalação: confere a assinatura, escolhe um usuário do Linux para o aplicativo, cria a pasta dele e anota tudo."
+quiz:
+  question: "Uma atualização do seu aplicativo foi assinada com outra chave. O que acontece?"
+  options:
+    - text: "Ela é instalada, mas perde acesso aos dados antigos."
+      correct: false
+      why: "O Android não chega a instalar. Se instalasse, qualquer pessoa poderia substituir um aplicativo por um falso."
+    - text: "Ela é instalada como um segundo aplicativo, com outro número de usuário."
+      correct: false
+      why: "O nome do pacote é o mesmo, e não podem existir dois aplicativos com o mesmo nome de pacote."
+    - text: "A instalação falha, e a versão antiga continua no lugar."
+      correct: true
+      why: "A assinatura da nova versão é comparada com a da instalada antes de qualquer arquivo mudar de lugar. É o erro INSTALL_FAILED_UPDATE_INCOMPATIBLE."
+---
+
+## Da loja para o sistema
+
+A Play Store não copia arquivos para dentro do sistema. Ela usa a mesma API que qualquer instalador: abre uma sessão, escreve o APK nela e confirma. O APK fica em uma pasta temporária até ser aprovado.
+
+Quem cuida disso é o PackageManagerService, um dos serviços do `system_server`. A instalação passa por etapas com nomes fixos, e esta função as chama em ordem:
+
+```java android="frameworks/base/services/core/java/com/android/server/pm/InstallPackageHelper.java:1228,1229,1230,1231,0,1236,0,1242" {1,2,4,6,8}
+if (prepareInstallPackages(requests)
+        && scanInstallPackages(requests, createdAppId, versionInfos)) {
+    List<ReconciledPackage> reconciledPackages =
+            reconcileInstallPackages(requests, versionInfos);
+    // ...
+    if (renameAndUpdatePaths(requests)) {
+        // ...
+        prepPerformDexoptIfNeeded(reconciledPackages, actionsAfterDexopt);
+```
+
+<Terms>
+<Term name="preparar">Ler o manifesto, conferir a assinatura e verificar se a instalação pode acontecer.</Term>
+<Term name="examinar">Montar a descrição do pacote na memória, sem mudar nada do que está em uso.</Term>
+<Term name="conciliar">Comparar o pacote novo com os que já existem: assinaturas, bibliotecas compartilhadas e permissões.</Term>
+<Term name="confirmar">Trocar a versão antiga pela nova. Só esta etapa muda o estado do sistema.</Term>
+</Terms>
+
+<Diagram id="a-instalacao">
+As etapas da instalação. Até a conciliação, qualquer erro descarta o trabalho e deixa tudo como estava.
+</Diagram>
+
+A compilação do código, entre a conciliação e a confirmação, é opcional e depende do aparelho. Ela é o assunto da lição sobre perfis.
+
+## A assinatura da atualização
+
+Se o pacote já está instalado, a nova versão precisa ter a assinatura certa. A comparação acontece na primeira etapa:
+
+```java android="frameworks/base/services/core/java/com/android/server/pm/InstallPackageHelper.java:2118,2119,2120,2121,2122" {2}
+final boolean compatMatch =
+        PackageManagerServiceUtils.verifySignatures(signatureCheckPs,
+                signatureCheckSus, null,
+        parsedPackage.getSigningDetails(), compareCompat, compareRecover,
+        isRollback);
+```
+
+Quando a chave foi trocada com a versão 3 da assinatura, a comparação também aceita a chave nova, porque o APK traz a prova assinada pela antiga.
+
+## Um usuário do Linux para cada aplicativo
+
+O Linux foi feito para ser usado por várias pessoas, e cada uma tem um número de usuário, o UID. Os arquivos de uma não podem ser lidos pelas outras. O Android usa essa proteção de outro jeito: cada aplicativo recebe o próprio UID, como se fosse uma pessoa.
+
+Na primeira instalação, o sistema procura o primeiro número livre a partir de 10.000:
+
+```java android="frameworks/base/services/core/java/com/android/server/pm/AppIdSettingMap.java:155,156,157,158,159,160,161,162,0,169,170,171" {5,6}
+public int acquireAndRegisterNewAppId(SettingBase obj) {
+    final int size = mNonSystemSettings.size();
+    for (int i = mFirstAvailableAppId - Process.FIRST_APPLICATION_UID; i < size; i++) {
+        if (mNonSystemSettings.get(i) == null) {
+            mNonSystemSettings.set(i, obj);
+            return Process.FIRST_APPLICATION_UID + i;
+        }
+    }
+    // ...
+    mNonSystemSettings.add(obj);
+    return Process.FIRST_APPLICATION_UID + size;
+}
+```
+
+Esse número não muda nas atualizações. Se você desinstalar o aplicativo e instalar de novo, ele pode receber outro.
+
+Um celular pode ter mais de uma pessoa, ou um perfil de trabalho separado do pessoal. Nesse caso, o UID final é o número da pessoa vezes 100.000, mais o número do aplicativo. O mesmo aplicativo em dois perfis tem dois UIDs e não enxerga os próprios dados do outro lado.
+
+## A pasta de dados
+
+Cada aplicativo tem uma pasta em `/data/data`. O `system_server` não tem permissão para mexer nela diretamente, e pede a um programa separado, o `installd`, que roda com mais privilégios e faz só esse tipo de trabalho:
+
+```cpp android="frameworks/native/cmds/installd/InstalldNativeService.cpp:587,588,589,590,591,592,593,594" {5}
+static int prepare_app_dir(const std::string& path, mode_t target_mode, uid_t uid, gid_t gid,
+                           long project_id) {
+    {
+        ScopedTrace tracer("prepare-dir");
+        if (fs_prepare_dir_strict(path.c_str(), target_mode, uid, gid) != 0) {
+            PLOG(ERROR) << "Failed to prepare " << path;
+            return -1;
+        }
+```
+
+A função cria a pasta já com o dono e as permissões certas. Daí em diante, quem impede um aplicativo de abrir os arquivos do outro é o próprio kernel.
+
+## O que fica anotado
+
+No fim, as informações de todos os pacotes são gravadas em `/data/system/packages.xml`: o UID, a assinatura, o caminho do APK e as permissões. Quando o celular liga, o PackageManagerService lê esse arquivo e examina as pastas de aplicativos de novo.
+
+É com essas informações que o sistema responde a perguntas como "quais telas sabem abrir um PDF?". O manifesto de cada aplicativo diz o que ele sabe fazer, e a resposta sai da memória do `system_server`, sem abrir nenhum APK.
+
+<Sources>
+<Src p="frameworks/base/services/core/java/com/android/server/pm/InstallPackageHelper.java#L1219-L1251">A ordem das etapas</Src>
+<Src p="frameworks/base/services/core/java/com/android/server/pm/InstallPackageHelper.java#L1795">O começo da preparação</Src>
+<Src p="frameworks/base/services/core/java/com/android/server/pm/AppIdSettingMap.java#L155-L171">A escolha do UID</Src>
+<Src p="frameworks/base/core/java/android/os/Process.java#L314-L320">O primeiro e o último UID para aplicativos</Src>
+<Src p="frameworks/base/core/java/android/os/UserHandle.java#L52">O intervalo de cada pessoa</Src>
+</Sources>

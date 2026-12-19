@@ -1,0 +1,100 @@
+---
+title: "Choreographer e o vsync"
+part: 6
+order: 19
+description: "A tela se atualiza em intervalos fixos, e o Choreographer faz o aplicativo seguir esse ritmo. Esta lição mostra o que acontece em um quadro e quando ele se perde."
+quiz:
+  question: "Um quadro leva 12 ms em uma tela de 120 Hz. O que o usuário vê?"
+  options:
+    - text: "Nada diferente, porque 12 ms é pouco tempo."
+      correct: false
+      why: "A 120 Hz, o intervalo entre atualizações é de 8,3 ms. O quadro não fica pronto a tempo."
+    - text: "O quadro anterior por mais um intervalo."
+      correct: true
+      why: "A tela precisa mostrar alguma coisa na hora certa, e repete a última imagem pronta. Em uma animação, isso aparece como um tranco."
+    - text: "Metade do quadro novo e metade do antigo."
+      correct: false
+      why: "A troca de imagem acontece entre duas atualizações, justamente para evitar essa mistura."
+---
+
+## O ritmo da tela
+
+Uma tela de 60 Hz mostra uma imagem nova a cada 16,7 ms. A 120 Hz, o intervalo cai para 8,3 ms. No começo de cada intervalo, a tela emite um sinal chamado vsync.
+
+Desenhar no momento errado não adianta. Se o aplicativo desenhasse três vezes no mesmo intervalo, duas imagens seriam jogadas fora. Se desenhasse em um momento qualquer, o resultado às vezes chegaria tarde. A solução é começar logo depois do sinal.
+
+Quem faz isso é o Choreographer. Cada thread com interface tem um.
+
+## Pedir um quadro
+
+Quando você muda um texto, nada é desenhado na hora. A janela anota que precisa de um quadro e coloca uma barreira na fila, o recurso que você viu na lição sobre o Looper:
+
+```java android="frameworks/base/core/java/android/view/ViewRootImpl.java:3553,3554,0,3575,3576,3577" {2,5}
+// Post the sync barrier to block synchronous messages in the queue.
+newBarrier = mQueue.postSyncBarrier();
+    // ...
+    // Request the traversal callback from Choreographer.
+    mChoreographer.postVsyncCallback(
+            Choreographer.CALLBACK_TRAVERSAL, mTraversalCallback);
+```
+
+Se você mudar dez textos seguidos, o pedido é um só. As outras nove chamadas percebem que ele já existe e não fazem nada.
+
+Se ninguém pede um quadro, o aplicativo não recebe o sinal e a tela continua a mostrar a última imagem. Um aplicativo parado não gasta energia desenhando.
+
+## O que cabe em um quadro
+
+Quando o sinal chega, o Choreographer executa as tarefas em uma ordem fixa:
+
+```java android="frameworks/base/core/java/android/view/Choreographer.java:1281,1282,1283,1284,1285,1286,1287,1288,1289,1290,1291" {2,5,9}
+mFrameInfo.markInputHandlingStart();
+doCallbacks(Choreographer.CALLBACK_INPUT);
+
+mFrameInfo.markAnimationsStart();
+doCallbacks(Choreographer.CALLBACK_ANIMATION);
+doCallbacks(Choreographer.CALLBACK_INSETS_ANIMATION);
+
+mFrameInfo.markPerformTraversalsStart();
+doCallbacks(Choreographer.CALLBACK_TRAVERSAL);
+
+doCallbacks(Choreographer.CALLBACK_COMMIT);
+```
+
+<Diagram id="a-quadro">
+Um quadro a 60 Hz. As barras são ilustrativas, e as duas menores são o toque e as animações. Cada etapa precisa terminar antes do próximo sinal da sua linha.
+</Diagram>
+
+O toque vem primeiro, para que a posição do dedo seja a mais recente. Depois vêm as animações, que mudam posições e tamanhos. Por último vem o percurso da árvore, que mede, posiciona e desenha com os valores já atualizados. Se a ordem fosse outra, o desenho mostraria valores do quadro anterior.
+
+## Quando não dá tempo
+
+O sinal traz o horário em que o quadro deveria ter começado. O Choreographer compara com o horário atual e calcula quantos quadros foram perdidos:
+
+```java android="frameworks/base/core/java/android/view/Choreographer.java:1203,1204,1205,0,1211,1212,1213,1214,1215" {1,5,6}
+final long jitterNanos = startNanos - frameTimeNanos;
+if (jitterNanos >= frameIntervalNanos) {
+    frameTimeNanos = startNanos;
+        // ...
+        final long skippedFrames = jitterNanos / frameIntervalNanos;
+        if (skippedFrames >= SKIPPED_FRAME_WARNING_LIMIT) {
+            Log.i(TAG, "Skipped " + skippedFrames + " frames!  "
+                    + "The application may be doing too much work on its main "
+                    + "thread.");
+```
+
+A mensagem só aparece a partir de 30 quadros perdidos, o valor padrão. Se você já viu no registro uma linha que começa com `Skipped` e fala de trabalho demais na thread principal, ela veio daqui. Perder um ou dois não gera mensagem nenhuma, mas quem está olhando percebe.
+
+Repare que ele também corrige o horário do quadro. As animações usam esse horário para calcular a posição. Com a correção, uma animação atrasada pula para o ponto em que deveria estar, em vez de ficar lenta.
+
+## Frações de um quadro
+
+O tempo total é maior do que um intervalo. O aplicativo desenha em um, e o SurfaceFlinger junta as janelas em outro. O sinal que cada um recebe é deslocado em relação ao da tela, para que o trabalho de um termine pouco antes de o outro começar.
+
+Esse atraso é o preço da regularidade. Da mudança no seu código até a luz sair da tela passam normalmente dois ou três intervalos.
+
+<Sources>
+<Src p="frameworks/base/core/java/android/view/Choreographer.java#L336-L377">Os tipos de tarefa</Src>
+<Src p="frameworks/base/core/java/android/view/Choreographer.java#L1149">O começo de um quadro</Src>
+<Src p="frameworks/base/core/java/android/view/ViewRootImpl.java#L3518-L3596">O pedido de um quadro</Src>
+<Src p="frameworks/base/core/java/android/view/ViewRootImpl.java#L3655-L3682">A execução, com a retirada da barreira</Src>
+</Sources>

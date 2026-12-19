@@ -1,0 +1,129 @@
+---
+title: "Do Intent à primeira tela"
+part: 4
+order: 10
+description: "Abrir uma tela envolve quatro processos. Esta lição mostra quem decide qual tela abrir, quem cria o processo e em que ordem o seu código é chamado."
+quiz:
+  question: "Na abertura de um aplicativo, o que roda primeiro?"
+  options:
+    - text: "O `onCreate` da Activity."
+      correct: false
+      why: "A Activity é uma das últimas a ser criada. Antes dela vêm os provedores de conteúdo e a Application."
+    - text: "O `onCreate` da Application."
+      correct: false
+      why: "Parece o primeiro, mas os provedores de conteúdo são iniciados antes dele."
+    - text: "O `onCreate` dos ContentProviders do aplicativo."
+      correct: true
+      why: "A ActivityThread instala os provedores e só depois chama a Application. Por isso, um provedor lento atrasa toda a abertura."
+---
+
+## O pedido
+
+Uma Activity é uma tela de um aplicativo. Para abrir uma, você descreve o que quer em um objeto chamado Intent. Ele pode dizer o nome exato da classe ou apenas uma ação, como "mostrar este endereço da web".
+
+O seu aplicativo não abre a tela por conta própria. O `startActivity` empacota o Intent e o envia pelo Binder a um serviço do `system_server`, o `ActivityTaskManagerService`. Ele é o dono da lista de telas do celular.
+
+<Diagram id="a-processos">
+Os quatro processos que participam da abertura. Cada seta é uma conversa entre dois deles.
+</Diagram>
+
+## Escolher a tela
+
+Se o Intent já diz a classe, a escolha está feita. Se diz só uma ação, o sistema procura entre os filtros que os aplicativos declararam no manifesto. Você viu na lição de instalação que esses filtros já estão na memória.
+
+```java android="frameworks/base/services/core/java/com/android/server/IntentResolver.java:381,382" {1}
+public List<R> queryIntent(@NonNull PackageDataSnapshot snapshot, Intent intent,
+        String resolvedType, boolean defaultOnly, @UserIdInt int userId) {
+```
+
+A busca compara a ação, as categorias e o tipo de dado do Intent com cada filtro. Se mais de um aplicativo serve, aparece a janela pedindo para você escolher.
+
+Antes de continuar, o serviço faz algumas verificações: se a tela existe, se quem chamou tem permissão para abri-la e se um aplicativo em segundo plano pode abrir telas naquele momento. Desde o Android 10, quase nunca pode.
+
+```java android="frameworks/base/services/core/java/com/android/server/wm/ActivityStarter.java:1259,1260,1261,1262" {1,4}
+if (err == ActivityManager.START_SUCCESS && intent.getComponent() == null) {
+    // We couldn't find a class that can handle the given Intent.
+    // That's the end of that!
+    err = ActivityManager.START_INTENT_NOT_RESOLVED;
+```
+
+## Existe um processo?
+
+Com a tela escolhida, o serviço verifica se o aplicativo já está rodando:
+
+```java android="frameworks/base/services/core/java/com/android/server/wm/ActivityTaskSupervisor.java:1200,1201,0,1204,0,1206,1207,0,1249,1250,1251" {4,6,9}
+final WindowProcessController wpc =
+        mService.getProcessController(r.processName, r.getUid());
+// ...
+if (wpc != null && wpc.hasThread()) {
+        // ...
+        realStartActivityLocked(r, wpc, andResume, checkConfig);
+        return;
+// ...
+mService.startProcessAsync(r, knownToBeDead, isTop,
+        isTop ? HostingRecord.HOSTING_TYPE_TOP_ACTIVITY
+                : HostingRecord.HOSTING_TYPE_ACTIVITY);
+```
+
+Se existe um processo, basta pedir que ele crie a Activity. Isso se chama *warm start*, uma abertura morna. Se não existe, é preciso criar um, e a abertura é fria (*cold start*).
+
+Na abertura fria, o pedido ao Zygote vai com o nome da classe que o processo novo deve executar:
+
+```java android="frameworks/base/services/core/java/com/android/server/am/ProcessList.java:2063" {1}
+final String entryPoint = "android.app.ActivityThread";
+```
+
+<Note>
+Enquanto o processo não nasce, o próprio sistema mostra uma tela simples com o ícone e a cor de fundo do aplicativo. Ela aparece logo depois do toque, mesmo que o seu código ainda não tenha começado a rodar.
+</Note>
+
+## O processo se apresenta
+
+O `system_server` pediu o processo, mas ainda não consegue falar com ele. O aplicativo precisa fazer o primeiro contato. No começo do `main`, a `ActivityThread` envia um objeto do Binder para que o sistema possa chamá-la:
+
+```java android="frameworks/base/core/java/android/app/ActivityThread.java:9636,0,9638" {3}
+final IActivityManager mgr = ActivityManager.getService();
+    // ...
+    mgr.attachApplication(mAppThread, startSeq);
+```
+
+Se o contato não chegar em 10 segundos, o sistema desiste e encerra o processo. Se chegar, ele responde com os dados do aplicativo: o caminho do APK, a lista de provedores, a configuração da tela.
+
+## A ordem dentro do aplicativo
+
+Ao receber os dados, o processo prepara o aplicativo nesta ordem:
+
+```java android="frameworks/base/core/java/android/app/ActivityThread.java:8616,0,8631" {1,3}
+    installContentProviders(app, data.providers);
+// ...
+mInstrumentation.callApplicationOnCreate(app);
+```
+
+Primeiro os provedores de conteúdo (`ContentProvider`), depois a `Application`. Muitas bibliotecas usam um provedor só para rodar código automaticamente na abertura. Cada uma delas soma o seu tempo à abertura fria.
+
+Em seguida vem a Activity. Ela é um objeto Java comum, criado a partir do nome da classe:
+
+```java android="frameworks/base/core/java/android/app/ActivityThread.java:4675,4676" {1}
+activity = mInstrumentation.newActivity(
+        cl, component.getClassName(), r.intent);
+```
+
+O sistema então conecta o objeto à janela dele, e só depois chama o `onCreate`. Por isso, não é possível usar a janela no construtor da Activity: ela ainda não existe.
+
+## Aparecer
+
+A tela fica visível depois do `onResume`. Nesse momento, a árvore de elementos que você montou no `onCreate` é entregue ao gerenciador de janelas:
+
+```java android="frameworks/base/core/java/android/app/ActivityThread.java:6332" {1}
+wm.addView(decor, l);
+```
+
+Nada foi desenhado ainda. Essa chamada agenda o primeiro quadro, e o caminho dele até os pixels é o assunto da parte 6.
+
+<Sources>
+<Src p="frameworks/base/services/core/java/com/android/server/wm/ActivityTaskManagerService.java#L1329-L1378">A entrada do pedido</Src>
+<Src p="frameworks/base/services/core/java/com/android/server/wm/ActivityStarter.java#L1132">As verificações</Src>
+<Src p="frameworks/base/services/core/java/com/android/server/wm/ActivityTaskSupervisor.java#L1198-L1252">A decisão entre processo novo e existente</Src>
+<Src p="frameworks/base/services/core/java/com/android/server/am/ActivityManagerService.java#L686-L689">Os tempos máximos da abertura</Src>
+<Src p="frameworks/base/core/java/android/app/ActivityThread.java#L4618">A criação da Activity</Src>
+</Sources>

@@ -1,0 +1,121 @@
+---
+title: "DEX, o bytecode do Android"
+part: 1
+order: 3
+description: "O Android não executa arquivos .class. Ele usa o formato DEX, que junta todas as classes em um arquivo e trabalha com registradores no lugar de uma pilha."
+quiz:
+  question: "Por que a função `dobra` tem menos instruções em DEX do que no bytecode da JVM?"
+  options:
+    - text: "Porque o DEX guarda o código já compilado para o processador."
+      correct: false
+      why: "O DEX ainda é uma linguagem intermediária. Ele roda em qualquer processador e precisa ser interpretado ou compilado depois."
+    - text: "Porque cada instrução já diz de onde vêm os valores e onde fica o resultado."
+      correct: true
+      why: "A JVM precisa de instruções só para colocar valores na pilha e tirá-los de lá. Com registradores, a própria conta diz quais valores usar."
+    - text: "Porque o d8 calculou o resultado durante a compilação."
+      correct: false
+      why: "O valor de x só é conhecido quando a função é chamada. A multiplicação e a soma continuam lá."
+---
+
+## De .class para .dex
+
+Quem compila o Java e o Kotlin de um aplicativo são os compiladores de sempre, e eles geram arquivos `.class`. Depois, uma ferramenta chamada d8 converte esses arquivos para DEX (*Dalvik Executable*). Dalvik era o nome da primeira máquina virtual do Android.
+
+A diferença mais visível é que existe um arquivo só. No formato da JVM, cada classe tem a própria tabela com os nomes e textos que usa, e o nome `java/lang/Object` se repete em quase todas. Em um DEX, as tabelas são compartilhadas por todas as classes:
+
+<Diagram id="a-dex">
+O `classes.dex` do nosso aplicativo, com 3.068 bytes.
+</Diagram>
+
+O nosso projeto gera cinco arquivos `.class`, com 3.183 bytes somados. O DEX tem 3.068 e ainda traz uma classe a mais, que o d8 criou para a lambda do botão. Em um aplicativo pequeno a economia quase não aparece. Com milhares de classes repetindo os mesmos nomes, ela faz diferença.
+
+O começo do arquivo é um cabeçalho que diz onde está cada tabela:
+
+```cpp android="art/libdexfile/dex/dex_file.h:154,155,156,157,158,159,0,164,165,166,167,168" {2,8}
+struct Header {
+  Magic magic_ = {};
+  uint32_t checksum_ = 0;  // See also location_checksum_
+  Sha1 signature_ = {};
+  uint32_t file_size_ = 0;  // size of entire file
+  uint32_t header_size_ = 0;  // offset to start of next section
+  // ...
+  uint32_t string_ids_size_ = 0;  // number of StringIds
+  uint32_t string_ids_off_ = 0;  // file offset of StringIds array
+  uint32_t type_ids_size_ = 0;  // number of TypeIds, we don't support more than 65535
+  uint32_t type_ids_off_ = 0;  // file offset of TypeIds array
+  uint32_t proto_ids_size_ = 0;  // number of ProtoIds, we don't support more than 65535
+```
+
+## Registradores no lugar da pilha
+
+A JVM faz contas usando uma pilha: coloca dois valores nela, e a instrução de somar tira os dois e devolve o resultado. A lição sobre bytecode da trilha da JVM mostra isso passo a passo. O DEX segue outro modelo. Cada função declara quantos registradores usa, e as instruções citam os registradores pelo número.
+
+Veja a função `dobra`, que devolve `x * 2 + 1`:
+
+<Pair>
+<Side title="JVM, 6 instruções">
+
+```text
+iload_0
+iconst_2
+imul
+iconst_1
+iadd
+ireturn
+```
+
+</Side>
+<Side title="DEX, 3 instruções">
+
+```text
+mul-int/lit8 v0, v0, #2
+add-int/lit8 v0, v0, #1
+return v0
+```
+
+</Side>
+</Pair>
+
+Os registradores `v0`, `v1` e assim por diante não são os do processador. São posições na memória, separadas para cada chamada da função. O final `lit8` indica que o último número está escrito dentro da própria instrução, em 8 bits.
+
+Cada instrução do DEX é maior, porque precisa dizer quais registradores usa. Em troca, há menos instruções. Isso importa para um interpretador, que tem um custo fixo a cada instrução que busca.
+
+## Um laço em DEX
+
+A função `soma` percorre um array. Na JVM ela tem 18 instruções, e aqui são 9:
+
+```text
+0000: const/4 v0, #0
+0001: move v1, v0
+0002: array-length v2, v3
+0003: if-ge v0, v2, 000b
+0005: aget v2, v3, v0
+0007: add-int/2addr v1, v2
+0008: add-int/lit8 v0, v0, #1
+000a: goto 0002
+000b: return v1
+```
+
+O `v0` é o índice, o `v1` é o total e o `v3` é o array recebido como argumento. Os argumentos ficam sempre nos últimos registradores. O `v2` guarda primeiro o tamanho do array e depois o elemento lido, porque o d8 reaproveita um registrador quando o valor antigo não será mais usado.
+
+Os números à esquerda contam de dois em dois bytes. A instrução em `0003` ocupa quatro bytes, e por isso a seguinte está em `0005`.
+
+## O limite de 64 mil métodos
+
+Para chamar uma função, a instrução cita a posição dela em uma tabela. No nosso `onCreate` aparece esta linha:
+
+```text
+invoke-virtual {v2, v3}, Ldev/ola/Tela;.setContentView:(I)V // method@0011
+```
+
+O número `0011` está em hexadecimal e ocupa 16 bits, e com 16 bits só dá para contar de 0 a 65.535. Um arquivo DEX não pode se referir a mais métodos do que isso, somando os seus e os das bibliotecas que você chama. Aplicativos maiores usam vários arquivos: `classes.dex`, `classes2.dex` e assim por diante. O Android carrega todos desde a versão 5.
+
+<Sources>
+<Src p="art/libdexfile/dex/dex_file.h#L154-L180">O cabeçalho completo</Src>
+<Src p="art/libdexfile/dex/dex_instruction_list.h#L132">invoke-virtual na lista de instruções</Src>
+<Src p="art/libdexfile/dex/dex_instruction_list.h#L238-L240">add-int/lit8 e mul-int/lit8</Src>
+</Sources>
+
+## Quem encolhe o código
+
+O d8 só traduz. Em versões finais, quase todo projeto usa o R8, que faz a mesma tradução e ainda remove o que ninguém usa, junta funções pequenas com quem as chama e troca nomes longos por letras. É por isso que o relatório de erro de um aplicativo publicado mostra classes chamadas `a.b.c`, e que você precisa guardar o arquivo de mapeamento para saber os nomes originais.

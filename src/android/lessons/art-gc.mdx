@@ -1,0 +1,97 @@
+---
+title: "O coletor de lixo do ART"
+part: 5
+order: 17
+description: "O coletor do ART libera e compacta a memória com o aplicativo rodando. Esta lição mostra como ele usa um recurso do Linux para mover objetos sem que ninguém perceba."
+quiz:
+  question: "O que acontece se uma thread lê um objeto de uma página que o coletor ainda não compactou?"
+  options:
+    - text: "Ela lê o endereço antigo e corrige a referência depois."
+      correct: false
+      why: "As referências já foram atualizadas na pausa. Elas apontam para o endereço novo."
+    - text: "O programa para até o coletor terminar tudo."
+      correct: false
+      why: "Só a thread que tocou naquela página espera, e apenas por aquela página."
+    - text: "O kernel interrompe a leitura, a página é montada naquele momento e a thread continua."
+      correct: true
+      why: "É para isso que o coletor usa o userfaultfd. A thread só percebe uma leitura mais demorada."
+---
+
+## O problema das pausas
+
+Um objeto pode ser liberado quando nada mais aponta para ele. Para descobrir isso, o coletor parte das variáveis em uso e segue todas as referências. O que ele não alcança é lixo. A trilha da JVM explica essa ideia em detalhes.
+
+No celular, o tempo é o que mais pesa. A 120 Hz, um quadro tem 8,3 ms. Uma pausa de 10 ms já custa um quadro. Por isso, o coletor faz quase tudo enquanto o aplicativo roda.
+
+## Por que mover
+
+Depois de liberar, a memória fica cheia de buracos. Há espaço, mas espalhado, e um objeto grande pode não caber em nenhum deles. Juntar os objetos vivos resolve isso e ainda permite devolver páginas inteiras ao sistema.
+
+Mover é difícil porque outros objetos guardam o endereço antigo. As versões anteriores do Android resolviam isso com uma verificação a cada leitura de referência. O código compilado inteiro ficava um pouco maior e mais lento.
+
+## Uma ajuda do kernel
+
+O coletor atual do ART se chama CMC, de *concurrent mark-compact*. Ele tira essa verificação do código usando um recurso do Linux, o userfaultfd. Com ele, um programa pede para ser avisado quando alguém tocar em uma página que ainda não existe.
+
+<Diagram id="a-compacta">
+A compactação. Cada quadrado é um pedaço do heap, e as linhas são páginas. No ART, o antes e o depois usam os mesmos endereços. Aqui eles aparecem lado a lado para facilitar a leitura.
+</Diagram>
+
+A sequência tem duas pausas curtas:
+
+```cpp android="art/runtime/gc/collector/mark_compact.cc:1135,0,1159,0,1175,0,1184,0,1194" {1,3,7,9}
+MarkingPhase();
+// ...
+runtime->GetThreadList()->FlipThreadRoots(&visitor,
+// ...
+perform_compaction = PrepareForCompaction();
+// ...
+runtime->GetThreadList()->FlipThreadRoots(&visitor,
+    // ...
+    CompactionPhase();
+```
+
+1. O coletor marca os objetos vivos, com o aplicativo rodando.
+2. Na primeira pausa, ele confere o que mudou durante a marcação.
+3. Ele calcula o endereço novo de cada objeto, outra vez sem parar o aplicativo.
+4. Na segunda pausa, as variáveis passam a apontar para os endereços novos, e as páginas do heap são retiradas do lugar.
+5. Ele monta as páginas novas uma a uma, com o aplicativo rodando.
+
+No passo 5, uma thread pode tocar em uma página que ainda não foi montada. O kernel percebe, e a própria thread monta aquela página e segue. As páginas em que ninguém toca são montadas pela thread do coletor.
+
+## Objetos novos e antigos
+
+A maioria dos objetos dura pouco. O CMC aproveita isso em um modo de gerações, ligado por padrão nesta versão. Na maior parte das vezes, ele só olha os objetos criados desde a última coleta:
+
+```cpp android="art/runtime/gc/collector/mark_compact.cc:336" {1}
+return GetBoolProperty("persist.device_config.runtime_native_boot.use_generational_gc", true);
+```
+
+Essa coleta é rápida e recupera muito. Quando ela rende pouco, o coletor faz uma completa.
+
+## Quando começa
+
+Depois de cada coleta, o ART calcula o tamanho que o heap pode atingir até a próxima. Quando a memória em uso se aproxima desse limite, uma coleta é pedida e roda em segundo plano:
+
+```cpp android="art/runtime/gc/heap.cc:4000,4001" {2}
+// Use the multiplier to grow more for foreground.
+const double multiplier = HeapGrowthMultiplier();
+```
+
+O comentário mostra que aplicativos em primeiro plano ganham mais folga. Quem está na frente coleta menos vezes e gasta mais memória. Quando você sai, o ART pode fazer uma coleta mais completa, porque nessa hora uma demora não atrapalha ninguém.
+
+Cada processo tem também um limite máximo, definido pelo fabricante. Passar dele lança um `OutOfMemoryError`, mesmo que o celular ainda tenha memória livre. As imagens escapam em parte dessa conta, porque os pixels de um `Bitmap` ficam fora do heap do Java desde o Android 8.
+
+## Alocar
+
+Criar um objeto quase sempre é só avançar um ponteiro. Cada thread recebe um pedaço de memória para uso próprio e não precisa combinar nada com as outras. Esse pedaço se chama TLAB, o mesmo nome usado na JVM.
+
+Na prática, criar é barato e coletar também. O que causa problemas é criar muitos objetos dentro do desenho de cada quadro, porque as coletas passam a ser frequentes justamente durante uma animação.
+
+<Sources>
+<Src p="art/runtime/gc/collector/mark_compact.cc#L1125-L1206">As fases da coleta</Src>
+<Src p="art/runtime/gc/collector/mark_compact.cc#L4530">A segunda pausa</Src>
+<Src p="art/runtime/gc/collector/mark_compact.cc#L5485">A compactação com o aplicativo rodando</Src>
+<Src p="art/runtime/gc/collector_type.h#L71-L83">O coletor padrão</Src>
+<Src p="art/runtime/gc/heap.cc#L3982">O cálculo do próximo limite</Src>
+</Sources>

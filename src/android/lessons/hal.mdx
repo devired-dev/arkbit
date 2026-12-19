@@ -1,0 +1,101 @@
+---
+title: "HAL, Treble e JNI"
+part: 7
+order: 25
+description: "O mesmo Android roda em celulares com peças diferentes. Esta lição mostra o contrato entre o sistema e o fabricante, e como o código Java chama o código em C++."
+quiz:
+  question: "O que o projeto Treble mudou?"
+  options:
+    - text: "O Android passou a ter um driver para cada celular."
+      correct: false
+      why: "Os drivers continuam a vir dos fabricantes. O que mudou foi a separação entre eles e o resto."
+    - text: "Os fabricantes deixaram de escrever código para os próprios aparelhos."
+      correct: false
+      why: "Eles ainda escrevem as HALs. Só que elas precisam seguir uma interface fixa."
+    - text: "O sistema e o código do fabricante ficaram em partições separadas, com uma interface estável entre eles."
+      correct: true
+      why: "Com isso, dá para trocar a parte do sistema sem mexer na do fabricante, desde que a interface continue atendida."
+---
+
+## Peças diferentes, um sistema
+
+Cada celular tem um motor de vibração, uma câmera e um sensor de digital diferentes. O Android não pode conhecer todos. Ele define uma interface para cada tipo de peça, e o fabricante a implementa. Esse conjunto se chama HAL (*hardware abstraction layer*).
+
+A interface é escrita em AIDL, a mesma linguagem da lição sobre o Binder. Esta é uma função da HAL de vibração:
+
+```java android="hardware/interfaces/vibrator/aidl/android/hardware/vibrator/IVibrator.aidl:30,31,0,113" {1,4}
+@VintfStability
+interface IVibrator {
+    // ...
+    void on(in int timeoutMs, in @nullable IVibratorCallback callback);
+```
+
+O `@VintfStability` diz que essa interface é um compromisso. Depois de publicada, uma versão não pode mais mudar. Só é possível criar a próxima, acrescentando funções no final.
+
+## Separar para atualizar
+
+Antes do Android 8, o código do fabricante ficava misturado com o do sistema. Cada versão nova do Android exigia que o fabricante adaptasse tudo, e muitos aparelhos nunca recebiam atualização.
+
+O Treble colocou cada parte em uma partição. O sistema fica em `/system`, e o código do fabricante em `/vendor`. As duas conversam pelas interfaces publicadas, e quase toda HAL roda em um processo próprio.
+
+<Diagram id="a-hal">
+O caminho de uma vibração. A linha entre as partições é atravessada pelo Binder.
+</Diagram>
+
+Cada versão do Android publica uma lista do que espera encontrar. O aparelho declara o que tem, e o sistema confere se as duas listas combinam:
+
+```xml android="hardware/interfaces/compatibility_matrices/compatibility_matrix.202604.xml:690,691,692,693,694,695,696,697" {2,3}
+<hal format="aidl">
+    <name>android.hardware.vibrator</name>
+    <version>1-4</version>
+    <interface>
+        <name>IVibrator</name>
+        <instance>default</instance>
+    </interface>
+</hal>
+```
+
+Este trecho aceita as versões de 1 a 4 da HAL de vibração. Um aparelho com a versão 2 continua compatível, e o sistema deixa de usar o que só existe nas mais novas.
+
+Como as HALs estão em processos separados, uma falha no código da câmera derruba o processo da câmera. O `init` o inicia de novo, e o resto do celular continua funcionando.
+
+## De Java para C++
+
+Você viu várias classes Java desta trilha terminarem em código em C++. A ligação entre os dois mundos é a JNI (*Java Native Interface*), que também existe na JVM.
+
+Uma função marcada como `native` não tem corpo. Na primeira chamada, o ART procura uma função em C com um nome derivado do nome da classe e do método:
+
+```cpp android="art/runtime/jni/java_vm_ext.cc:326,0,328,329,330,331" {3,5}
+// Try the short name then the long name...
+// ...
+void* fn = library->FindSymbol(jni_short_name, arg_shorty, jni_call_type);
+if (fn == nullptr) {
+  fn = library->FindSymbol(jni_long_name, arg_shorty, jni_call_type);
+}
+```
+
+O código nativo não pode guardar o endereço de um objeto Java, porque o coletor de lixo pode movê-lo. Ele recebe uma referência indireta, que o ART sabe atualizar.
+
+Entrar e sair do código nativo tem um custo: o ART precisa saber em que estado a thread está, para poder fazer coletas. Para funções minúsculas, esse custo é maior do que o trabalho. O Android tem duas marcas para esses casos:
+
+```java android="frameworks/base/core/java/android/os/Parcel.java:404,405,0,408,409" {1,4}
+@FastNative
+private static native void nativeMarkForBinder(long nativePtr, IBinder binder);
+// ...
+@CriticalNative
+private static native int nativeDataSize(long nativePtr);
+```
+
+Uma função `@CriticalNative` não pode receber objetos nem chamar o Java de volta. Em troca, a chamada fica quase tão barata quanto uma chamada em C. Uma função `@FastNative` pode usar objetos, mas impede a coleta enquanto roda, e por isso precisa ser rápida.
+
+## Uma libc própria
+
+Todo programa em C depende de uma biblioteca básica para abrir arquivos, criar threads e pedir memória. Na maioria dos sistemas Linux, ela é a glibc. O Android tem a sua, chamada bionic, menor e feita para processos que nascem de um `fork`.
+
+Um programa compilado para um Linux comum não roda no Android por causa disso. O kernel é parecido, mas a biblioteca não é a mesma. O NDK é o conjunto de ferramentas que compila código em C e C++ para a bionic.
+
+<Sources>
+<Src p="hardware/interfaces/vibrator/aidl/android/hardware/vibrator/IVibrator.aidl#L30-L140">A interface de vibração</Src>
+<Src p="art/runtime/jni/java_vm_ext.cc#L1113-L1142">O carregamento de uma biblioteca nativa</Src>
+<Src p="frameworks/base/core/java/android/os/Parcel.java#L402-L412">As funções nativas do Parcel</Src>
+</Sources>

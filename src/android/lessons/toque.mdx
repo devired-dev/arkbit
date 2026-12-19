@@ -1,0 +1,105 @@
+---
+title: "O caminho de um toque"
+part: 6
+order: 18
+description: "Um toque passa pelo kernel, por duas threads do sistema e por um socket antes de chegar ao seu botão. Esta lição acompanha cada passo."
+quiz:
+  question: "Um botão dentro de uma lista recebe o ACTION_DOWN. O dedo arrasta e a lista começa a rolar. O que o botão recebe?"
+  options:
+    - text: "Um ACTION_UP, como se o dedo tivesse saído."
+      correct: false
+      why: "Se recebesse um ACTION_UP, o botão trataria o gesto como um clique."
+    - text: "Nada. Ele só para de receber eventos."
+      correct: false
+      why: "O botão ficaria desenhado como pressionado, sem saber que o gesto acabou."
+    - text: "Um ACTION_CANCEL, porque a lista assumiu o gesto."
+      correct: true
+      why: "A lista intercepta o gesto em onInterceptTouchEvent, e o sistema avisa o filho com um cancelamento."
+---
+
+## Do vidro ao kernel
+
+O painel de toque avisa o processador de que algo mudou. O driver no kernel lê as posições e as escreve em um arquivo dentro de `/dev/input`. Cada leitura traz registros pequenos, com um tipo, um código e um valor: posição horizontal, posição vertical, pressão.
+
+Quem lê esses arquivos é uma thread do `system_server` chamada InputReader:
+
+```cpp android="frameworks/native/services/inputflinger/reader/EventHub.cpp:2238,2239,2240" {1,3}
+const size_t count = size_t(readSize) / sizeof(struct input_event);
+for (size_t i = 0; i < count; i++) {
+    struct input_event& iev = readBuffer[i];
+```
+
+Ela junta os registros soltos em um evento com sentido. "O dedo 0 está em (540, 1200)" é mais útil do que três números separados. Ela também converte as posições do painel para as da tela, levando em conta a rotação.
+
+## Escolher a janela
+
+Outra thread, a InputDispatcher, decide quem recebe o evento. Ela tem uma lista das janelas com a posição e a ordem de cada uma, enviada pelo SurfaceFlinger. O evento vai para a janela que está na frente naquele ponto.
+
+<Diagram id="a-toque">
+O caminho de ida e volta. A resposta do aplicativo é o que encerra a contagem do ANR.
+</Diagram>
+
+As duas tarefas ficam em threads separadas para que um aplicativo lento não atrapalhe a leitura do painel.
+
+## Um socket por janela
+
+O evento não vai pelo Binder. Quando uma janela é criada, o sistema abre um par de sockets. Uma ponta fica com ele, e a outra vai para o aplicativo:
+
+```cpp android="frameworks/native/libs/input/InputTransport.cpp:367,368" {2}
+int sockets[2];
+if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sockets)) {
+```
+
+O tipo `SOCK_SEQPACKET` preserva a separação entre as mensagens. O Looper da thread principal espera por esse socket, junto com a fila de mensagens. Um toque acorda a thread do mesmo jeito que uma mensagem.
+
+## Dentro do aplicativo
+
+A janela entrega o evento ao elemento raiz, e ele desce pela árvore. Em cada `ViewGroup`, que é um elemento que contém outros, acontece o mesmo processo.
+
+Primeiro, o grupo tem a chance de ficar com o gesto para si:
+
+```java android="frameworks/base/core/java/android/view/ViewGroup.java:2845,2846,2847,2848,2849" {1,5}
+if (actionMasked == MotionEvent.ACTION_DOWN || mFirstTouchTarget != null) {
+    final boolean disallowIntercept = (mGroupFlags & FLAG_DISALLOW_INTERCEPT) != 0;
+    if (!disallowIntercept) {
+        // Allow back to intercept touch
+        intercepted = onInterceptTouchEvent(ev);
+```
+
+Se ele não quiser, procura um filho. A busca começa pelo último, que é desenhado por cima dos outros:
+
+```java android="frameworks/base/core/java/android/view/ViewGroup.java:2906,0,2924,2925,0,2927,0,2939,0,2955,0,2957" {1,4,8,10}
+for (int i = childrenCount - 1; i >= 0; i--) {
+    // ...
+    if (!child.canReceivePointerEvents()
+            || !isTransformedTouchPointInView(x, y, child, null)) {
+        // ...
+        continue;
+    // ...
+    if (dispatchTransformedTouchEvent(ev, false, child, idBitsToAssign)) {
+        // ...
+        newTouchTarget = addTouchTarget(child, idBitsToAssign);
+        // ...
+        break;
+```
+
+Um filho que está fora do ponto tocado é ignorado. O primeiro que devolver `true` fica com o gesto inteiro.
+
+Essa decisão é tomada só no começo, no ACTION_DOWN. Os movimentos seguintes vão direto para o mesmo filho, mesmo que o dedo saia de cima dele. Se ninguém quiser o ACTION_DOWN, o próprio grupo recebe o evento no `onTouchEvent`.
+
+## Juntar movimentos
+
+Um painel pode enviar 240 posições por segundo para uma tela que se redesenha 120 vezes. Tratar cada uma separadamente seria desperdício. Os movimentos são acumulados e entregues uma vez por quadro, junto com as posições intermediárias, que você pode ler com `getHistoricalX`.
+
+Aplicativos de desenho podem pedir para receber tudo na hora, com `requestUnbufferedDispatch`.
+
+## A confirmação
+
+Depois que a árvore trata o evento, a janela responde pelo mesmo socket. O sistema retira o evento da lista de espera e o ANR não acontece.
+
+<Sources>
+<Src p="frameworks/native/services/inputflinger/reader/InputReader.cpp#L194-L218">O laço da InputReader</Src>
+<Src p="frameworks/native/services/inputflinger/dispatcher/InputDispatcher.cpp#L2409">O envio de um movimento</Src>
+<Src p="frameworks/base/core/java/android/view/ViewGroup.java#L2816-L2958">A descida pela árvore</Src>
+<Src p="frameworks/base/core/java/android/view/ViewRootImpl.java#L11891">A confirmação</Src>
+</Sources>

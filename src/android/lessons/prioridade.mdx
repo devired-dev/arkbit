@@ -1,0 +1,118 @@
+---
+title: "Quem morre quando falta memória"
+part: 4
+order: 13
+description: "O Android não fecha um aplicativo quando você sai dele. Ele dá uma nota a cada processo e, quando a memória acaba, começa pelos de nota mais alta."
+quiz:
+  question: "Você sai de um aplicativo e ele é encerrado meia hora depois. O `onDestroy` foi chamado?"
+  options:
+    - text: "Provavelmente não. O processo recebe um SIGKILL, que não pode ser tratado."
+      correct: true
+      why: "O kernel encerra o processo na hora. Por isso, dados importantes devem ser salvos antes, até o `onStop`."
+    - text: "Sim, o sistema sempre avisa antes de encerrar."
+      correct: false
+      why: "Avisar exigiria que o aplicativo rodasse mais código, justamente quando falta memória."
+    - text: "Sim, mas só o da última tela aberta."
+      correct: false
+      why: "Nenhuma função do aplicativo roda depois de um SIGKILL."
+---
+
+## Sair não é fechar
+
+Quando você volta para a tela inicial, o processo do aplicativo continua na memória. Se você voltar a ele logo depois, a abertura é quase imediata, porque não é preciso criar nada.
+
+A memória acaba em algum momento, e aí é preciso escolher quem sai. O kernel do Linux tem um mecanismo para isso, mas ele não sabe qual aplicativo está na tela. O Android sabe, e passa essa informação em forma de nota.
+
+## A nota
+
+Cada processo tem um número chamado `oom_score_adj`. Quanto maior, mais cedo ele é encerrado. Estes são os principais valores:
+
+```java android="frameworks/base/services/core/java/com/android/server/am/psc/Constants.java:80,81,0,106,0,116,0,120,0,143,0,151,0,166,0,178" {1,10,12,14}
+public static final int CACHED_APP_MAX_ADJ = 999;
+public static final int CACHED_APP_MIN_ADJ = 900;
+// ...
+public static final int PREVIOUS_APP_ADJ = 700;
+// ...
+public static final int HOME_APP_ADJ = 600;
+// ...
+public static final int SERVICE_ADJ = 500;
+// ...
+public static final int PERCEPTIBLE_APP_ADJ = 200;
+// ...
+public static final int VISIBLE_APP_ADJ = 100;
+// ...
+public static final int FOREGROUND_APP_ADJ = 0;
+// ...
+public static final int SYSTEM_ADJ = -900;
+```
+
+<Diagram id="a-notas">
+A escala das notas. Os processos da direita são os primeiros a sair.
+</Diagram>
+
+A nota é calculada a partir do que o processo está fazendo. Quem tem a tela da frente recebe 0:
+
+```java android="frameworks/base/services/core/java/com/android/server/am/psc/OomAdjusterImpl.java:1301,0,1303" {1,3}
+if (app == topApp && PROCESS_STATE_CUR_TOP == PROCESS_STATE_TOP) {
+    // ...
+    adj = FOREGROUND_APP_ADJ;
+```
+
+Um serviço em primeiro plano, como o de um tocador de música com a notificação aberta, vale 200. Sem tela nem serviço, o processo é considerado *cached*: está na memória só por conveniência. Esses recebem de 900 a 999, e os usados há mais tempo ficam com os números maiores.
+
+A importância também passa de um processo para outro. Se a tela da frente usa um serviço de outro aplicativo, o processo desse serviço sobe de importância junto. Do contrário, o sistema poderia encerrar algo de que a tela atual depende.
+
+## Quem vigia
+
+O `system_server` envia as notas a um processo chamado `lmkd` (*low memory killer daemon*), iniciado pelo `init`. Ele pede ao kernel que o avise quando os processos começarem a perder tempo esperando por memória. Esse aviso se chama PSI (*pressure stall information*):
+
+```cpp android="system/memory/lmkd/lmkd.cpp:223,224,225,226,227" {1}
+static struct psi_threshold psi_thresholds[VMPRESS_LEVEL_COUNT] = {
+    { PSI_SOME, 70 },    /* 70ms out of 1sec for partial stall */
+    { PSI_SOME, 100 },   /* 100ms out of 1sec for partial stall */
+    { PSI_FULL, 70 },    /* 70ms out of 1sec for complete stall */
+};
+```
+
+Cada linha diz quanto tempo de espera, em milissegundos, dentro de uma janela de um segundo, é suficiente para o aviso. Esse método percebe a lentidão em si, em vez de olhar só para a quantidade de memória livre.
+
+Quando decide agir, o `lmkd` percorre as notas da maior para a menor até encontrar alguém:
+
+```cpp android="system/memory/lmkd/lmkd.cpp:2500,0,2503,0,2508,0,2512,2513" {1,5,7}
+for (i = OOM_SCORE_ADJ_MAX; i >= min_score_adj; i--) {
+    // ...
+    if (!choose_heaviest_task && i <= PERCEPTIBLE_APP_ADJ) {
+        // ...
+        choose_heaviest_task = true;
+        // ...
+        procp = choose_heaviest_task ?
+            proc_get_heaviest(i) : proc_adj_tail(i);
+```
+
+Os processos *cached* saem na ordem da lista. Entre os que o usuário percebe, com nota até 200, ele escolhe o que ocupa mais memória, para encerrar o menor número possível.
+
+Encerrar é enviar um SIGKILL. O processo não recebe aviso nem chance de salvar nada.
+
+## Congelar em vez de encerrar
+
+Um processo *cached* não deveria estar trabalhando, mas pode ter uma thread própria que continua a rodar e a gastar bateria. Por isso o Android o congela: ele continua na memória, mas não recebe mais tempo de processador.
+
+```java android="frameworks/base/services/core/java/com/android/server/am/CachedAppOptimizer.java:2945,0,2964" {1,3}
+if (mFreezer.freezeBinder(pid, true, FREEZE_BINDER_TIMEOUT_MS) != 0) {
+// ...
+mFreezer.setProcessFrozen(pid, proc.getCgroupUid(), true);
+```
+
+O Binder é congelado primeiro. Enquanto isso, uma chamada comum a esse processo falha, em vez de ficar esperando para sempre por alguém que não pode responder. Quando você volta ao aplicativo, ele é descongelado e continua de onde parou.
+
+<Note>
+O histórico de encerramentos está disponível para o próprio aplicativo em `ActivityManager.getHistoricalProcessExitReasons`. Lá você descobre se ele saiu por falta de memória, por um erro ou por não responder.
+</Note>
+
+<Sources>
+<Src p="frameworks/base/services/core/java/com/android/server/am/psc/Constants.java#L78-L182">Todas as notas</Src>
+<Src p="frameworks/base/services/core/java/com/android/server/am/psc/OomAdjuster.java#L1627-L1662">A nota a partir das telas</Src>
+<Src p="system/memory/lmkd/lmkd.cpp#L2492-L2545">A escolha da vítima</Src>
+<Src p="system/memory/lmkd/lmkd.cpp#L2919-L2990">Os motivos para encerrar</Src>
+<Src p="kernel/drivers/android/binder.c#L3072-L3083">A chamada a um processo congelado</Src>
+</Sources>

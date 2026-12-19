@@ -1,0 +1,125 @@
+---
+title: "Binder"
+part: 3
+order: 8
+description: "O Binder permite que um processo chame uma função de outro. Esta lição acompanha uma chamada dentro do kernel: a cópia dos dados, a escolha da thread e a espera pela resposta."
+quiz:
+  question: "Como o system_server sabe qual aplicativo fez uma chamada?"
+  options:
+    - text: "O aplicativo manda o nome do pacote dele junto com os argumentos."
+      correct: false
+      why: "Muitas chamadas levam o nome, mas ele foi escrito pelo próprio aplicativo. Sozinho, não prova nada."
+    - text: "O kernel escreve o UID de quem chamou na transação."
+      correct: true
+      why: "O driver lê o UID do processo atual. O aplicativo não tem como mudar esse valor, e por isso o serviço pode confiar nele."
+    - text: "O Zygote informa o system_server sobre cada chamada."
+      correct: false
+      why: "O Zygote só participa da criação do processo. As chamadas não passam por ele."
+---
+
+## Dois processos, duas memórias
+
+Cada processo enxerga apenas a própria memória. Um endereço que aponta para um objeto em um processo não significa nada em outro. Isso protege os aplicativos uns dos outros, mas complica qualquer colaboração.
+
+E a colaboração é constante. Abrir uma tela, mostrar uma notificação ou ler a localização exige pedir a outro processo. Um aplicativo comum faz muitas dessas chamadas só para aparecer na tela.
+
+O Binder é a parte do kernel do Android que faz essa ponte. Do ponto de vista de quem chama, é uma função comum: você passa os argumentos, espera e recebe a resposta.
+
+## Uma transação
+
+Uma chamada pelo Binder se chama transação. O laboratório mostra uma, passo a passo. Um aplicativo chama a função `soma(5)` de um serviço que está em outro processo:
+
+<BinderLab />
+
+Os dois processos falam com o kernel pelo arquivo `/dev/binder`. Uma única operação serve para enviar e receber ao mesmo tempo:
+
+```cpp android="frameworks/native/libs/binder/IPCThreadState.cpp:1264" {1}
+if (ioctl(mProcess->mDriverFD, BINDER_WRITE_READ, &bwr) >= 0)
+```
+
+## Uma cópia em vez de duas
+
+A maneira comum de passar dados entre processos exige duas cópias: do remetente para o kernel e do kernel para o destinatário. O Binder faz com uma.
+
+Quando um processo começa a usar o Binder, ele reserva uma faixa de endereços para receber transações:
+
+```cpp android="frameworks/native/libs/binder/ProcessState.cpp:624,625,626" {2}
+// mmap the binder, providing a chunk of virtual address space to receive transactions.
+mVMStart = mmap(nullptr, BINDER_VM_SIZE, PROT_READ, MAP_PRIVATE | MAP_NORESERVE,
+                opened.get(), 0);
+```
+
+Essa faixa tem 1 MB menos duas páginas, e o processo só pode ler o que está nela. Quem escreve é o kernel. Ao receber uma transação, o driver separa um pedaço dessa faixa no processo de destino e copia os dados direto para lá:
+
+```c android="kernel/drivers/android/binder.c:3612,3613,3614" {1}
+t->buffer = binder_alloc_new_buf(&target_proc->alloc, tr->data_size,
+        tr->offsets_size, extra_buffers_size,
+        !reply && (t->flags & TF_ONE_WAY));
+```
+
+<Diagram id="a-copia">
+O caminho dos dados. O kernel e o processo de destino usam as mesmas páginas físicas, e por isso não é preciso copiar de novo.
+</Diagram>
+
+## Quem está chamando
+
+No começo da transação, o driver anota a identidade de quem chamou:
+
+```c android="kernel/drivers/android/binder.c:3343" {1}
+t->sender_euid = current_euid();
+```
+
+`current_euid()` é o UID do processo que está executando a chamada naquele momento. O valor vem do kernel, e não do aplicativo. No outro lado, o serviço o consulta com `Binder.getCallingUid()`. Toda a verificação de permissões do Android se apoia nesse número.
+
+## Esperar e acordar
+
+Uma chamada comum bloqueia a thread que a fez. O driver guarda a transação em uma pilha, para saber a quem entregar a resposta, e procura uma thread livre no destino:
+
+```c android="kernel/drivers/android/binder.c:3085,3086,0,3092,0,3094,3095,0,3098,3099,0,3120,3121" {2,6,10,13}
+if (!thread && !pending_async)
+        thread = binder_select_thread_ilocked(proc);
+// ...
+if (thread) {
+        // ...
+        binder_enqueue_thread_work_ilocked(thread, &t->work);
+} else if (!pending_async) {
+        // ...
+        if (enqueue_task)
+                binder_enqueue_work_ilocked(&t->work, &proc->todo);
+// ...
+if (!pending_async)
+        binder_wakeup_thread_ilocked(proc, thread, !oneway /* sync */);
+```
+
+Se todas estiverem ocupadas, a transação fica na fila do processo. Se ninguém atender, quem chamou continua parado. É assim que um serviço lento trava a tela de um aplicativo que não tem culpa.
+
+O kernel pede ao processo que crie mais threads quando percebe que não há nenhuma esperando. O limite padrão é de 15 além das que o próprio programa colocou para atender. O `system_server`, que recebe chamadas de todo mundo, aumenta esse limite para 31.
+
+## Como encontrar um serviço
+
+Para chamar alguém, o aplicativo precisa de uma referência. O Binder usa números pequenos, válidos só dentro de cada processo. O aplicativo pode conhecer um serviço pelo número 7, e outro aplicativo pode conhecer o mesmo serviço pelo número 3.
+
+Quando um processo envia um objeto do Binder para outro, o driver troca o endereço do objeto por um desses números:
+
+```c android="kernel/drivers/android/binder.c:2461,2462,0,2465,2466,2467" {2,5}
+if (fp->hdr.type == BINDER_TYPE_BINDER)
+        fp->hdr.type = BINDER_TYPE_HANDLE;
+// ...
+fp->binder = 0;
+fp->handle = rdata.desc;
+fp->cookie = 0;
+```
+
+O número 0 é especial. Ele sempre leva ao `servicemanager`, um processo que funciona como uma lista telefônica: os serviços do sistema se registram com um nome, e os aplicativos perguntam por ele. O `getSystemService` do seu código termina nessa consulta.
+
+<Note>
+O kernel do Android 17 traz duas versões do driver, uma em C e outra em Rust. Elas fazem o mesmo papel. Os trechos desta lição são da versão em C.
+</Note>
+
+<Sources>
+<Src p="kernel/drivers/android/binder.c#L3276">binder_transaction, a função que faz quase tudo</Src>
+<Src p="kernel/drivers/android/binder.c#L3049-L3147">A escolha da thread de destino</Src>
+<Src p="kernel/drivers/android/binder.c#L2426-L2477">A troca do objeto por um número</Src>
+<Src p="frameworks/native/libs/binder/ProcessState.cpp#L48-L49">O tamanho da faixa e o limite de threads</Src>
+<Src p="frameworks/base/services/java/com/android/server/SystemServer.java#L518">O limite do system_server</Src>
+</Sources>

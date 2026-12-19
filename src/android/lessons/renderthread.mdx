@@ -1,0 +1,87 @@
+---
+title: "RenderThread"
+part: 6
+order: 21
+description: "A thread principal só grava os comandos de desenho. Quem os transforma em trabalho para a placa gráfica é outra thread, e esta lição mostra como as duas se coordenam."
+quiz:
+  question: "Por que uma animação pode continuar fluida com a thread principal ocupada?"
+  options:
+    - text: "Porque a RenderThread interrompe a thread principal."
+      correct: false
+      why: "As duas rodam de forma independente. Uma não interrompe a outra."
+    - text: "Porque certas animações rodam inteiras na RenderThread, mudando só propriedades do RenderNode."
+      correct: true
+      why: "É o caso do efeito de ondulação dos botões. A RenderThread já tem os comandos e não precisa da thread principal para mudar posição ou transparência."
+    - text: "Porque o SurfaceFlinger calcula os quadros que faltam."
+      correct: false
+      why: "O SurfaceFlinger só mostra o que recebe. Sem quadro novo, ele repete o último."
+---
+
+## Duas threads, um quadro
+
+Na lição anterior, cada elemento gravou uma lista de comandos. Falta traduzir essas listas para a placa gráfica (GPU), o que pode levar vários milissegundos. Se a thread principal fizesse isso, ela não poderia tratar toques nesse tempo.
+
+Por isso existe a RenderThread, uma por processo. A thread principal entrega o trabalho no fim do percurso da árvore:
+
+```java android="frameworks/base/core/java/android/view/ThreadedRenderer.java:839" {1}
+int syncResult = syncAndDrawFrame(frameInfo);
+```
+
+<Diagram id="a-render">
+A divisão do trabalho em dois quadros seguidos. As barras sem nome são a sincronização, quando a thread principal espera. A duração é ilustrativa.
+</Diagram>
+
+## A sincronização
+
+A thread principal espera por um momento curto. Nele, a RenderThread copia o que mudou: as listas novas e as propriedades. Depois disso, a thread principal é liberada:
+
+```cpp android="frameworks/base/libs/hwui/renderthread/DrawFrameTask.cpp:106,0,125,126,127,0,140,141" {1,4,8}
+    canUnblockUiThread = syncFrameState(info);
+// ...
+if (canUnblockUiThread) {
+    unblockUiThread();
+}
+// ...
+if (CC_LIKELY(canDrawThisFrame)) {
+    context->draw(solelyTextureViewUpdates);
+```
+
+A partir daí, as duas trabalham ao mesmo tempo. A RenderThread desenha o quadro atual, e a thread principal já pode tratar o próximo toque.
+
+A cópia é o que torna isso seguro. Se a RenderThread lesse a árvore diretamente, ela poderia ver um botão pela metade de uma mudança.
+
+## De comandos para pixels
+
+Quem traduz os comandos é o Skia, a biblioteca de desenho que também é usada pelo Chrome. Ele agrupa comandos parecidos e os envia à GPU por Vulkan ou OpenGL.
+
+A GPU roda programas pequenos chamados shaders. Eles precisam ser compilados na primeira vez em que são usados, o que pode atrasar um quadro. O Android guarda os resultados em disco para as aberturas seguintes.
+
+## Pegar um buffer e devolver
+
+Os pixels vão para um buffer, uma área de memória do tamanho da janela. O desenho de um quadro segue três etapas:
+
+```cpp android="frameworks/base/libs/hwui/renderthread/CanvasContext.cpp:764,0,819" {1,3}
+Frame frame = getFrame();
+// ...
+bool didSwap = mRenderPipeline->swapBuffers(frame, drawResult, windowDirty, mCurrentFrameInfo,
+```
+
+Primeiro ele pega um buffer livre, depois desenha nele e por fim o entrega. O `swapBuffers` não troca nada na tela. Ele coloca o buffer em uma fila, e o destino dessa fila é o assunto da próxima lição.
+
+## Cercas
+
+A CPU não espera a GPU terminar. Ela envia os comandos, recebe um objeto chamado fence (cerca) e segue em frente. A cerca abre quando a GPU termina.
+
+O buffer viaja junto com a cerca. Quem o recebe pode se preparar, mas só lê os pixels quando a cerca abrir. Assim, ninguém fica parado esperando por alguém que está em outro processador.
+
+## Onde o tempo vai embora
+
+Essa divisão ajuda a entender um quadro perdido. Se a demora está na thread principal, o problema costuma ser código seu, medição demais ou uma lista que cria muitos elementos. Se está na RenderThread, costuma ser desenho pesado: sombras, desfoques, imagens enormes ou muitas camadas sobrepostas.
+
+As ferramentas de rastreamento, como o Perfetto, mostram uma linha para cada thread, e dá para ver de que lado ficou a demora.
+
+<Sources>
+<Src p="frameworks/base/libs/hwui/renderthread/DrawFrameTask.cpp#L89-L167">O quadro visto pela RenderThread</Src>
+<Src p="frameworks/base/libs/hwui/renderthread/CanvasContext.cpp#L704-L965">Pegar, desenhar e entregar</Src>
+<Src p="frameworks/base/core/java/android/view/ThreadedRenderer.java#L818-L850">A entrega do trabalho</Src>
+</Sources>

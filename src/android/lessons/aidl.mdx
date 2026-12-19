@@ -1,0 +1,137 @@
+---
+title: "AIDL, Parcel e os limites"
+part: 3
+order: 9
+description: "Ninguém escreve chamadas do Binder à mão. O AIDL gera o código a partir de uma interface, e nesta lição lemos o que ele gera e vemos quando uma chamada falha."
+quiz:
+  question: "Um aplicativo passa uma foto de 3 MB como extra de um Intent. O que acontece?"
+  options:
+    - text: "Nada de errado, porque o Binder divide a foto em várias transações."
+      correct: false
+      why: "O Binder não divide nada. Cada transação precisa caber inteira na faixa de memória do destino."
+    - text: "A chamada falha com um erro que diz que a transação é grande demais."
+      correct: true
+      why: "A exceção é a TransactionTooLargeException. A faixa de recepção tem cerca de 1 MB e é dividida entre todas as transações em andamento no processo. O certo é passar um endereço, e não a foto."
+    - text: "A foto chega cortada em 1 MB."
+      correct: false
+      why: "O driver recusa a transação inteira. Ele nunca entrega só uma parte."
+---
+
+## Descrever a interface
+
+O AIDL (*Android Interface Definition Language*) é uma linguagem pequena para dizer quais funções um serviço oferece. Este é o nosso exemplo:
+
+```java
+interface IContador {
+    int soma(int quanto);
+    oneway void zera();
+}
+```
+
+A partir desse arquivo, uma ferramenta gera duas classes. O Proxy fica do lado de quem chama, e o Stub fica do lado do serviço. Os dois precisam concordar sobre a ordem dos dados, e é por isso que o código é gerado.
+
+## O lado de quem chama
+
+Este é o código gerado para a função `soma`, sem a limpeza do final:
+
+```java {4,5,7}
+_data.writeInterfaceToken(DESCRIPTOR);
+_data.writeInt(quanto);
+boolean _status =
+    mRemote.transact(Stub.TRANSACTION_soma, _data, _reply, 0);
+_reply.readException();
+
+_result = _reply.readInt();
+```
+
+`_data` e `_reply` são objetos da classe `Parcel`. Um Parcel é uma sequência de bytes com métodos para escrever e ler valores em ordem. Ele não guarda nomes nem tipos: se um lado escreve um inteiro e depois um texto, o outro precisa ler um inteiro e depois um texto.
+
+Cada função recebe um número, que aqui é `TRANSACTION_soma`. O nome da função não viaja pelo Binder.
+
+## O lado do serviço
+
+Do outro lado, o Stub olha o número, lê os argumentos e chama a função que você escreveu:
+
+```java {1,4,5,7}
+switch (code) {
+  case TRANSACTION_soma: {
+    int _arg0;
+    _arg0 = data.readInt();
+    int _result = this.soma(_arg0);
+    reply.writeNoException();
+    reply.writeInt(_result);
+    break;
+  }
+  // ...
+}
+```
+
+Antes da resposta vai um código que diz se houve exceção. Se a sua função lançar uma `SecurityException`, por exemplo, ela é escrita na resposta, e o `readException` a lança de novo no processo de quem chamou.
+
+<Diagram id="a-aidl">
+O caminho de `soma(5)`. As partes geradas pelo AIDL ficam entre o seu código e o Binder.
+</Diagram>
+
+Se os dois lados estiverem no mesmo processo, nada disso acontece. O método `asInterface` percebe a situação e devolve o próprio objeto, e a chamada vira uma chamada comum.
+
+## Em qual thread
+
+A função do serviço roda em uma das threads que o Binder mantém no processo, e nunca na thread principal. Duas chamadas podem chegar ao mesmo tempo, em threads diferentes. Quem escreve um serviço precisa proteger os dados compartilhados.
+
+## Chamadas sem resposta
+
+A palavra `oneway` muda a chamada: quem envia não espera. O código gerado para `zera` passa a opção `FLAG_ONEWAY` e nem cria um Parcel para a resposta.
+
+O driver garante a ordem. As chamadas `oneway` para um mesmo objeto são entregues uma de cada vez:
+
+```c android="kernel/drivers/android/binder.c:3063,0,3065,3066,3067,3068" {3,4}
+if (oneway) {
+        // ...
+        if (node->has_async_transaction)
+                pending_async = true;
+        else
+                node->has_async_transaction = true;
+```
+
+Se já existe uma em andamento, a próxima fica em uma fila do próprio objeto. Por isso o `system_server` usa `oneway` em quase tudo o que manda para os aplicativos. Ele não pode ficar parado esperando um aplicativo travado.
+
+## O limite de tamanho
+
+A faixa de memória que recebe as transações tem cerca de 1 MB para o processo inteiro. As chamadas `oneway`, somadas, só podem usar metade:
+
+```c android="kernel/drivers/android/binder_alloc.c:955" {1}
+alloc->free_async_space = alloc->buffer_size / 2;
+```
+
+Quando não cabe, o driver recusa a transação. Em Java, o erro depende do tamanho do que você estava enviando:
+
+```cpp android="frameworks/base/core/jni/android_util_Binder.cpp:1181,1182,1183,0,1185,0,1190,1191,1192" {1,3,8}
+if (canThrowRemoteException && parcelSize > 200*1024) {
+    // bona fide large payload
+    exceptionToThrow = "android/os/TransactionTooLargeException";
+  // ...
+} else {
+    // ...
+    exceptionToThrow = (canThrowRemoteException)
+            ? "android/os/DeadObjectException"
+            : "java/lang/RuntimeException";
+```
+
+Repare que é um palpite. O driver só diz que falhou. Se os dados passam de 200 KB, o Android supõe que o tamanho foi o problema. Se são menores, supõe que o outro processo morreu.
+
+<Note>
+Uma transação pequena também pode falhar por falta de espaço, se outras estiverem ocupando a faixa naquele momento. Para dados grandes, envie um descritor de arquivo ou uma URI. O driver sabe passar um descritor de um processo para outro sem copiar o conteúdo.
+</Note>
+
+## Quando o outro lado morre
+
+Um processo pode ser encerrado a qualquer momento. Se isso acontece durante a chamada, quem esperava recebe uma `DeadObjectException`. Quem guarda uma referência por muito tempo pode pedir um aviso com `linkToDeath`.
+
+O `system_server` usa esse aviso o tempo todo. É assim que ele descobre que um aplicativo acabou e limpa tudo o que tinha guardado sobre ele, como as janelas e os pedidos para manter o celular acordado.
+
+<Sources>
+<Src p="kernel/drivers/android/binder_alloc.c#L520-L624">A reserva de espaço no processo de destino</Src>
+<Src p="frameworks/base/core/jni/android_util_Binder.cpp#L1096">A tradução dos erros para exceções</Src>
+<Src p="frameworks/base/core/java/android/os/BinderProxy.java#L634">O transact do lado de quem chama</Src>
+<Src p="frameworks/native/libs/binder/IPCThreadState.cpp#L821-L851">O laço das threads do Binder</Src>
+</Sources>
