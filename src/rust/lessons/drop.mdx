@@ -1,20 +1,20 @@
 ---
-title: "Quem chama o drop"
-part: 3
-order: 8
-description: "Às vezes nem o compilador sabe se a variável ainda tem valor. Aí ele deixa um bit para decidir na hora."
+title: "Onde entram os drops"
+part: 4
+order: 19
+description: "Você não escreve o código que libera a memória. O rustc escolhe os pontos da função em que cada variável é destruída e, quando não tem certeza, acrescenta uma variável para decidir durante a execução."
 quiz:
   question: "`a` é movido dentro de um `if`. O que o rustc faz no fim da função?"
   options:
-    - text: "Chama o drop de `a` sempre, por segurança."
+    - text: "Destrói `a` sempre, por segurança."
       correct: false
-      why: "Se o `if` rodou, `a` já tem outro dono. Seria liberar duas vezes."
-    - text: "Testa uma flag, que foi apagada no ponto do move."
+      why: "Se o `if` rodou, `a` já tem outro dono. O valor seria destruído duas vezes."
+    - text: "Testa uma variável que indica se `a` ainda está lá."
       correct: true
-      why: "A flag é um `bool` comum da função. Ela nasce verdadeira junto com `a` e vira falsa quando ele é movido."
+      why: "É um `bool` criado pelo compilador. Ele fica verdadeiro quando `a` é criado e falso quando é movido."
     - text: "Recusa o programa."
       correct: false
-      why: "Só recusaria se você usasse `a` depois do `if`. Destruir, ele resolve sozinho."
+      why: "Ele só recusaria se você usasse `a` depois do `if`."
 ---
 
 ## Uma chamada que não está no seu código
@@ -28,7 +28,7 @@ fn f(da: bool) {
 }
 ```
 
-`Ruido` imprime o nome quando é destruído. Com `f(true)` e depois `f(false)`:
+`Ruido` imprime o próprio nome quando é destruído. Chamei `f(true)` e depois `f(false)`:
 
 ```text
 solta a
@@ -40,11 +40,13 @@ solta b
 solta a
 ```
 
-No segundo caso os dois morrem na chave final, na ordem inversa da criação. No primeiro, `a` foi entregue a `engole` e morreu lá dentro. O mesmo `}` precisou se comportar de dois jeitos.
+Na segunda chamada, os dois são destruídos na chave final, na ordem inversa da criação. Na primeira, `a` foi entregue à função `engole` e destruído lá. O fim de `f` precisa saber qual dos dois casos aconteceu.
 
-## Primeiro põe, depois confere
+## Primeiro colocar, depois conferir
 
-Ao construir a MIR, o rustc não tenta ser esperto: põe um `Drop` para cada variável no fim do escopo, inclusive para as que podem já ter sido movidas. O passe `ElaborateDrops` vem depois e acerta as contas. Ele roda duas análises pelo grafo, uma respondendo "em que pontos isto pode estar inicializado" e a outra "em que pontos pode não estar":
+Ao montar a MIR, o rustc coloca um `Drop` para cada variável no fim do escopo, mesmo para as que podem ter sido movidas. Depois do borrow checker, o passe `ElaborateDrops` revisa todos eles.
+
+Para isso, ele calcula duas informações para cada ponto da função. Uma diz quais variáveis **podem** ter um valor ali. A outra diz quais **podem não** ter:
 
 ```rust rust="compiler/rustc_mir_transform/src/elaborate_drops.rs:64,65,66,67,68,0,71,72,73,74,75" {1,7}
 let mut inits = MaybeInitializedPlaces::new(tcx, body, &env.move_data)
@@ -60,7 +62,7 @@ let uninits = MaybeUninitializedPlaces::new(tcx, body, &env.move_data)
     .into_results_cursor(body);
 ```
 
-Cruzando as duas respostas, cada `Drop` cai em um de quatro casos:
+Combinando as duas, cada `Drop` é classificado:
 
 ```rust rust="compiler/rustc_mir_transform/src/elaborate_drops.rs:184,185,186,187,188,189" {2,3,4,5}
 match (maybe_init, maybe_uninit, multipart) {
@@ -73,17 +75,17 @@ match (maybe_init, maybe_uninit, multipart) {
 
 <Terms>
 <Term name="Dead">Com certeza já foi movido. O drop é apagado.</Term>
-<Term name="Static">Com certeza está lá. Vira uma chamada direta.</Term>
-<Term name="Conditional">Depende do caminho. Precisa de uma flag.</Term>
-<Term name="Open">Só parte dele foi movida, como um campo de uma struct. Cada campo é tratado por conta própria.</Term>
+<Term name="Static">Com certeza ainda está lá. O drop vira uma chamada comum.</Term>
+<Term name="Conditional">Depende do caminho que o programa seguiu. É preciso testar durante a execução.</Term>
+<Term name="Open">Só uma parte foi movida, como um campo de uma struct. Cada campo é analisado separadamente.</Term>
 </Terms>
 
-## O bit
+## A flag de drop
 
-Em `f`, a variável `a` é o terceiro caso. O rustc cria um `bool` a mais na função. Na MIR final ele se chama `_8`:
+Em `f`, a variável `a` é do tipo `Conditional`. O rustc cria um `bool` para ela, chamado de *drop flag*. Na MIR final dessa função ele é o `_8`:
 
 <Diagram id="rs-drop">
-A flag `_8` liga quando `a` nasce e desliga quando `a` é movido. No fim, ela escolhe o caminho.
+A flag `_8` fica verdadeira quando `a` é criado e falsa quando é movido. No fim, ela decide o caminho.
 </Diagram>
 
 ```rust
@@ -97,7 +99,7 @@ bb5: {
 }
 ```
 
-A conta é escrita em três lugares: no início da função todas as flags são zeradas, cada inicialização liga a sua e cada move desliga.
+Todas as flags começam falsas, no início da função:
 
 ```rust rust="compiler/rustc_mir_transform/src/elaborate_drops.rs:426,427,428,429,430,431,432,433" {5}
 fn drop_flags_on_init(&mut self) {
@@ -110,7 +112,7 @@ fn drop_flags_on_init(&mut self) {
 }
 ```
 
-Sendo um `bool` local, o LLVM costuma sumir com ele quando consegue separar os caminhos. O custo real de uma flag de drop, na maior parte das vezes, é nenhum.
+Depois, o rustc acrescenta uma atribuição em cada ponto em que a variável recebe um valor e outra em cada ponto em que ela é movida. Como a flag é uma variável local comum, o LLVM muitas vezes consegue eliminá-la.
 
 <Sources>
 <Src p="compiler/rustc_mir_transform/src/elaborate_drops.rs#L49-L95">O passe ElaborateDrops</Src>
@@ -118,18 +120,46 @@ Sendo um `bool` local, o LLVM costuma sumir com ele quando consegue separar os c
 <Src p="compiler/rustc_mir_transform/src/elaborate_drop.rs#L745-L768">O que cada caso vira</Src>
 </Sources>
 
-## E se der panic
+## Funções geradas pelo compilador
 
-Repare no `unwind: bb7` da chamada a `engole`. Todo ponto que pode entrar em panic tem uma segunda saída, que leva a uma cópia da limpeza. Nela `b` e, talvez, `a` são destruídos antes de o panic continuar subindo. São esses blocos que fazem um arquivo ser fechado mesmo quando o programa está caindo. Com `panic = "abort"` no `Cargo.toml` eles deixam de existir, e o binário encolhe.
+Falta saber o que é executado em um drop. Um tipo pode ter um `impl Drop`, e os campos dele também. O rustc cria uma função para cada tipo, a *drop glue*, que chama tudo na ordem certa. Para esta struct:
 
-E a função `drop` da biblioteca, a que você chama para soltar um lock mais cedo? Ela está aqui, inteira:
+```rust
+pub struct Par { n: u32, a: Ruido, b: Box<u64> }
+```
 
-```rust rust="library/core/src/mem/mod.rs:1047,1048,1049,1050,1051" {1}
-pub const fn drop<T>(_x: T)
-where
-    T: [const] Destruct,
-{
+a MIR da função gerada é esta:
+
+```rust
+fn std::ptr::drop_glue(_1: &mut Par) -> () {
+    let mut _0: ();
+
+    bb0: {
+        drop(((*_1).1: Ruido)) -> [return: bb4, unwind: bb3];
+    }
+    bb1: {
+        return;
+    }
+    bb2 (cleanup): {
+        resume;
+    }
+    bb3 (cleanup): {
+        drop(((*_1).2: std::boxed::Box<u64>)) -> [return: bb2, unwind terminate(cleanup)];
+    }
+    bb4: {
+        drop(((*_1).2: std::boxed::Box<u64>)) -> [return: bb1, unwind continue];
+    }
 }
 ```
 
-Corpo vazio. Ela recebe o valor por move, vira dona dele e termina. O resto é o mecanismo que você acabou de ver.
+`n` não aparece, porque um `u32` não precisa de nada. `a` é destruído antes de `b`, na ordem em que os campos foram declarados.
+
+## E se der panic
+
+O bloco `bb3` acima só roda se a destruição de `a` entrar em panic. Nesse caso `b` ainda é destruído antes de o panic continuar.
+
+O mesmo acontece nas funções comuns. Toda chamada que pode entrar em panic tem um segundo destino, marcado com `unwind`, que leva a blocos de limpeza. É por causa deles que um arquivo é fechado mesmo quando a thread termina com erro. Com `panic = "abort"`, o programa termina na hora e o rustc não precisa gerar esses blocos.
+
+<Sources>
+<Src p="compiler/rustc_mir_transform/src/shim.rs#L259-L370">build_drop_shim</Src>
+</Sources>

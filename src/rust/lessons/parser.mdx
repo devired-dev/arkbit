@@ -1,0 +1,146 @@
+---
+title: "Dos tokens à árvore"
+part: 1
+order: 4
+description: "O parser descobre a estrutura do programa: o que é função, o que é laço e qual conta vem primeiro. Quando encontra um erro, ele tenta adivinhar o que você quis dizer e continua."
+quiz:
+  question: "Você esqueceu um `;` na linha 2 e também errou um tipo na linha 5. O que o rustc mostra?"
+  options:
+    - text: "Só o primeiro erro, porque o parser não consegue continuar."
+      correct: false
+      why: "Nesse caso ele consegue. Ele avisa, age como se o `;` estivesse ali e segue."
+    - text: "Os dois erros."
+      correct: true
+      why: "A árvore fica completa depois do conserto, e por isso as etapas seguintes também rodam."
+    - text: "Só o erro de tipo, porque ele é mais grave."
+      correct: false
+      why: "Não há ordem de gravidade entre erros. Eles saem na ordem das etapas, e o do parser vem primeiro."
+---
+
+## Uma função para cada regra
+
+O parser recebe a lista de tokens e devolve a **AST**, a árvore que representa a estrutura do programa. O do rustc é escrito à mão, com uma função para cada construção da linguagem. A que lê uma instrução chama a que lê uma expressão, que pode chamar a que lê um bloco, e assim por diante. Essa técnica se chama *descida recursiva*.
+
+Cada nó de expressão da árvore tem o mesmo formato:
+
+```rust rust="compiler/rustc_ast/src/ast.rs:1400,1401,1402,1403,1404,1405,1406" {3,4}
+pub struct Expr {
+    pub id: NodeId,
+    pub kind: ExprKind,
+    pub span: Span,
+    pub attrs: AttrVec,
+    pub tokens: Option<LazyAttrTokenStream>,
+}
+```
+
+O `kind` diz qual é a expressão, entre elas `Binary`, `Call` e `ForLoop`. O `span` diz de que lugar do arquivo ela saiu. Todas as mensagens de erro do rustc que sublinham um pedaço do seu código dependem desse campo.
+
+O comando `rustc -Zunpretty=ast-tree` imprime a árvore. Para as 9 linhas do nosso programa, são 515 linhas de saída.
+
+## Quem vem primeiro na conta
+
+Em `a + b * c - 1`, a multiplicação precisa ser feita antes. Na árvore, isso quer dizer que ela fica mais funda:
+
+<Diagram id="rs-arvore">
+A árvore de `a + b * c - 1`, copiada da saída de `-Zunpretty=ast-tree`. O que está mais embaixo é calculado primeiro.
+</Diagram>
+
+O parser consegue isso com uma técnica conhecida como *precedence climbing*. Cada operador tem uma precedência. A função lê o lado esquerdo e entra em um laço, que só aceita operadores com precedência maior do que a mínima recebida:
+
+```rust rust="compiler/rustc_parse/src/parser/expr.rs:157,0,164,165,166,167,168,169,170,171,0,191,192,193,194" {3,5,14}
+while let Some(op) = self.check_assoc_op() {
+    // ...
+    let prec = op.node.precedence();
+    if match min_prec {
+        Bound::Included(min_prec) => prec < min_prec,
+        Bound::Excluded(min_prec) => prec <= min_prec,
+        Bound::Unbounded => false,
+    } {
+        break;
+    }
+    // ...
+    let min_prec = match op.node.fixity() {
+        Fixity::Right => Bound::Included(prec),
+        Fixity::Left | Fixity::None => Bound::Excluded(prec),
+    };
+```
+
+Para ler o lado direito de um operador, ela chama a si mesma com uma exigência maior. Acompanhe com `a + b * c - 1`:
+
+1. Lê `a` e encontra `+`. Pede o lado direito, aceitando apenas operadores mais fortes que `+`.
+2. A segunda chamada lê `b` e encontra `*`, que é mais forte. Lê `c` e monta `b * c`.
+3. Ela encontra `-`, que tem a mesma precedência do `+`, e por isso para e devolve `b * c`.
+4. A primeira chamada monta `a + (b * c)`, vê o `-` e continua dali.
+
+O `Excluded` do trecho acima é o que faz `a - b - c` virar `(a - b) - c`. Para a atribuição, que agrupa pela direita, a precedência igual é aceita.
+
+<Sources>
+<Src p="compiler/rustc_parse/src/parser/expr.rs#L145-L227">parse_expr_assoc_rest</Src>
+<Src p="compiler/rustc_ast/src/util/parser.rs#L76-L84">A precedência dos operadores</Src>
+<Src p="compiler/rustc_ast/src/ast.rs#L1749-L1931">ExprKind, todas as expressões</Src>
+</Sources>
+
+## Continuar depois de um erro
+
+Este programa tem dois erros:
+
+```rust
+fn main() {
+    let x = 32
+    let y = 42;
+    println!("{}", x + y);
+    let z: bool = x;
+}
+```
+
+```text
+error: expected `;`, found keyword `let`
+ --> p1.rs:2:15
+  |
+2 |     let x = 32
+  |               ^ help: add `;` here
+
+error[E0308]: mismatched types
+ --> p1.rs:5:19
+  |
+5 |     let z: bool = x;
+  |            ----   ^ expected `bool`, found integer
+```
+
+O segundo erro é de tipo, e só poderia ser encontrado várias etapas depois. Ele apareceu porque o parser não desistiu no primeiro. O trecho que trata do ponto e vírgula reconhece que a próxima palavra começa uma instrução nova, avisa e segue como se ele existisse:
+
+```rust rust="compiler/rustc_parse/src/parser/diagnostics.rs:437,438,439,440,441,442,443,444" {2,6,8}
+let span = self.prev_token.span.shrink_to_hi();
+let guar = self.dcx().emit_err(ExpectedSemi {
+    span,
+    token: self.token,
+    unexpected_token_label: Some(self.token.span),
+    sugg: ExpectedSemiSugg::AddSemi(span, Applicability::MachineApplicable),
+});
+return Ok(guar);
+```
+
+Boa parte do parser é dedicada a isso. Ele conhece erros comuns de quem vem de outras linguagens, como `===`, `<>` e `x++`, e tem uma mensagem para cada um. Outro caso frequente é esquecer o `::` antes dos genéricos:
+
+```text
+error: comparison operators cannot be chained
+ --> p2.rs:2:27
+  |
+2 |     let v = (0..3).collect<Vec<i32>>();
+  |                           ^   ^
+help: use `::<...>` instead of `<...>` to specify lifetime, type, or const arguments
+  |
+2 |     let v = (0..3).collect::<Vec<i32>>();
+  |                           ++
+```
+
+Sem o `::`, a linha parece uma comparação, `collect < Vec < ...`. Para dar a sugestão, o parser guarda a posição atual, tenta ler o trecho como uma lista de genéricos e, se a leitura funcionar, sabe o que você quis dizer. Se não funcionar, ele volta à posição guardada.
+
+## Onde não dá para continuar
+
+Quando o parser não consegue consertar uma expressão, ele coloca no lugar dela um nó especial, `ExprKind::Err`. As etapas seguintes ignoram esse nó sem reclamar, para que um erro de sintaxe não provoque uma fila de erros de tipo que não existem.
+
+<Sources>
+<Src p="compiler/rustc_parse/src/parser/diagnostics.rs#L346-L649">expected_one_of_not_found</Src>
+<Src p="compiler/rustc_parse/src/parser/stmt.rs#L965-L1167">parse_full_stmt</Src>
+</Sources>

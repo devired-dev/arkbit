@@ -1,0 +1,161 @@
+---
+title: "Otimizar antes do LLVM"
+part: 4
+order: 22
+description: "O rustc também otimiza, antes de passar o programa para o LLVM. Compare a MIR de uma função antes e depois e veja como ele encontra contas repetidas e substitui chamadas pelo corpo da função."
+quiz:
+  question: "Por que otimizar uma função genérica na MIR, se o LLVM vai otimizar depois?"
+  options:
+    - text: "Porque o LLVM não consegue eliminar contas repetidas."
+      correct: false
+      why: "Consegue, e muito bem. A vantagem está em quantas vezes o trabalho é feito."
+    - text: "Porque a MIR é uma só, e o LLVM recebe uma cópia para cada tipo."
+      correct: true
+      why: "Melhorar a MIR uma vez deixa todas as cópias menores, e o LLVM tem menos a fazer em cada uma."
+    - text: "Porque o LLVM só roda com `--release`."
+      correct: false
+      why: "Ele roda sempre, pois é quem gera o código de máquina. Sem `--release` ele só otimiza pouco."
+---
+
+## Antes e depois
+
+```rust
+#[inline] fn dobro(x: i32) -> i32 { x * 2 }
+
+pub fn conta(a: i32, b: i32) -> i32 {
+    let p = a * b + 1;
+    let q = a * b + 2;
+    let k = dobro(3);
+    p + q + k
+}
+```
+
+Sem otimização, a MIR de `conta` tem oito blocos. Há duas multiplicações `a * b` iguais, uma chamada a `dobro` e uma verificação de estouro para cada conta. Com `-O`, sobra um bloco. Tirei da saída as linhas que marcam o começo e o fim das variáveis:
+
+```rust
+bb0: {
+    _4 = Mul(copy _1, copy _2);
+    _3 = Add(copy _4, const 1_i32);
+    _5 = Add(copy _4, const 2_i32);
+    _6 = Add(copy _3, copy _5);
+    _0 = Add(move _6, const 6_i32);
+    return;
+}
+```
+
+A multiplicação é feita uma vez, a chamada sumiu e `dobro(3)` virou `6`. O LLVM ainda não participou. As verificações de estouro saíram por outro motivo, que é o padrão de não testar estouro em código otimizado.
+
+## Contas repetidas
+
+O passe que eliminou a segunda multiplicação se chama **GVN** (*global value numbering*). Ele dá um número para cada valor calculado. Se dois cálculos têm a mesma operação e os mesmos operandos, recebem o mesmo número:
+
+<Diagram id="rs-gvn">
+As duas multiplicações têm os mesmos operandos, então são o mesmo valor. A segunda reutiliza a variável da primeira.
+</Diagram>
+
+A implementação usa uma tabela de hash, parecida com a que o compilador usa para os tipos:
+
+```rust rust="compiler/rustc_mir_transform/src/gvn.rs:352,353,354,355,356,357,358,359,0,364,365,366" {3,4,8}
+match self.indices.entry(hash, eq, hasher) {
+    Entry::Occupied(entry) => {
+        let index = *entry.get();
+        (index, false)
+    }
+    Entry::Vacant(entry) => {
+        let index = self.hashes.push(hash);
+        entry.insert(index);
+        // ...
+        (index, true)
+    }
+}
+```
+
+O GVN também calcula contas entre constantes, e foi assim que `3 * 2` virou `6`. Para isso ele usa o interpretador da lição anterior.
+
+<Sources>
+<Src p="compiler/rustc_mir_transform/src/gvn.rs#L136-L188">O passe GVN</Src>
+<Src p="compiler/rustc_mir_transform/src/gvn.rs#L336-L367">insert, a tabela de valores</Src>
+</Sources>
+
+## Copiar o corpo da função
+
+Antes do GVN, o passe `Inline` trocou a chamada a `dobro` pelo corpo dela. Isso elimina a chamada e, principalmente, deixa os outros passes verem as duas funções juntas. Sem o inline, ninguém saberia que `x` vale 3.
+
+Copiar tudo faria o programa crescer demais, então há um limite. O rustc soma um custo para cada instrução da função chamada:
+
+```rust rust="compiler/rustc_mir_transform/src/cost_checker.rs:6,7,8,9,10" {1,2}
+const INSTR_COST: usize = 5;
+const CALL_PENALTY: usize = 25;
+const LANDINGPAD_PENALTY: usize = 50;
+const RESUME_PENALTY: usize = 45;
+const LARGE_SWITCH_PENALTY: usize = 20;
+```
+
+e compara com um valor máximo:
+
+```rust rust="compiler/rustc_mir_transform/src/inline.rs:371,372,373,374,375,0,380,381,382" {2,4,7,8}
+} else if tcx.cross_crate_inlinable(callsite.callee.def_id()) {
+    tcx.sess.opts.unstable_opts.inline_mir_hint_threshold.unwrap_or(100)
+} else {
+    tcx.sess.opts.unstable_opts.inline_mir_threshold.unwrap_or(50)
+};
+// ...
+if callee_body.basic_blocks.len() <= 3 {
+    threshold += threshold / 4;
+}
+```
+
+O limite comum é 50. Ele sobe para 100 em funções que podem ser copiadas para outros crates, como as marcadas com `#[inline]`. Funções com até três blocos ganham 25% a mais.
+
+Se a cópia não for possível, a função devolve um texto com o motivo, que aparece nos logs do compilador:
+
+```rust rust="compiler/rustc_mir_transform/src/inline.rs:516,517,518,519,520,521,522,523,524,525" {2,6}
+match try_inlining(inliner, caller_body, &callsite) {
+    Err(reason) => {
+        debug!("not-inlined {} [{}]", callsite.callee, reason);
+        inliner.on_inline_failure(&callsite, reason);
+    }
+    Ok(new_blocks) => {
+        debug!("inlined {}", callsite.callee);
+        inliner.on_inline_success(&callsite, caller_body, new_blocks);
+    }
+}
+```
+
+<Sources>
+<Src p="compiler/rustc_mir_transform/src/inline.rs#L601-L699">try_inlining</Src>
+<Src p="compiler/rustc_mir_transform/src/inline.rs#L855-L1030">inline_call, que copia os blocos</Src>
+</Sources>
+
+## A ordem importa
+
+Os passes rodam em uma lista fixa. Estes são alguns dela:
+
+```rust rust="compiler/rustc_mir_transform/src/lib.rs:705,0,712,0,719,720,0,741,0,744,0,753,0,761" {3,8,10}
+&lower_slice_len::LowerSliceLenCalls,
+// ...
+&inline::Inline,
+// ...
+&remove_zsts::RemoveZsts,
+&remove_unneeded_drops::RemoveUnneededDrops,
+// ...
+&sroa::ScalarReplacementOfAggregates,
+// ...
+&gvn::GVN,
+// ...
+&jump_threading::JumpThreading,
+// ...
+&copy_prop::CopyProp,
+```
+
+O inline vem cedo porque cria oportunidades para os outros. Depois dele há muita cópia de variável e código que nunca roda, e os passes seguintes fazem a limpeza. Alguns aparecem duas vezes, já que um passe pode criar trabalho para outro que já tinha rodado.
+
+## Melhorar uma vez
+
+A maior vantagem está nas funções genéricas. A MIR de uma função genérica é uma só. O LLVM, mais adiante, recebe uma cópia para cada tipo usado. Um bloco removido aqui deixa de ser traduzido e otimizado em todas elas.
+
+Nem sempre a MIR fica menor. A de `soma`, a função do nosso programa, tem 109 linhas sem otimização e 294 com `-O`, porque o rustc copiou para dentro dela o código do iterador. Esse código todo será simplificado pelo LLVM, que agora consegue enxergar o laço completo.
+
+<Sources>
+<Src p="compiler/rustc_mir_transform/src/lib.rs#L687-L774">run_optimization_passes, a lista completa</Src>
+</Sources>

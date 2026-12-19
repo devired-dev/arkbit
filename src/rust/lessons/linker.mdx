@@ -1,0 +1,105 @@
+---
+title: "Juntar tudo em um executável"
+part: 5
+order: 29
+description: "Os arquivos gerados até aqui ainda têm endereços em branco. O linker preenche esses espaços e monta o executável. Veja o comando que o rustc usa e aprenda a ler os nomes que aparecem nele."
+quiz:
+  question: "Por que o símbolo de `soma` no binário é `_RNvCskjcuFnY0bt1_4soma4soma`?"
+  options:
+    - text: "Para esconder o nome original."
+      correct: false
+      why: "O nome pode ser lido por qualquer ferramenta, como o `rustfilt` e o próprio `nm -C`."
+    - text: "Para que duas funções `soma` de crates diferentes não tenham o mesmo símbolo."
+      correct: true
+      why: "O linker trabalha com uma lista única de nomes. O caminho e a identificação do crate fazem parte do símbolo."
+    - text: "Porque o linker não aceita nomes curtos."
+      correct: false
+      why: "Aceita. Com `#[unsafe(no_mangle)]`, o símbolo seria só `soma`."
+---
+
+## Nomes sem repetição
+
+Um arquivo `.o` tem código de máquina e uma lista de **símbolos**, que são os nomes das funções e das constantes. Quando um arquivo usa algo de outro, ele deixa um espaço em branco e escreve o nome do símbolo que deve ir ali.
+
+Para o linker, os nomes são só textos e precisam ser únicos. Em Rust, vários módulos podem ter uma função `soma`, e uma função genérica tem várias cópias. Por isso o rustc coloca o caminho completo no nome, um processo chamado *mangling*:
+
+```text
+_RNvCskjcuFnY0bt1_4soma4soma
+```
+
+`_R` indica um nome de Rust. `Nv` diz que é um valor dentro de um módulo. `Cs…_4soma` é o crate `soma`, com um código que o diferencia de outro crate com o mesmo nome. O `4soma` final é a função. O número antes de cada palavra é a quantidade de letras dela.
+
+Os tipos também entram no nome, representados por uma letra quando são simples:
+
+```rust rust="compiler/rustc_symbol_mangling/src/v0.rs:490,491,492,493,0,496,0,500" {1,6,8}
+let basic_type = match ty.kind() {
+    ty::Bool => "b",
+    ty::Char => "c",
+    ty::Str => "e",
+    // ...
+    ty::Int(IntTy::I32) => "l",
+    // ...
+    ty::Uint(UintTy::U8) => "h",
+```
+
+Por exemplo, o método `troca` de `Par<u8>` virou `_RNvMCs9p9tF4V3Kn_2gsINtB2_3ParhE5trocaB2_`. O `h` depois de `Par` é o `u8`. `B2_` indica uma repetição do que apareceu na posição 2, para o nome não crescer demais.
+
+<Sources>
+<Src p="compiler/rustc_symbol_mangling/src/lib.rs#L256-L371">compute_symbol_name</Src>
+<Src p="compiler/rustc_symbol_mangling/src/v0.rs#L26-L92">mangle</Src>
+</Sources>
+
+## O comando
+
+O rustc não faz a ligação sozinho. Em Linux ele chama o `cc`, que chama o linker. A opção `--print=link-args` mostra o comando completo. Para o nosso programa, resumindo:
+
+```text
+cc -m64
+  symbols.o  soma.….rcgu.o  ….rcgu.o
+  libstd-….rlib  libpanic_unwind-….rlib  …  liballoc-….rlib  libcore-….rlib
+  -lgcc_s -lutil -lrt -lpthread -lm -ldl -lc
+  -fuse-ld=lld  -Wl,--gc-sections  -pie  -o soma
+```
+
+São 19 arquivos `.rlib`, todos da biblioteca padrão e das dependências dela. A ordem não é livre. O linker clássico lê os arquivos da esquerda para a direita e só procura em cada biblioteca os símbolos que já estão faltando. Por isso quem usa vem antes de quem é usado:
+
+```rust rust="compiler/rustc_codegen_ssa/src/back/link.rs:3001,3002,3003,3004,0,3018,0,3060,3061" {6,8}
+// 1. The local object that LLVM just generated
+// 2. Local native libraries
+// 3. Upstream rust libraries
+// 4. Upstream native libraries
+// ...
+add_local_crate_regular_objects(cmd, compiled_modules);
+// ...
+add_upstream_rust_crates(
+    cmd,
+```
+
+<Diagram id="rs-link">
+O linker junta os arquivos, descarta o que não foi usado e preenche os endereços que faltavam.
+</Diagram>
+
+`--gc-sections` pede ao linker que jogue fora o que ninguém usa. Isso funciona bem porque o rustc coloca cada função em uma seção separada.
+
+<Sources>
+<Src p="compiler/rustc_codegen_ssa/src/back/link.rs#L303-L491">link_binary</Src>
+<Src p="compiler/rustc_codegen_ssa/src/back/link.rs#L2914-L3244">linker_with_args</Src>
+</Sources>
+
+## O que ocupa o binário
+
+| Versão | Tamanho |
+| --- | --- |
+| `rustc soma.rs` | 4.495.320 bytes |
+| com `-Cstrip=symbols` | 338.752 bytes |
+| com `-Cprefer-dynamic` | 10.248 bytes |
+
+O código de máquina da primeira versão ocupa cerca de 322 mil bytes. O restante são principalmente nomes e informações de depuração da biblioteca padrão.
+
+A última linha usa a biblioteca padrão como arquivo separado, carregado quando o programa inicia. O executável fica pequeno, mas só funciona em uma máquina que tenha exatamente aquela versão da biblioteca. Por isso o padrão do Rust é incluí-la em cada programa.
+
+## O fim do caminho
+
+Na primeira lição, medimos o tempo de cada etapa para este mesmo programa. O linker levou cerca de 25 dos 46 milissegundos, mais que todo o resto junto. Em projetos grandes, com muitas dependências e pouca mudança a cada compilação, ele também pesa bastante, e trocar de linker é uma das formas mais simples de acelerar o `cargo build`.
+
+Agora `./soma` pode ser executado.

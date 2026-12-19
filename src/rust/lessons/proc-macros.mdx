@@ -1,0 +1,142 @@
+---
+title: "Higiene e macros procedurais"
+part: 1
+order: 6
+description: "As variáveis criadas por uma macro não se misturam com as suas, mesmo com nomes iguais. Esta lição explica a marca que separa as duas e como o rustc carrega um `derive` feito por você."
+quiz:
+  question: "Um crate define `#[derive(Campos)]`. Em que momento esse código é executado?"
+  options:
+    - text: "Durante a compilação do programa que usa o derive."
+      correct: true
+      why: "O crate da macro vira uma biblioteca dinâmica. O rustc a carrega e chama a função dela."
+    - text: "Na primeira vez que o programa roda."
+      correct: false
+      why: "Quando o programa roda, só existe o código que a macro gerou. A macro em si não vai para o binário."
+    - text: "Nunca. O rustc interpreta o código da macro."
+      correct: false
+      why: "O rustc tem um interpretador, usado para constantes. Macros procedurais são compiladas para código de máquina."
+---
+
+## Dois x diferentes
+
+Esta macro guarda o argumento em uma variável chamada `x`:
+
+```rust
+macro_rules! dobra { ($e:expr) => {{ let x = $e; x * 2 }}; }
+
+fn main() {
+    let x = 5;
+    println!("{}", dobra!(x + 1));
+}
+```
+
+O programa imprime 12. Agora, se você fizer a troca à mão, o resultado contém `let x = x + 1; x * 2`, com dois `x` diferentes na mesma linha. O rustc não se confunde porque cada nome carrega, além do texto, a informação de **onde ele surgiu**. A opção `-Zunpretty=expanded,hygiene` imprime essa informação ao lado de cada nome. Simplifiquei um pouco os comentários:
+
+```rust
+let x /* #0 */ = 5;
+{
+    let x /* #6 */ = x /* #0 */ + 1;
+    x /* #6 */ * 2
+}
+```
+
+O número é o **contexto de sintaxe**. `#0` é o código escrito por você. `#6` é o código que saiu dessa expansão da macro. O `x` que você passou como argumento manteve a marca `#0`, mesmo estando no meio do texto da macro.
+
+Para o rustc, dois nomes são iguais quando o texto e o contexto são iguais:
+
+```rust rust="compiler/rustc_span/src/symbol.rs:2553,0,2555,2556,2557,2558" {4}
+impl PartialEq for Ident {
+    // ...
+    fn eq(&self, rhs: &Self) -> bool {
+        self.name == rhs.name && self.span.eq_ctxt(rhs.span)
+    }
+}
+```
+
+Esse cuidado se chama **higiene**. Ele também funciona no sentido contrário. Se uma macro faz `let z = 1`, o código em volta não enxerga esse `z`, e o erro avisa que o nome não está acessível por causa da higiene.
+
+A proteção do `macro_rules!` vale para variáveis locais, rótulos de laço e `$crate`. Funções, tipos e módulos são procurados a partir do lugar em que a macro foi chamada. É por isso que macros públicas escrevem `$crate::funcao` em vez de só `funcao`.
+
+<Sources>
+<Src p="compiler/rustc_span/src/hygiene.rs#L68-L81">SyntaxContextData, a marca</Src>
+<Src p="compiler/rustc_span/src/hygiene.rs#L168-L182">Transparency, o alcance da proteção</Src>
+</Sources>
+
+## Macros escritas em Rust
+
+Um `macro_rules!` só sabe copiar e substituir. Quando isso não basta, você pode escrever uma função que recebe os tokens e devolve outros. São as **macros procedurais**, usadas pelos `derive` de bibliotecas como o serde.
+
+Escrevi um derive que conta os campos de uma struct. Para entender o que a função recebe, fiz também uma macro que imprime cada token. Com `mostra!(soma(a, 2) >= 1)`, o resultado, resumido, foi:
+
+```text
+Ident   soma
+Group   Parenthesis, com 3 tokens dentro
+Punct   '>'  Joint
+Punct   '='  Alone
+Literal 1
+```
+
+O `>=` chega separado em dois. A palavra `Joint` informa que os símbolos estavam colados no código. Não há nenhuma árvore de sintaxe aqui. Se a macro precisa entender a struct, ela mesma tem que analisar esses tokens, e quase todas usam a biblioteca `syn` para isso.
+
+## Carregar a macro
+
+Um crate de macros é compilado para uma biblioteca dinâmica, do mesmo tipo que um plugin. A minha ficou com cerca de 5,8 MB. Ela exporta uma tabela com as macros, e o rustc a encontra pelo nome:
+
+```rust rust="compiler/rustc_metadata/src/host_dylib.rs:126,127,128,129,130,0,133,0,135,136,137,0,139" {5,9}
+pub(crate) fn dlsym_proc_macros(
+    path: &Path,
+    stable_crate_id: StableCrateId,
+) -> Result<&'static [ProcMacroClient], DylibError> {
+    let sym_name = rustc_session::generate_proc_macro_decls_symbol(stable_crate_id);
+    // ...
+    unsafe {
+        // ...
+        let result = crate::load_symbol_from_dylib::<*const &[ProcMacroClient]>(path, &sym_name);
+        match result {
+            Ok(result) => {
+                // ...
+                Ok(*result)
+```
+
+A partir daí, o compilador chama o seu código dentro do próprio processo. Uma macro procedural pode ler arquivos ou acessar a rede, e o rustc não impede. Se ela entra em pânico, o rustc captura o pânico e o transforma em um erro de compilação.
+
+<Diagram id="rs-ponte">
+O rustc entrega os tokens como bytes. Enquanto roda, a macro faz pedidos a ele, também em bytes, e no fim devolve os tokens novos.
+</Diagram>
+
+## A ponte
+
+O rustc e a macro podem ter sido compilados com versões diferentes da biblioteca padrão. Se trocassem objetos diretamente, um deles poderia ler a memória do jeito errado. Por isso, os dois lados só trocam uma sequência de bytes.
+
+Quando a macro chama algo como `span.line()`, a função escreve o pedido em um buffer, e o rustc lê, executa e escreve a resposta no mesmo buffer:
+
+```rust rust="library/proc_macro/src/bridge/server.rs:100,0,103,104,105,0,107,108,109,110,0,123,124,0,127,128" {4,6,7,12}
+fn dispatch(&mut self, mut buf: Buffer) -> Buffer {
+    // ...
+    let mut reader = &buf[..];
+    match ApiTags::decode(&mut reader, &mut ()) {
+        $(ApiTags::$method => {
+                // ...
+                $(let $arg = <$arg_ty>::decode(&mut reader, handle_store).unmark();)*
+                let r = server.$method($($arg),*);
+                $(let r: $ret_ty = Mark::mark(r);)?
+                r
+            // ...
+            buf.clear();
+            r.encode(&mut buf, handle_store);
+    // ...
+    buf
+}
+```
+
+A lista dos pedidos possíveis cabe em um arquivo: criar tokens a partir de um texto, perguntar a linha de um trecho, emitir um erro e mais algumas. Não há pedido para descobrir o tipo de uma expressão, porque nessa fase o rustc também não sabe.
+
+<Sources>
+<Src p="library/proc_macro/src/bridge/server.rs#L253-L275">run_server, o lado do rustc</Src>
+<Src p="library/proc_macro/src/bridge/client.rs#L245-L279">run_client, o lado da macro</Src>
+<Src p="compiler/rustc_expand/src/proc_macro.rs#L38-L57">Chamar a macro e tratar o pânico</Src>
+</Sources>
+
+## O custo
+
+O crate da macro precisa estar pronto antes que o seu comece a ser compilado. Se a macro depende de `syn`, ele entra na fila também. Em projetos com muitas dependências, isso pode atrasar o começo de vários crates, e é por isso que algumas bibliotecas oferecem o `derive` como opção separada.

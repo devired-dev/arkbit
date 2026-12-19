@@ -1,23 +1,25 @@
 ---
-title: "O tipo que você não escreveu"
-part: 2
-order: 4
-description: "`Vec::new()` entra com um buraco no lugar do tipo. Uma linha lá embaixo tapa o buraco."
+title: "Descobrindo os tipos"
+part: 3
+order: 12
+description: "Você escreve `Vec::new()` sem dizer o tipo dos itens, e o rustc descobre sozinho. Aqui você acompanha a dedução, uma linha por vez, e vê a estrutura de dados que ele usa."
 quiz:
-  question: "Em `let z = 3;`, sem mais nenhum uso de `z`, de onde sai o `i32`?"
+  question: "Em `let z = 3;`, sem mais nenhum uso de `z`, de onde vem o `i32`?"
   options:
-    - text: "O literal `3` já nasce `i32`."
+    - text: "O literal `3` já começa como `i32`."
       correct: false
-      why: "Ele nasce como uma variável de inteiro, que ainda pode virar `u8` ou `i64`."
-    - text: "De uma regra aplicada no fim, quando ninguém decidiu."
+      why: "Ele começa como um inteiro de tipo desconhecido, que ainda poderia virar `u8` ou `i64`."
+    - text: "De uma regra usada no fim, quando nada no código decidiu o tipo."
       correct: true
-      why: "É o fallback: inteiros sem dono viram `i32`, e decimais, `f64`."
+      why: "Essa regra se chama fallback. Inteiros sem tipo definido viram `i32`, e números com vírgula viram `f64`."
     - text: "Do tamanho de palavra da CPU."
       correct: false
-      why: "Isso vale para `usize` e `isize`. O fallback de inteiros é sempre `i32`."
+      why: "Quem depende da CPU são `usize` e `isize`. O fallback é sempre `i32`."
 ---
 
-## Quatro linhas, um buraco
+## Espaços em branco
+
+Este código não diz o tipo de `v` nem o de `x`:
 
 ```rust
 let mut v = Vec::new();
@@ -26,57 +28,77 @@ v.push(x);
 let y: &[u8] = &v;
 ```
 
-Na primeira linha o rustc tem um problema. `Vec` precisa de um tipo, e não há nenhum à vista. Ele então inventa um nome provisório, algo como `Vec<?T>`, e segue em frente. O `7` recebe tratamento parecido, com a diferença de que já se sabe que é algum inteiro: `?I`.
+Na primeira linha, o rustc sabe que `v` é um `Vec`, mas não sabe de quê. Ele cria uma **variável de inferência**, um espaço em branco com um número, e anota `Vec<?0>`. O `7` também recebe uma, com uma restrição: precisa ser um inteiro.
 
-O `push` diz que `?T` e `?I` são a mesma coisa, seja ela qual for. Só na quarta linha chega uma informação concreta, e ela vale para trás:
+Cada linha seguinte pode dizer que duas coisas têm o mesmo tipo. O `push` diz que os itens do vetor têm o tipo de `x`. A última linha diz que os itens são `u8`. Com isso, os dois espaços são preenchidos:
 
 <Diagram id="rs-tipos">
-Cada linha acrescenta uma igualdade. Quando o `u8` aparece, `x` e `v` são resolvidos juntos.
+A informação aparece na quarta linha e resolve o que foi escrito na primeira e na segunda.
 </Diagram>
 
-Imprimi os tipos para conferir: `x` saiu mesmo `u8`, por causa de uma anotação duas linhas abaixo dele.
+Conferi imprimindo os tipos: `x` é mesmo `u8`, por causa de uma anotação que está duas linhas abaixo dele.
 
-## Grupos que se juntam
+## Acompanhe a dedução
 
-Por baixo há uma estrutura clássica, o *union-find*. Cada variável pertence a um grupo, e igualar duas junta os grupos. Na hora de juntar, alguém precisa decidir o valor que fica:
+O processo de fazer dois tipos ficarem iguais se chama **unificação**. O laboratório executa as mesmas operações que o rustc faria em quatro programas pequenos.
 
-```rust rust="compiler/rustc_infer/src/infer/type_variable.rs:392,0,396,397,0,401,402" {6,7}
+<UnifyLab />
+
+## Grupos de variáveis
+
+Para guardar essas igualdades, o rustc usa uma estrutura clássica chamada *union-find*. Cada variável pertence a um grupo. Igualar duas variáveis junta os grupos delas, e o grupo inteiro compartilha um valor, que pode ainda ser desconhecido:
+
+```rust rust="compiler/rustc_infer/src/infer/type_variable.rs:118,119,120,121" {2,3}
+pub(crate) enum TypeVariableValue<'tcx> {
+    Known { value: Ty<'tcx> },
+    Unknown { universe: ty::UniverseIndex },
+}
+```
+
+Ao juntar dois grupos, é preciso decidir o valor do resultado:
+
+```rust rust="compiler/rustc_infer/src/infer/type_variable.rs:392,0,396,397,398,0,401,402" {7,8}
 match (value1, value2) {
     // ...
     (&TypeVariableValue::Known { .. }, &TypeVariableValue::Known { .. }) => {
         bug!("equating two type variables, both of which have known types")
+    }
     // ...
     (&TypeVariableValue::Known { .. }, &TypeVariableValue::Unknown { .. }) => Ok(*value1),
     (&TypeVariableValue::Unknown { .. }, &TypeVariableValue::Known { .. }) => Ok(*value2),
 ```
 
-Se um lado é conhecido, ele vale para o grupo. Dois conhecidos nunca deveriam chegar até aqui, porque nesse ponto já teriam sido comparados antes, e é por isso que esse caso é um `bug!`, isto é, erro do próprio compilador.
+Se um dos lados já tem tipo, ele passa a valer para todos. Se os dois já tivessem, o rustc teria comparado os tipos antes de chegar aqui. Por isso esse caso é um `bug!`, que indica um defeito no próprio compilador.
 
-Inteiros têm uma tabela separada:
-
-```rust rust="compiler/rustc_type_ir/src/relate/combine.rs:58,59,60,61,0,70,71,72,73" {2,7}
-(ty::Infer(ty::IntVar(a_id)), ty::Infer(ty::IntVar(b_id))) => {
-    infcx.equate_int_vids_raw(a_id, b_id);
-    Ok(a)
-}
-// ...
-(ty::Infer(ty::IntVar(v_id)), ty::Uint(v)) => {
-    infcx.instantiate_int_var_raw(v_id, ty::IntVarValue::UintType(v));
-    Ok(b)
-}
-```
-
-Assim se explica por que `let s: &str = 7` falha na hora. Uma variável de inteiro só aceita virar outro inteiro.
+As variáveis de inteiro ficam em outra tabela e só aceitam tipos inteiros. É por isso que `let s: &str = 7` falha na hora, com a mensagem `expected &str, found integer`.
 
 <Sources>
 <Src p="compiler/rustc_infer/src/infer/type_variable.rs#L388-L419">unify_values</Src>
 <Src p="compiler/rustc_type_ir/src/relate/combine.rs#L58-L77">Variáveis de inteiro</Src>
-<Src p="compiler/rustc_hir_typeck/src/expr.rs#L324-L404">check_expr_kind, uma função por tipo de expressão</Src>
+<Src p="compiler/rustc_hir_typeck/src/expr.rs#L324-L404">check_expr_kind, uma função para cada expressão</Src>
 </Sources>
 
-## Quando ninguém decide
+## Tentar e desfazer
 
-Terminado o corpo, ainda pode haver variável solta. Para números existe um padrão:
+Às vezes o rustc precisa fazer uma pergunta do tipo "isso funcionaria se `?0` fosse `u8`?". Para responder, ele preenche a variável de verdade, vê se dá certo e depois desfaz. Antes de tentar, ele marca a posição atual em um registro de mudanças. Para voltar, desfaz tudo o que foi anotado depois da marca:
+
+```rust rust="compiler/rustc_infer/src/infer/snapshot/mod.rs:101,102,103,104,105,106,107,108,109" {5,6,7}
+pub fn probe<R, F>(&self, f: F) -> R
+where
+    F: FnOnce(&CombinedSnapshot<'tcx>) -> R,
+{
+    let snapshot = self.start_snapshot();
+    let r = f(&snapshot);
+    self.rollback_to(snapshot);
+    r
+}
+```
+
+A busca por métodos e por traits usa essa função muitas vezes, uma para cada candidato.
+
+## Quando nada decide
+
+Depois de passar pelo corpo inteiro, pode sobrar alguma variável sem tipo. Para números existe uma regra:
 
 ```rust rust="compiler/rustc_hir_typeck/src/fallback.rs:96,97,98,0,100,101,102,103,104,105,0,107" {2,9}
 for vid in unresolved_int {
@@ -93,23 +115,28 @@ for vid in unresolved_float {
     self.demand_eqtype(span, Ty::new_float_var(self.tcx, vid), fallback);
 ```
 
-O `f32` ali é um caso especial, usado quando só ele satisfaz as exigências do código em volta. Para o resto, `i32` e `f64`.
+Inteiros viram `i32`, e números com vírgula viram `f64`. O `f32` é usado em um caso especial, quando só ele atende às exigências do código em volta.
 
-Tipos comuns não têm padrão. Um `Vec::new()` que nunca recebe nada termina com o buraco aberto, e aí:
+O fallback às vezes produz mensagens estranhas. Neste código, `Cor` só existe para `u8` e `i64`:
 
-```text
-error[E0282]: type annotations needed for `Vec<_>`
- --> inf2.rs:2:9
-  |
-2 |     let w = Vec::new();
-  |         ^   ---------- type must be known at this point
+```rust
+fn pinta<T: Cor>(t: T) -> &'static str { t.cor() }
+fn main() { println!("{}", pinta(3)); }
 ```
 
-## A fronteira da função
+```text
+error[E0277]: the trait bound `i32: Cor` is not satisfied
+```
 
-Tudo isso acontece dentro de um corpo só. A inferência nunca olha quem chama a função para descobrir o tipo de um parâmetro, e é por isso que assinaturas precisam ser escritas por extenso. Haskell e OCaml fazem outra escolha. O Rust prefere que um erro no corpo de `f` apareça em `f`, e não a três arquivos de distância.
+Você não escreveu `i32` em lugar nenhum. O rustc viu dois candidatos possíveis, não quis escolher, e no fim a regra do fallback colocou `i32` ali.
 
-A ordem das etapas finais está toda em `typeck_with_inspect`:
+Para os outros tipos não há regra. Um `Vec::new()` em que nada é colocado termina com o espaço em branco, e o erro E0282 pede que você escreva o tipo.
+
+## Só dentro da função
+
+A inferência trabalha em um corpo de função por vez. Ela nunca olha para quem chama a função, e por isso os parâmetros e o retorno precisam estar escritos na assinatura. Haskell e OCaml permitem deixar as assinaturas de fora. A vantagem da escolha do Rust é que um erro no corpo de uma função aparece nela, e não em outro arquivo que a utiliza.
+
+As etapas finais estão em `typeck_with_inspect`:
 
 ```rust rust="compiler/rustc_hir_typeck/src/lib.rs:234,0,238,239,0,264,265,266,0,270" {1,7,10}
 fcx.type_inference_fallback();
@@ -124,10 +151,10 @@ if fcx.infcx.tainted_by_errors().is_none() {
 let typeck_results = fcx.resolve_type_vars_in_body(body);
 ```
 
-Primeiro o fallback, depois os casts (que precisam de tipos conhecidos), as exigências que sobraram, os erros e, por último, a troca de cada variável pelo tipo definitivo.
+Primeiro vem o fallback. Depois são verificados os `as`, que precisam conhecer os dois tipos, e as exigências de traits que tinham ficado para trás. Se ainda houver dúvida, sai o erro. No fim, cada variável é trocada pelo tipo encontrado.
 
 <Sources>
 <Src p="compiler/rustc_hir_typeck/src/lib.rs#L110-L279">typeck_with_inspect</Src>
 <Src p="compiler/rustc_hir_typeck/src/fallback.rs#L66-L111">fallback_types</Src>
-<Src p="compiler/rustc_hir_typeck/src/demand.rs#L229-L248">demand_coerce</Src>
+<Src p="compiler/rustc_infer/src/infer/snapshot/mod.rs#L48-L109">Marcar, confirmar e desfazer</Src>
 </Sources>

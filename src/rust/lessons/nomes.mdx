@@ -1,0 +1,160 @@
+---
+title: "A que coisa cada nome se refere"
+part: 1
+order: 7
+description: "`total` é uma variável, `soma` é uma função e `Vec` vem da biblioteca padrão. Aqui você vê como o rustc descobre isso e de onde ele tira sugestões como “você quis dizer `total`?”."
+quiz:
+  question: "Dentro de `main`, você declara `let x = 1` e uma função `fn dentro() -> i32 { x }`. Por que isso dá erro?"
+  options:
+    - text: "Porque `x` foi declarado depois da função."
+      correct: false
+      why: "A ordem não importa neste caso. Mesmo com o `let` antes, o erro é o mesmo."
+    - text: "Porque a busca pelo nome encontra `x`, mas passa pela fronteira de uma função."
+      correct: true
+      why: "O rustc acha a variável e vê que ela pertence a outra função. Por isso o erro consegue sugerir uma closure, que pode capturar variáveis."
+    - text: "Porque funções não podem ser declaradas dentro de outras."
+      correct: false
+      why: "Podem. Elas só não enxergam as variáveis locais da função de fora."
+---
+
+## Uma pilha de escopos
+
+Depois que as macros são abertas, o rustc percorre a árvore e descobre a que cada nome se refere. Essa etapa se chama **resolução de nomes**.
+
+Enquanto percorre uma função, ele mantém uma pilha. Cada bloco, parâmetro ou `let` pode colocar um novo escopo no topo, com os nomes declarados ali. No código do compilador, cada escopo se chama *rib*, que significa costela:
+
+```rust rust="compiler/rustc_resolve/src/late.rs:300,301,304,305" {2,3}
+pub(crate) struct Rib<'ra, R = Res> {
+    pub bindings: FxIndexMap<Ident, R>,
+    pub kind: RibKind<'ra>,
+}
+```
+
+Para encontrar um nome, o rustc olha a pilha do topo para baixo e para no primeiro que servir. É daí que vem o *shadowing*. Um segundo `let x` fica mais perto do topo e esconde o primeiro.
+
+<Diagram id="rs-ribs">
+A busca por `total` dentro do laço. Ela começa no escopo mais interno e vai saindo.
+</Diagram>
+
+```rust rust="compiler/rustc_resolve/src/ident.rs:334,0,338,339,0,341,0,349,0,362,0,366,367,368" {1,4,10}
+for (i, rib) in ribs.iter().enumerate().rev() {
+    // ...
+    let rib_ident = if rib.kind.contains_params() { normalized_ident } else { ident };
+    if let Some((original_rib_ident_def, res)) = rib.bindings.get_key_value(&rib_ident) {
+        // ...
+        return Some(LateDecl::RibDef(self.validate_res_from_ribs(
+        // ...
+        )));
+        // ...
+    } else if let RibKind::Module(module) = rib.kind {
+        // ...
+        return self
+            .cm_mut()
+            .resolve_ident_in_scope_set(
+```
+
+Quando a pilha da função acaba, a busca passa para os itens do módulo, depois para os crates externos e, por fim, para o *prelude*, a lista de nomes que todo programa recebe pronta, como `Vec` e `Option`.
+
+O resultado é um valor do tipo `Res`. Ele pode ser `Local`, para uma variável, `Def`, para um item como função ou struct, `PrimTy`, para um tipo primitivo, e alguns outros. Da próxima etapa em diante, o compilador usa esse valor e não compara mais textos.
+
+<Sources>
+<Src p="compiler/rustc_resolve/src/late.rs#L201-L250">RibKind, os tipos de escopo</Src>
+<Src p="compiler/rustc_resolve/src/ident.rs#L309-L390">resolve_ident_in_lexical_scope</Src>
+<Src p="compiler/rustc_hir/src/def.rs#L489-L588">Res</Src>
+</Sources>
+
+## Três listas de nomes
+
+Este código é válido, embora pareça repetido:
+
+```rust
+struct Ponto;
+fn ponto() {}
+macro_rules! ponto { () => {}; }
+```
+
+A função e a macro têm o mesmo nome. Isso funciona porque existem três **espaços de nomes** separados: um para tipos e módulos, um para valores (funções, constantes, variáveis) e um para macros. A posição no código diz em qual deles procurar. Em `ponto()` o rustc procura um valor, e em `ponto!()`, uma macro.
+
+## Escopos com regras
+
+Um escopo também tem um tipo, e o tipo pode proibir certas coisas. Uma função declarada dentro de outra marca uma fronteira. A busca por uma variável local encontra o nome do outro lado, mas o rustc percebe que atravessou a fronteira:
+
+```text
+error[E0434]: can't capture dynamic environment in a fn item
+ --> nm2.rs:7:26
+  |
+7 |     fn dentro() -> i32 { x }
+  |                          ^
+  |
+  = help: use the `|| { ... }` closure form instead
+```
+
+Se ele simplesmente parasse de procurar na fronteira, a mensagem seria "nome não encontrado", o que confundiria mais do que ajudaria.
+
+## Os imports
+
+Um `use` também precisa ser resolvido, e a resposta pode depender de outro `use`. Dois módulos podem até importar tudo um do outro:
+
+```rust
+mod a { pub use crate::b::*; pub fn f() -> u8 { 1 } }
+mod b { pub use crate::a::*; pub fn g() -> u8 { 2 } }
+```
+
+Com isso, `a::g()` e `b::f()` funcionam. O rustc não tenta descobrir uma ordem certa. Ele passa por todos os imports pendentes, resolve os que conseguir e repete enquanto o número de pendentes diminuir:
+
+```rust rust="compiler/rustc_resolve/src/imports.rs:775,776,777,778,779,780,0,782,0,788,789,790,791,792,793" {4,8,11}
+pub(crate) fn resolve_imports(&mut self) {
+    let mut prev_indeterminate_count = usize::MAX;
+    let mut indeterminate_count = self.indeterminate_imports.len() * 3;
+    while indeterminate_count < prev_indeterminate_count {
+        prev_indeterminate_count = indeterminate_count;
+        indeterminate_count = 0;
+        // ...
+        let mut imports_to_resolve = mem::take(&mut self.indeterminate_imports);
+        // ...
+        rustc_data_structures::sync::par_for_each_slice(
+            &mut imports_to_resolve,
+            |(import, resolution, indeterminate_count)| {
+                (*resolution, *indeterminate_count) = self.resolve_import(*import);
+            },
+        );
+```
+
+Quando uma volta não resolve mais nenhum, os que sobraram são erros.
+
+Se dois `use` com `*` trazem o mesmo nome, não há problema até alguém usar esse nome. Nesse momento sai o erro E0659, que pede um import explícito.
+
+<Sources>
+<Src p="compiler/rustc_resolve/src/imports.rs#L775-L811">resolve_imports</Src>
+<Src p="compiler/rustc_resolve/src/lib.rs#L2091-L2118">resolve_crate</Src>
+</Sources>
+
+## "Você quis dizer"
+
+Troquei `total` por `totl` no nosso programa:
+
+```text
+error[E0425]: cannot find value `totl` in this scope
+ --> nm.rs:3:18
+  |
+3 |     for x in v { totl += x; }
+  |                  ^^^^ not found in this scope
+  |
+help: a local variable with a similar name exists
+  |
+3 |     for x in v { total += x; }
+  |                     +
+```
+
+Para sugerir um nome, o rustc reúne os que estão visíveis naquele ponto e calcula quantas letras é preciso trocar, incluir ou remover para ir de um ao outro. O limite é um terço do tamanho da palavra:
+
+```rust rust="compiler/rustc_span/src/edit_distance.rs:224"
+let mut dist = dist.unwrap_or_else(|| cmp::max(lookup_len, 3) / 3);
+```
+
+`totl` tem quatro letras, então o limite é 1. Falta uma letra só, e `total` é sugerido. Com nomes curtos a regra é rígida de propósito, porque quase toda palavra de duas letras fica a duas trocas de qualquer outra.
+
+<Sources>
+<Src p="compiler/rustc_span/src/edit_distance.rs#L166-L172">find_best_match_for_name</Src>
+<Src p="compiler/rustc_resolve/src/late.rs#L4628-L4901">smart_resolve_path_fragment, onde os erros são montados</Src>
+</Sources>

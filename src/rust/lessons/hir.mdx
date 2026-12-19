@@ -1,0 +1,120 @@
+---
+title: "HIR, a árvore simplificada"
+part: 2
+order: 8
+description: "O rustc troca `for`, `while` e `?` por construções mais básicas antes de verificar os tipos. Veja o resultado dessas trocas e por que cada função recebe uma numeração própria."
+quiz:
+  question: "O que o operador `?` vira na HIR?"
+  options:
+    - text: "Uma instrução especial, que o LLVM sabe traduzir."
+      correct: false
+      why: "O LLVM nunca ouve falar do `?`. Ele já desapareceu várias etapas antes."
+    - text: "Um `match` em que um dos braços faz `return`."
+      correct: true
+      why: "O `?` chama `branch` e faz um `match` no resultado. No caso de erro, o braço chama `from_residual` e retorna."
+    - text: "Um `panic` quando há erro."
+      correct: false
+      why: "Isso é o `unwrap`. O `?` devolve o erro para quem chamou a função."
+---
+
+## Menos casos para tratar
+
+A linguagem tem muitas formas de escrever a mesma coisa. Se cada etapa do compilador precisasse conhecer todas, haveria muito código repetido. Por isso o rustc converte a AST em uma segunda árvore, a **HIR**, que tem menos construções. A conversão se chama *lowering*.
+
+Você pode imprimir a HIR com `-Zunpretty=hir`. Esta função tem um `while`:
+
+```rust
+fn conta(mut n: u32) -> u32 { while n > 10 { n -= 1; } n }
+```
+
+Na HIR, ele virou um `loop` com um `if`:
+
+```rust
+fn conta(mut n: u32)
+    -> u32 { loop { if n > 10 { n -= 1; } else { break; } } n }
+```
+
+<Diagram id="rs-hir">
+Quatro construções da AST e o que sobra delas na HIR.
+</Diagram>
+
+O operador `?` é trocado por um `match`. Em `let n: i32 = s.parse()?;`, o resultado é este:
+
+```rust
+let n: i32 =
+    match branch(s.parse()) {
+        Break {  0: residual } => #[allow(unreachable_code)]
+            return from_residual(residual),
+        Continue {  0: val } => #[allow(unreachable_code)]
+            val,
+    };
+```
+
+`branch` e `from_residual` são funções de traits da biblioteca padrão. `from_residual` é quem converte o tipo do erro, e por isso o `?` funciona mesmo quando a função devolve um erro de outro tipo, desde que exista um `From`.
+
+## Como a troca é feita
+
+Existe uma função para cada construção. A do `while` monta, uma a uma, as peças que você viu acima:
+
+```rust rust="compiler/rustc_ast_lowering/src/expr.rs:713,714,715,716,717,718,719,720,721,722,723" {1,3,7,11}
+let lowered_cond = self.with_loop_condition_scope(|t| t.lower_expr(cond));
+let then = self.lower_block_expr(body);
+let expr_break = self.expr_break(span);
+let stmt_break = self.stmt_expr(span, expr_break);
+let else_blk = self.block_all(span, arena_vec![self; stmt_break], None);
+let else_expr = self.arena.alloc(self.expr_block(else_blk));
+let if_kind = hir::ExprKind::If(lowered_cond, self.arena.alloc(then), Some(else_expr));
+let if_expr = self.expr(span, if_kind);
+let block = self.block_expr(self.arena.alloc(if_expr));
+let span = self.lower_span(span.with_hi(cond.span.hi()));
+hir::ExprKind::Loop(block, opt_label, hir::LoopSource::While, span)
+```
+
+O último campo, `LoopSource::While`, anota de onde o laço veio. Os erros precisam dessa anotação. Sem ela, uma mensagem sobre o seu `while` falaria de um `loop` que você nunca escreveu.
+
+Os parênteses também somem nessa etapa. Eles só serviam para indicar a ordem das contas, e a forma da árvore já mostra isso.
+
+<Sources>
+<Src p="compiler/rustc_ast_lowering/src/expr.rs#L706-L724">lower_expr_while_in_loop_scope</Src>
+<Src p="compiler/rustc_ast_lowering/src/expr.rs#L1769-L1931">lower_expr_for</Src>
+<Src p="compiler/rustc_hir/src/hir.rs#L2920-L2927">LoopSource</Src>
+</Sources>
+
+## Uma árvore para cada item
+
+A AST é uma árvore só, do crate inteiro. A HIR é dividida. Cada função, struct ou impl é um **dono** (*owner*) e tem a própria árvore. Um nó é identificado por dois números, o dono e a posição dentro dele:
+
+```rust rust="compiler/rustc_hir_id/src/lib.rs:98,99,100,101" {2,3}
+pub struct HirId {
+    pub owner: OwnerId,
+    pub local_id: ItemLocalId,
+}
+```
+
+Com `-Zunpretty=hir,identified`, você vê esses números no nosso programa. O `total` da função `soma` é o nó 7 do dono `soma`:
+
+```text
+HirId(DefId(0:3 ~ soma[ec8f]::soma).7)
+```
+
+Imagine que os nós fossem numerados de 1 até o fim do arquivo. Ao acrescentar uma linha na primeira função, todos os números seguintes mudariam, e o compilador acharia que o arquivo inteiro é novo. Com a numeração separada, uma mudança em `main` não altera os números de `soma`. Isso será importante na compilação incremental, daqui a duas lições.
+
+O rustc também proíbe comparar dois `HirId` para saber qual é maior, justamente para que ninguém escreva código que dependa da ordem em que os itens aparecem:
+
+```rust rust="compiler/rustc_hir_id/src/lib.rs:103,104,105,106,107" {4,5}
+// To ensure correctness of incremental compilation,
+// `HirId` must not implement `Ord` or `PartialOrd`.
+// See https://github.com/rust-lang/rust/issues/90317.
+impl !Ord for HirId {}
+impl !PartialOrd for HirId {}
+```
+
+<Sources>
+<Src p="compiler/rustc_hir_id/src/lib.rs#L98-L101">HirId</Src>
+<Src p="compiler/rustc_hir/src/hir.rs#L1322-L1333">OwnerNodes, a árvore de um dono</Src>
+<Src p="compiler/rustc_ast_lowering/src/lib.rs#L704-L781">lower_to_hir, que converte um item por vez</Src>
+</Sources>
+
+## Os nomes já estão resolvidos
+
+Na AST, `total` é um texto. Na HIR, cada caminho carrega o `Res` encontrado na resolução de nomes. O verificador de tipos recebe uma árvore em que todo nome já aponta para a variável, a função ou o tipo certo, e pode se concentrar no que falta descobrir, que são os tipos.

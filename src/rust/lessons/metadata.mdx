@@ -1,0 +1,116 @@
+---
+title: "O que vai dentro de um rlib"
+part: 5
+order: 28
+description: "Quando um crate usa outro, o rustc não relê o código-fonte da dependência. Ele lê um arquivo com assinaturas, tipos e a MIR de algumas funções. Veja o conteúdo desse arquivo, byte a byte."
+quiz:
+  question: "Por que uma função genérica pública precisa da MIR dentro do rlib?"
+  options:
+    - text: "Para o rustc mostrar o código dela nos erros."
+      correct: false
+      why: "Os erros usam as posições e o arquivo-fonte, se ele existir."
+    - text: "Porque quem usa o crate vai gerar as cópias dela."
+      correct: true
+      why: "O crate original não sabe com quais tipos ela será chamada. A cópia para cada tipo é feita no crate que chama."
+    - text: "Porque o linker precisa da MIR."
+      correct: false
+      why: "O linker só conhece código de máquina e símbolos."
+---
+
+## Abrir o arquivo
+
+Este é um crate pequeno, compilado como biblioteca:
+
+```rust
+pub fn dobro(x: u32) -> u32 { x * 2 }
+pub fn generica<T: Clone>(x: &T) -> T { x.clone() }
+#[inline(never)]
+pub fn grande(x: u32) -> u32 { x * 3 }
+```
+
+O resultado é `libdep.rlib`, com 9.074 bytes. Um `.rlib` é um arquivo do tipo `ar`, o mesmo formato das bibliotecas estáticas em C. Dentro dele há três outros arquivos:
+
+<Diagram id="rs-rlib">
+O conteúdo de `libdep.rlib`. O restante dos bytes são os cabeçalhos do formato `ar`.
+</Diagram>
+
+O `.o` tem o código de máquina. Olhei os símbolos dele com `nm` e só encontrei `grande`. As outras duas funções estão no `lib.rmeta`, que guarda os **metadados**.
+
+## Os metadados
+
+Os metadados são tudo o que outro crate pode precisar saber: nomes, tipos, assinaturas, traits, impls e macros. Os primeiros bytes identificam o formato:
+
+```rust rust="compiler/rustc_metadata/src/rmeta/mod.rs:65,0,73" {3}
+const METADATA_VERSION: u8 = 11;
+// ...
+pub const METADATA_HEADER: &[u8] = &[b'r', b'u', b's', b't', 0, 0, 0, METADATA_VERSION];
+```
+
+```text
+72 75 73 74 00 00 00 0b
+```
+
+São as letras `rust` e o número da versão do formato, 11. Mais adiante está a versão completa do compilador. Se ela for diferente da sua, o rustc recusa o arquivo com o erro E0514. O formato muda sem aviso entre versões, e é por isso que não é comum distribuir bibliotecas Rust já compiladas.
+
+A maior parte do arquivo não é lida de uma vez. Cada informação é guardada como uma posição, e o rustc só vai até lá quando alguém faz a pergunta correspondente:
+
+```rust rust="compiler/rustc_metadata/src/rmeta/mod.rs:102,103,104,105" {2}
+struct LazyValue<T> {
+    position: NonZero<usize>,
+    _marker: PhantomData<fn() -> T>,
+}
+```
+
+Isso faz diferença com a biblioteca padrão, que tem milhares de itens. Um programa pequeno lê só uma parte deles.
+
+<Sources>
+<Src p="compiler/rustc_metadata/src/rmeta/mod.rs#L262-L321">CrateRoot, o índice do arquivo</Src>
+<Src p="compiler/rustc_metadata/src/rmeta/encoder.rs#L2514-L2619">encode_metadata</Src>
+<Src p="compiler/rustc_metadata/src/locator.rs#L388-L520">Encontrar o arquivo de um crate</Src>
+</Sources>
+
+## MIR que viaja junto
+
+Para as funções genéricas, a assinatura não basta. O crate original não pode compilá-las, porque não sabe quais tipos serão usados. Ele guarda a MIR, e quem chama gera a própria cópia:
+
+```rust rust="compiler/rustc_metadata/src/rmeta/encoder.rs:1162,1163,1164,1165,1166,1167" {5,6}
+DefKind::AssocFn | DefKind::Fn | DefKind::Closure => {
+    let opt = tcx.sess.opts.unstable_opts.always_encode_mir
+        || (tcx.sess.opts.output_types.should_codegen()
+            && reachable_set.contains(&def_id)
+            && (tcx.generics_of(def_id).requires_monomorphization(tcx)
+                || tcx.cross_crate_inlinable(def_id)));
+```
+
+A última condição explica por que `dobro` também não estava no `.o`. Ela é tão pequena que o rustc a tratou como se tivesse `#[inline]`. A decisão considera o custo do corpo:
+
+```rust rust="compiler/rustc_mir_transform/src/cross_crate_inline.rs:109,110,111,112,113,114,115,116" {4}
+let mir = tcx.optimized_mir(def_id);
+let mut checker =
+    CostChecker { tcx, callee_body: mir, calls: 0, statements: 0, landing_pads: 0, resumes: 0 };
+checker.visit_body(mir);
+checker.calls == 0
+    && checker.resumes == 0
+    && checker.landing_pads == 0
+    && checker.statements <= threshold
+```
+
+No programa que usa `dobro`, com `-O`, não há chamada. O cálculo `dobro(x) + 1` ficou assim:
+
+```asm
+lea eax, [2*rdi + 1]
+ret
+```
+
+Quando marquei `dobro` com `#[inline(never)]`, a função voltou para o `.o`, e o programa passou a chamá-la.
+
+## rmeta sozinho
+
+O `cargo check` não precisa de código de máquina. Ele pede só os metadados, e nesse caso o `libdep.rmeta` tem 2.516 bytes. É menor que o de dentro do `.rlib`, em parte porque não leva a MIR das funções.
+
+O `cargo build` também aproveita essa separação. O rustc grava os metadados antes de começar a gerar código, e o cargo já pode iniciar a compilação dos crates que dependem deste. Essa técnica se chama *pipelining*.
+
+<Sources>
+<Src p="compiler/rustc_metadata/src/rmeta/encoder.rs#L1148-L1178">should_encode_mir</Src>
+<Src p="compiler/rustc_mir_transform/src/cross_crate_inline.rs#L18-L117">cross_crate_inlinable</Src>
+</Sources>

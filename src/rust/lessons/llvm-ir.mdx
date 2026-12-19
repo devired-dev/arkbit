@@ -1,0 +1,160 @@
+---
+title: "Da MIR para o LLVM IR"
+part: 5
+order: 26
+description: "O rustc traduz a MIR para a linguagem do LLVM. Acompanhe `soma` nessa tradução e veja por que a verificação de estouro desaparece em código otimizado e o que o LLVM faz com o laço."
+quiz:
+  question: "Por que a verificação de estouro de `x + 1` não aparece no LLVM IR com `-O`?"
+  options:
+    - text: "Porque o LLVM provou que não há estouro."
+      correct: false
+      why: "`x` pode ser qualquer número, então não há como provar isso."
+    - text: "Porque o rustc não a gera quando essa opção está desligada."
+      correct: true
+      why: "A MIR é a mesma. Na tradução, o rustc considera o `assert` satisfeito e não cria o caminho do panic."
+    - text: "Porque a CPU faz a verificação sozinha."
+      correct: false
+      why: "A CPU registra o estouro em uma flag, mas alguém precisaria testar essa flag."
+---
+
+## Uma linguagem intermediária a mais
+
+O LLVM é um projeto separado, usado também pelo Clang e por outras linguagens. Ele recebe o programa em um formato próprio, o **LLVM IR**, que lembra um assembly com tipos e com um número ilimitado de registradores.
+
+Você pode ver esse formato com `--emit=llvm-ir`. A nossa `soma`, sem otimização, começa assim. Cortei os nomes longos e os atributos:
+
+```llvm
+define internal i32 @soma(ptr align 4 %v.0, i64 %v.1) {
+start:
+  %_5 = alloca [8 x i8], align 8
+  %iter = alloca [16 x i8], align 8
+  %total = alloca [4 x i8], align 4
+```
+
+O parâmetro `v: &[i32]` virou dois valores, o ponteiro e o tamanho. Cada `alloca` reserva um lugar na pilha para uma variável, com o número de bytes que o layout calculou.
+
+## Primeiro os nomes, depois os corpos
+
+Cada módulo é escrito em duas passadas. A primeira declara todas as funções, e a segunda escreve o corpo delas. Assim, duas funções podem chamar uma à outra sem depender da ordem:
+
+```rust rust="compiler/rustc_codegen_llvm/src/base.rs:116,117,118,119,120,121,122,123,124,0,127,128,129" {3,12}
+let mono_items = cx.codegen_unit.items_in_deterministic_order(cx.tcx);
+for &(mono_item, data) in &mono_items {
+    mono_item.predefine::<Builder<'_, '_, '_>>(
+        &mut cx,
+        cgu_name.as_str(),
+        data.linkage,
+        data.visibility,
+    );
+}
+// ...
+for &(mono_item, item_data) in &mono_items {
+    mono_item.define::<Builder<'_, '_, '_>>(&mut cx, cgu_name.as_str(), item_data);
+}
+```
+
+## Bloco a bloco
+
+A MIR e o LLVM IR são parecidos, e boa parte da tradução é direta. Um bloco da MIR vira um bloco do LLVM. Uma soma vira uma soma:
+
+```rust rust="compiler/rustc_codegen_ssa/src/mir/rvalue.rs:901,902,903,904,905,906,907" {5}
+mir::BinOp::Add => {
+    if is_float {
+        bx.fadd(lhs, rhs)
+    } else {
+        bx.add(lhs, rhs)
+    }
+}
+```
+
+A decisão do laço, que testa se o iterador devolveu `Some` ou `None`, vira um desvio com dois destinos:
+
+```rust rust="compiler/rustc_codegen_ssa/src/mir/block.rs:485,486,487,488,0,507,508,509" {1,2,6,8}
+let true_bb = targets.target_for_value(1);
+let false_bb = targets.target_for_value(0);
+let true_ll = helper.llbb_with_cleanup(self, true_bb);
+let false_ll = helper.llbb_with_cleanup(self, false_bb);
+    // ...
+    bx.unchecked_utrunc(discr_value, bool_llty)
+};
+bx.cond_br_with_expect(cond, true_ll, false_ll, expected_cond_value);
+```
+
+<Diagram id="rs-ssa">
+À esquerda, a MIR do laço de `soma`. À direita, o que cada passo vira no LLVM IR.
+</Diagram>
+
+Nem toda variável precisa de um lugar na pilha. O rustc analisa a função antes e, quando uma variável recebe um valor uma vez só e cabe em um ou dois registradores, usa o valor diretamente:
+
+```rust rust="compiler/rustc_codegen_ssa/src/mir/operand.rs:29,0,47,0,64,0,80,0,89,90" {3,5,7,9}
+pub enum OperandValue<V> {
+    // ...
+    Ref(PlaceValue<V>),
+    // ...
+    Immediate(V),
+    // ...
+    Pair(V, V),
+    // ...
+    ZeroSized,
+}
+```
+
+`Pair` é o caso de `v`, com ponteiro e tamanho. `ZeroSized` é o de tipos que não ocupam espaço, para os quais nenhum código é gerado.
+
+<Sources>
+<Src p="compiler/rustc_codegen_ssa/src/mir/mod.rs#L203-L386">codegen_mir</Src>
+<Src p="compiler/rustc_codegen_ssa/src/mir/block.rs#L428-L564">codegen_switchint_terminator</Src>
+<Src p="compiler/rustc_codegen_ssa/src/mir/analyze.rs#L18-L57">non_ssa_locals</Src>
+</Sources>
+
+## A verificação de estouro
+
+Para `fn mais_um(x: i32) -> i32 { x + 1 }`, sem otimização, o rustc gera uma soma que também informa se houve estouro:
+
+```llvm
+%0 = call { i32, i1 } @llvm.sadd.with.overflow.i32(i32 %x, i32 1)
+%_2.1 = extractvalue { i32, i1 } %0, 1
+br i1 %_2.1, label %panic, label %bb1
+```
+
+Com `-O`, fica só a soma:
+
+```llvm
+%_0 = add i32 %x, 1
+ret i32 %_0
+```
+
+Quem tirou a verificação foi o rustc, na tradução. Ao encontrar o `assert` de uma conta aritmética com a opção `overflow-checks` desligada, ele considera a condição satisfeita:
+
+```rust rust="compiler/rustc_codegen_ssa/src/mir/block.rs:772,773,774,0,777,778,779" {1,2,6}
+if !bx.sess().overflow_checks() && msg.is_optional_overflow_check() {
+    const_cond = Some(expected);
+}
+// ...
+if const_cond == Some(expected) {
+    return helper.funclet_br(self, bx, target, mergeable_succ, &[]);
+}
+```
+
+A decisão é tomada aqui, e não ao construir a MIR, porque a biblioteca padrão chega ao seu computador com a MIR pronta, e ela precisa servir tanto para debug quanto para release.
+
+O teste de limite de `v[i]` passa pela mesma função, mas não é opcional e continua lá. Às vezes o LLVM consegue eliminá-lo, quando prova que o índice nunca passa do tamanho.
+
+<Sources>
+<Src p="compiler/rustc_codegen_ssa/src/mir/block.rs#L752-L857">codegen_assert_terminator</Src>
+<Src p="compiler/rustc_codegen_llvm/src/builder.rs#L612-L653">checked_binop</Src>
+</Sources>
+
+## O que o rustc conta ao LLVM
+
+Com `-O`, a declaração de `soma` fica mais longa:
+
+```llvm
+define noundef i32 @soma(
+  ptr noalias nofree noundef nonnull readonly align 4 captures(address) %v.0,
+  i64 noundef range(i64 0, 2305843009213693952) %v.1)
+```
+
+Cada palavra é uma garantia que veio das regras do Rust. `nonnull` está ali porque uma referência nunca é nula. `noalias` e `readonly`, porque ninguém pode modificar a slice enquanto ela está emprestada com `&`. O `range` diz que não existe uma slice de `i32` com mais de 2 elevado a 61 itens, porque nenhum valor em Rust pode passar de 2 elevado a 63 bytes.
+
+Com essas informações, o LLVM transforma o laço. No assembly final, `soma` usa instruções vetoriais que somam 8 números por volta, e um laço simples cuida dos que sobram. O código em Rust só tem um `for` e um `+=`.

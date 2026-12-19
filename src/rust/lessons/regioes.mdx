@@ -1,0 +1,153 @@
+---
+title: "Como as regiões são calculadas"
+part: 4
+order: 18
+description: "O rustc descobre por quanto tempo cada referência precisa valer resolvendo um pequeno sistema de restrições. Acompanhe a conta em três programas, com os números que o próprio compilador imprime."
+quiz:
+  question: "Em `fn maior<'a, 'b>(a: &'a str, b: &'b str) -> &'a str`, por que o rustc recusa devolver `b`?"
+  options:
+    - text: "Porque ele viu uma chamada em que `b` dura menos."
+      correct: false
+      why: "Ele verifica a função sem olhar as chamadas. Nem precisa existir uma."
+    - text: "Porque nada na assinatura garante que `'b` dure tanto quanto `'a`."
+      correct: true
+      why: "Os lifetimes da assinatura são fixos. Se a conta exige uma relação que não foi declarada, é erro."
+    - text: "Porque só é possível devolver o primeiro parâmetro."
+      correct: false
+      why: "Com `'b: 'a` na assinatura, o mesmo corpo é aceito."
+---
+
+## Três listas
+
+Na lição anterior, cada empréstimo tinha um intervalo já pronto. Para chegar nele, o rustc monta três listas:
+
+1. os pontos em que cada referência ainda será usada;
+2. as relações entre as referências, como "`s` foi copiada de `r`";
+3. os empréstimos feitos, com o ponto em que começam.
+
+Escolha um programa e avance pelas etapas. As instruções, as regiões e as restrições foram copiadas de `-Zdump-mir=nll`, sem os dois lifetimes externos que toda função tem. Troquei `_1`, `_2` e `_3` por `x`, `r` e `s`, e no segundo programa continuei a numeração no bloco seguinte.
+
+<RegionLab />
+
+## Restrições
+
+Quando uma referência é copiada para outra, a original precisa durar pelo menos tanto quanto a cópia. O rustc anota isso como uma restrição entre duas regiões:
+
+```rust rust="compiler/rustc_borrowck/src/constraints/mod.rs:65,0,71,0,74,0,77,0,83,0,86" {3,5,11}
+pub struct OutlivesConstraint<'tcx> {
+    // ...
+    pub sup: RegionVid,
+    // ...
+    pub sub: RegionVid,
+    // ...
+    pub locations: Locations,
+    // ...
+    pub span: Span,
+    // ...
+    pub category: ConstraintCategory<'tcx>,
+```
+
+`sup` é a região que precisa durar mais. O campo `category` guarda o motivo, que pode ser uma atribuição, um argumento de função ou um retorno. Ele não interfere no cálculo e serve para as mensagens de erro. Quando há vários culpados possíveis, o rustc usa a categoria para escolher qual mostrar.
+
+Essas restrições são criadas pelo mesmo código que compara tipos. Nesta etapa, o rustc confere os tipos da MIR outra vez, agora com atenção aos lifetimes, que o verificador de tipos havia ignorado.
+
+## Aumentar até parar
+
+No início, cada região contém só os pontos em que a referência será usada. Depois, para cada restrição `A: B`, os pontos de `B` são acrescentados a `A`.
+
+Se `A` depende de `B` e `B` depende de `A`, as duas acabam iguais. Por isso o rustc primeiro junta esses ciclos e depois percorre os grupos em ordem, uma vez só:
+
+```rust rust="compiler/rustc_borrowck/src/region_infer/region_context.rs:876,0,878,0,880,881,882" {1,5}
+for scc_a in self.constraint_sccs.all_sccs() {
+    // ...
+    for &scc_b in self.inner.constraint_sccs.successors(scc_a) {
+        // ...
+        self.inner.scc_values.add_region(scc_a, scc_b);
+    }
+}
+```
+
+<Diagram id="rs-nll">
+O primeiro programa do laboratório. A região do empréstimo recebe os pontos de `r`, que recebe os de `s`, que recebe os da chamada.
+</Diagram>
+
+O resultado é a menor região que respeita todas as restrições.
+
+## Quando o empréstimo acaba
+
+Falta transformar regiões em uma lista de empréstimos por ponto. A partir de onde o empréstimo foi feito, o rustc anda pela função até sair da região:
+
+```rust rust="compiler/rustc_borrowck/src/dataflow.rs:349,350,0,367,368,369,0,373,374" {4,8}
+for statement_index in start..=end {
+    let location = Location { block, statement_index };
+    // ...
+    if self.regioncx.is_loan_live_at(loan_idx, location) {
+        continue;
+    }
+    // ...
+    return Some(location);
+}
+```
+
+Esse trajeto segue os blocos da MIR, e não a ordem das linhas. É a diferença para o Rust anterior a 2018, em que um empréstimo guardado em uma variável ia até o fim do bloco do código-fonte. O nome dessa análise, NLL (*non-lexical lifetimes*), vem daí: os lifetimes deixaram de depender da posição das chaves.
+
+<Sources>
+<Src p="compiler/rustc_borrowck/src/nll.rs#L114-L204">compute_regions</Src>
+<Src p="compiler/rustc_borrowck/src/region_infer/region_context.rs#L861-L883">propagate_constraints</Src>
+<Src p="compiler/rustc_borrowck/src/dataflow.rs#L281-L377">Onde cada empréstimo termina</Src>
+</Sources>
+
+## Lifetimes da assinatura
+
+```rust
+fn maior<'a, 'b>(a: &'a str, b: &'b str) -> &'a str {
+    if a.len() > b.len() { a } else { b }
+}
+```
+
+```text
+error: lifetime may not live long enough
+ --> lf.rs:2:39
+  |
+2 |     if a.len() > b.len() { a } else { b }
+  |                                       ^ function was supposed to return data with lifetime `'a` but it is returning data with lifetime `'b`
+  |
+  = help: consider adding the following bound: `'b: 'a`
+```
+
+`'a` e `'b` são escolhidos por quem chama a função, e aqui dentro eles não podem crescer. Devolver `b` cria a restrição `'b: 'a`. No fim da conta, o rustc verifica se cada relação desse tipo foi declarada na assinatura:
+
+```rust rust="compiler/rustc_borrowck/src/region_infer/region_context.rs:1510,1511,1512,1513,1514,1515,0,1519,1520" {1,2}
+for shorter_fr in self.scc_values.universal_regions_outlived_by(longer_fr_scc) {
+    if let RegionRelationCheckResult::Error = self.check_universal_region_relation(
+        longer_fr,
+        shorter_fr,
+        propagated_outlives_requirements,
+    ) {
+        // ...
+        errors_buffer.push(RegionErrorKind::RegionError {
+            longer_fr,
+```
+
+É por isso que o erro aparece na função, mesmo que todas as chamadas do programa estejam corretas.
+
+## Um programa correto que é recusado
+
+```rust
+fn pega(m: &mut HashMap<u32, String>) -> &mut String {
+    if let Some(v) = m.get_mut(&1) { return v; }
+    m.insert(1, String::new());
+    m.get_mut(&1).unwrap()
+}
+```
+
+O `insert` só roda quando `get_mut` não encontrou nada, e nesse caso ninguém guarda o empréstimo. Mesmo assim, o rustc dá o erro E0499.
+
+O motivo é que cada região tem um valor só para a função inteira. Como `v` é devolvido, a região do primeiro `get_mut` precisa durar até depois da função, e isso passa a valer também no caminho do `None`.
+
+Há uma análise mais precisa em desenvolvimento, chamada Polonius. Ela calcula quais empréstimos estão em uso em cada ponto, separando os caminhos. Com a opção instável `-Zpolonius=next`, essa mesma versão do compilador aceita a função. Sem ela, uma saída é usar `m.entry(1).or_default()`.
+
+<Sources>
+<Src p="compiler/rustc_borrowck/src/region_infer/region_context.rs#L1472-L1529">check_universal_region</Src>
+<Src p="compiler/rustc_borrowck/src/nll.rs#L148-L163">O ponto em que o Polonius entra</Src>
+</Sources>

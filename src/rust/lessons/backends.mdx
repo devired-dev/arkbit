@@ -1,0 +1,109 @@
+---
+title: "Trocar o LLVM por outro"
+part: 6
+order: 32
+description: "O LLVM não é a única forma de gerar código a partir da MIR. O rustc separa essa parte atrás de um trait, e o Cranelift é um substituto feito para compilar mais rápido em desenvolvimento."
+quiz:
+  question: "O que um backend novo precisa reescrever?"
+  options:
+    - text: "O compilador inteiro, a partir do parser."
+      correct: false
+      why: "Parser, tipos, borrow checker e otimizações de MIR são os mesmos para todos."
+    - text: "A tradução da MIR para código de máquina."
+      correct: true
+      why: "O backend recebe a lista de funções com a MIR pronta. Tudo que vem antes é compartilhado."
+    - text: "Só o linker."
+      correct: false
+      why: "O linker costuma ser o mesmo. O backend gera os arquivos objeto que ele recebe."
+---
+
+## Uma fronteira
+
+Quase todo o rustc não sabe que o LLVM existe. A comunicação passa por um trait, e quem o implementa é chamado de **backend**:
+
+```rust rust="compiler/rustc_codegen_ssa/src/traits/backend.rs:37,38,0,107,0,114,115,0,121,0,132" {4,6,10}
+pub trait CodegenBackend {
+    fn name(&self) -> &'static str;
+    // ...
+    fn codegen_crate<'tcx>(&self, tcx: TyCtxt<'tcx>) -> Box<dyn Any>;
+    // ...
+    fn join_codegen(
+        &self,
+    // ...
+    ) -> (CompiledModules, WorkProductMap);
+    // ...
+    fn link(
+```
+
+`codegen_crate` começa a gerar o código, `join_codegen` espera as threads terminarem, e `link` monta o resultado final. Os tipos `Box<dyn Any>` mostram que o rustc nem olha o que o backend devolve entre uma etapa e outra.
+
+A escolha acontece no início da compilação, pelo nome:
+
+```rust rust="compiler/rustc_interface/src/util.rs:383,384,385,386,387,388,389,390,391" {2,7,8}
+match backend {
+    filename if filename.contains('.') => {
+        load_backend_from_dylib(early_dcx, filename.as_ref())
+    }
+    "dummy" => || Box::new(DummyCodegenBackend),
+    #[cfg(feature = "llvm")]
+    "llvm" => rustc_codegen_llvm::LlvmCodegenBackend::new,
+    backend_name => get_codegen_sysroot(early_dcx, sysroot, backend_name),
+}
+```
+
+Se o nome tiver um ponto, ele é o caminho de uma biblioteca, e o rustc a carrega. Dá para criar um backend fora do repositório.
+
+<Diagram id="rs-cranelift">
+A parte de cima é comum. Só as últimas caixas mudam de um backend para outro.
+</Diagram>
+
+O repositório do rustc tem três:
+
+<Terms>
+<Term name="LLVM">O padrão. Gera o código mais rápido e atende a maior variedade de processadores.</Term>
+<Term name="Cranelift">Nasceu para compilar WebAssembly durante a execução. Faz menos otimizações e compila mais rápido.</Term>
+<Term name="GCC">Usa a biblioteca `libgccjit`. Interessa a quem precisa de um processador que o GCC atende e o LLVM não.</Term>
+</Terms>
+
+## A mesma soma nos dois
+
+Com o LLVM, o rustc chama `bx.add` para cada soma da MIR. O `bx` é um objeto genérico, e parte do código de tradução é compartilhada entre o LLVM e o GCC.
+
+O Cranelift não usa essa parte. Ele tem a própria tradução, que lê a MIR diretamente:
+
+```rust rust="compiler/rustc_codegen_cranelift/src/num.rs:159,160,161,162,163" {2}
+let val = match bin_op {
+    BinOp::Add | BinOp::AddUnchecked => b.iadd(lhs, rhs),
+    BinOp::Sub | BinOp::SubUnchecked => b.isub(lhs, rhs),
+    BinOp::Mul | BinOp::MulUnchecked => b.imul(lhs, rhs),
+    BinOp::Div => {
+```
+
+`iadd` é a instrução de soma da linguagem intermediária do Cranelift, que tem um papel parecido com o do LLVM IR.
+
+<Sources>
+<Src p="compiler/rustc_codegen_ssa/src/traits/backend.rs#L37-L150">CodegenBackend</Src>
+<Src p="compiler/rustc_interface/src/util.rs#L369-L398">get_codegen_backend</Src>
+<Src p="compiler/rustc_codegen_cranelift/src/num.rs#L134-L199">codegen_int_binop</Src>
+<Src p="compiler/rustc_codegen_cranelift/src/base.rs#L36-L150">codegen_fn</Src>
+</Sources>
+
+## O que se perde
+
+O Cranelift não tem LTO, e o código diz isso com todas as letras:
+
+```rust rust="compiler/rustc_codegen_cranelift/src/lib.rs:134,135,136" {2}
+(true, _) | (false, LtoCli::Yes | LtoCli::Fat | LtoCli::NoParam | LtoCli::Thin) => {
+    sess.dcx().fatal("LTO is not supported by rustc_codegen_cranelift")
+}
+```
+
+O programa gerado também costuma ser mais lento. Por isso a proposta é usá-lo no `cargo build` comum, durante o desenvolvimento, e continuar com o LLVM no `--release`.
+
+Não medi a diferença para esta lição, porque o Cranelift é um componente opcional, disponível só na versão nightly, e não está instalado na máquina em que fiz os testes. Se você quiser experimentar, instale `rustc-codegen-cranelift-preview` com o `rustup` e compare o tempo do seu projeto com `RUSTFLAGS="-Zcodegen-backend=cranelift"`.
+
+## O caminho completo
+
+Com isso, a trilha chega ao fim do compilador. O texto virou tokens, depois uma árvore, depois blocos da MIR. No caminho, cada nome recebeu um significado, cada expressão recebeu um tipo e cada empréstimo foi conferido. Só então o programa saiu do rustc para o backend e, de lá, para o linker.
+
+Se quiser continuar por conta própria, escolha uma das opções usadas nas lições, como `-Zunpretty=hir` ou `--emit=mir`, e rode em um programa seu. Dá para chegar longe só comparando a saída com o código que você escreveu.

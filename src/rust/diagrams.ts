@@ -269,21 +269,4 @@ export const RUST_DIAGRAMS: Record<string, GraphSpec | TimelineScene> = {
     { id: 'g', x: 680, y: 120, w: 270, t: 'libgccjit', s: 'o backend do GCC', k: 'hot' },
     { id: 'o', x: 330, y: 250, w: 300, t: 'arquivos .o', s: 'seguem para o linker', k: 'ok' },
   ], edges: [['m', 'l', { ox: -60 }], ['m', 'c'], ['m', 'g', { ox: 60 }], ['l', 'o', { ix: -60 }], ['c', 'o'], ['g', 'o', { ix: 60 }]], flow: [1, 4] },
-
-  'rs-verde': { w: 960, h: 300, nodes: [
-    { id: 'b', x: 60, y: 20, w: 250, t: 'corpo de dobro', s: 'mudou: vermelho', k: 'bad' },
-    { id: 's', x: 620, y: 20, w: 280, t: 'assinatura', s: 'refeita, igual: verde', k: 'ok' },
-    { id: 't', x: 60, y: 125, w: 250, t: 'tipos em dobro', s: 'refaz', k: 'bad' },
-    { id: 'm', x: 620, y: 125, w: 280, t: 'tipos em main', s: 'verde, vem do disco', k: 'ok' },
-    { id: 'i', x: 60, y: 230, w: 250, t: 'MIR de dobro', s: 'refaz', k: 'bad' },
-    { id: 'n', x: 620, y: 230, w: 280, t: 'borrowck de main', s: 'verde', k: 'ok' },
-  ], edges: [['b', 't'], ['t', 'i'], ['s', 'm'], ['m', 'n'], ['s', 't', { side: 'west', cls: 'ctrl' }]], flow: [2, 3] },
-
-  'rs-vec': { w: 960, h: 90, nodes: row(20, 164, 30, [
-    ['a', 'cap 4', 'no 1º push', 'hot'],
-    ['b', 'cap 8', 'no 5º', 'hot'],
-    ['c', 'cap 16', 'no 9º', 'hot'],
-    ['d', 'cap 32', 'no 17º', 'hot'],
-    ['e', 'cap 64', 'no 33º', 'hot'],
-  ]), edges: chain('a', 'b', 'c', 'd', 'e'), flow: [0, 1, 2, 3] },
 };

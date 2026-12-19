@@ -1,0 +1,130 @@
+---
+title: "O match que cobre tudo"
+part: 3
+order: 15
+description: "O rustc sabe dizer exatamente qual caso ficou de fora de um `match`, mesmo com enums dentro de tuplas. O método usado cabe em uma tabela, que você vai montar passo a passo."
+quiz:
+  question: "Por que `match x { n if n > 0 => 1, n if n <= 0 => 2 }` é recusado?"
+  options:
+    - text: "Porque falta o zero."
+      correct: false
+      why: "O segundo braço inclui o zero. Os dois juntos cobrem todos os números."
+    - text: "Porque o rustc não conta braços com `if`."
+      correct: true
+      why: "Ele não tenta entender a condição. Um braço com guarda pode falhar, então não garante a cobertura."
+    - text: "Porque `x` pode ser nulo."
+      correct: false
+      why: "Um inteiro em Rust sempre tem valor."
+---
+
+## O caso esquecido
+
+```rust
+enum Cor { Verde, Amarelo, Vermelho }
+
+fn a(c: Cor, p: bool) -> u8 {
+    match (c, p) {
+        (Cor::Verde, _) => 1,
+        (Cor::Vermelho, true) => 2,
+        (Cor::Amarelo, _) => 3,
+    }
+}
+```
+
+```text
+error[E0004]: non-exhaustive patterns: `(Cor::Vermelho, false)` not covered
+ --> pat.rs:3:11
+  |
+3 |     match (c, p) {
+  |           ^^^^^^ pattern `(Cor::Vermelho, false)` not covered
+```
+
+O rustc não disse apenas que faltava alguma coisa. Ele encontrou o valor que ficou de fora. Para isso ele usa a **THIR**, uma versão da HIR com todos os tipos preenchidos, em que cada padrão já foi convertido para uma forma única.
+
+## Uma tabela de padrões
+
+Escreva os braços como linhas e as partes do valor como colunas. No fim, acrescente uma linha que aceita qualquer coisa. Se algum valor chegar até essa linha, ele não foi coberto pelas outras.
+
+O algoritmo olha a primeira coluna, lista os casos que aparecem nela e monta uma tabela menor para cada um, sem essa coluna:
+
+<Diagram id="rs-matriz">
+A tabela do exemplo. Na parte de `Vermelho` sobra uma linha só, que aceita apenas `true`.
+</Diagram>
+
+Na tabela de `Vermelho`, a coluna que resta é um `bool`. O caso `true` está coberto. Para `false`, nenhuma linha do programa serve, e só a linha extra aceita. Voltando pelo caminho, o rustc monta a resposta: `Vermelho` e `false`.
+
+A função que faz isso é recursiva. Sem mais colunas, ela verifica quais linhas sobraram:
+
+```rust rust="compiler/rustc_pattern_analysis/src/usefulness.rs:1711,0,1715,1716,1717,1718,0,1720,1721,1722,1723,1724" {1,5,8,10}
+let Some(place) = matrix.head_place() else {
+    // ...
+    let mut useful = true; // Whether the next row is useful.
+    for (i, row) in matrix.rows_mut().enumerate() {
+        row.useful = useful;
+        row.intersects_at_least.insert_range(0..i);
+        // ...
+        useful &= row.is_under_guard;
+    }
+    return if useful && matrix.wildcard_row_is_relevant {
+        // The wildcard row is useful; the match is non-exhaustive.
+        Ok(WitnessMatrix::unit_witness())
+```
+
+Enquanto houver colunas, ela separa os casos e chama a si mesma:
+
+```rust rust="compiler/rustc_pattern_analysis/src/usefulness.rs:1733,1734,0,1738,1739,0,1748,1749" {2,5,7,8}
+let ctors = matrix.heads().map(|p| p.ctor());
+let (split_ctors, missing_ctors) = place.split_column_ctors(mcx.tycx, ctors)?;
+// ...
+let mut ret = WitnessMatrix::empty();
+for ctor in split_ctors {
+    // ...
+    let mut spec_matrix = matrix.specialize_constructor(pcx, &ctor, ctor_is_relevant)?;
+    let mut witnesses = compute_exhaustiveness_and_usefulness(mcx, &mut spec_matrix)?;
+```
+
+A cada caso assim o rustc dá o nome de **construtor**. As variantes de um enum são construtores, e também `true`, `false`, um intervalo de números ou uma slice de certo tamanho.
+
+<Sources>
+<Src p="compiler/rustc_pattern_analysis/src/usefulness.rs#L1698-L1790">compute_exhaustiveness_and_usefulness</Src>
+<Src p="compiler/rustc_pattern_analysis/src/constructor.rs#L686-L739">Constructor</Src>
+<Src p="compiler/rustc_mir_build/src/thir/pattern/check_match.rs#L30-L64">check_match</Src>
+</Sources>
+
+## Números e slices
+
+Um `u8` tem 256 valores, e um `u64` tem tantos que não seria possível testar um por um. O rustc corta a reta de números nos pontos em que algum braço começa ou termina e trata cada pedaço como um caso:
+
+```rust
+match x { 0..=9 => 1, 11..=200 => 2, 202.. => 3 }
+```
+
+```text
+error[E0004]: non-exhaustive patterns: `10_u8` and `201_u8` not covered
+```
+
+Com slices, o caso é o tamanho. Para `[] => 0, [a] => *a, [_, .., 0] => 1`, o rustc responde que falta `&[_, .., 1_u8..=u8::MAX]`, ou seja, as slices com dois itens ou mais que não terminam em zero.
+
+## Braços que nunca rodam
+
+A mesma tabela responde a outra pergunta. Uma linha que não recebe nenhum valor, porque as de cima já pegaram todos, é um braço inútil:
+
+```text
+warning: unreachable pattern
+1 | fn d(x: Option<u8>) -> u8 { match x { Some(0..=9) => 1, None => 0, Some(3) => 2, Some(_) => 4 } }
+  |                                       -----------                  ^^^^^^^ no value can reach this
+```
+
+Os dois erros saem da mesma passada. É isso que a variável `useful` do primeiro trecho registra.
+
+## O que ele não tenta
+
+Um braço com `if` pode não ser escolhido mesmo quando o padrão combina. Descobrir se vários `if` juntos cobrem tudo exigiria entender a lógica de qualquer expressão, o que não é possível em geral. A escolha do Rust é ignorar esses braços na conta e avisar:
+
+```text
+  = note: match arms with guards don't count towards exhaustivity
+```
+
+No sentido contrário, ele sabe que alguns tipos não têm valores. Em um `Result<u8, Infallible>`, o `Err` nunca pode existir. Por isso `let Ok(v) = x;` é aceito sem um `else`.
+
+O tempo dessa análise pode crescer muito em casos artificiais, porque cada coluna multiplica as tabelas. Nos programas comuns, a maioria dos casos é descartada cedo.

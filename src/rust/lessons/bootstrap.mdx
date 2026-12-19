@@ -1,0 +1,94 @@
+---
+title: "O compilador que compila a si mesmo"
+part: 6
+order: 31
+description: "O rustc é escrito em Rust, então é preciso ter um rustc para compilar o rustc. Esta lição mostra de onde vem o primeiro e por que a compilação é feita em mais de uma etapa."
+quiz:
+  question: "Por que compilar o rustc duas vezes com o mesmo código-fonte?"
+  options:
+    - text: "Para conferir se a primeira compilação teve erros."
+      correct: false
+      why: "Isso ajuda a encontrar problemas, mas não é o motivo principal."
+    - text: "Porque o primeiro foi gerado pela versão anterior do compilador."
+      correct: true
+      why: "O stage 1 tem o código novo, mas foi compilado pelo antigo. O stage 2 é compilado pelo stage 1 e já aproveita as mudanças na geração de código."
+    - text: "Porque a primeira compilação não tem otimização."
+      correct: false
+      why: "O nível de otimização é o mesmo nas duas."
+---
+
+## Quem veio primeiro
+
+Para compilar o código do rustc, você precisa de um rustc. O primeiro compilador de Rust foi escrito em OCaml, há muitos anos. Desde que o Rust passou a compilar a si mesmo, cada versão é compilada pela anterior.
+
+O repositório diz exatamente qual compilador usar para começar. No arquivo `src/stage0` da versão 1.100.0 está escrito:
+
+```text
+compiler_date=2026-10-01
+compiler_version=1.99.0
+```
+
+O script `x.py` baixa esse compilador pronto. Ele é chamado de **stage 0**.
+
+## As etapas
+
+<Diagram id="rs-stages">
+Cada compilador gera o seguinte. O código-fonte do stage 1 e do stage 2 é o mesmo, e o que muda é quem o compilou.
+</Diagram>
+
+<Terms>
+<Term name="Stage 0">O compilador baixado, da versão anterior.</Term>
+<Term name="Stage 1">O código novo, compilado pelo stage 0. Já entende as novidades da linguagem, mas o código de máquina dele foi gerado pela versão antiga.</Term>
+<Term name="Stage 2">O mesmo código novo, compilado pelo stage 1. É este que vai para os usuários.</Term>
+</Terms>
+
+Imagine que alguém melhorou a otimização de laços. O stage 1 sabe fazer essa otimização nos programas que compila, mas ele próprio não foi compilado com ela. O stage 2 foi.
+
+No código que controla esse processo, um compilador é um número de etapa e uma plataforma:
+
+```rust rust="src/bootstrap/src/core/compiler.rs:11,12,13" {2}
+pub struct Compiler {
+    pub(crate) stage: u32,
+    pub(crate) host: TargetSelection,
+```
+
+Pedir um compilador de uma etapa leva a pedir o da etapa anterior, até chegar no zero, que já está pronto:
+
+```rust rust="src/bootstrap/src/core/build_steps/compile.rs:2110,0,2117,2118,0,2282,2283,0,2327,2328" {1,3,7,10}
+if target_compiler.stage == 0 {
+    // ...
+    return target_compiler;
+}
+// ...
+let build_compiler =
+    builder.compiler(target_compiler.stage - 1, builder.config.host_target);
+// ...
+let BuiltRustc { build_compiler } =
+    builder.ensure(Rustc::new(build_compiler, target_compiler.host));
+```
+
+<Sources>
+<Src p="src/bootstrap/src/core/compiler.rs#L11-L18">Compiler</Src>
+<Src p="src/stage0">src/stage0, a versão usada para começar</Src>
+<Src p="src/bootstrap/README.md">A explicação no próprio repositório</Src>
+</Sources>
+
+## A biblioteca padrão
+
+A biblioteca padrão também precisa ser compilada a cada etapa, e ela tem uma particularidade: usa recursos internos do compilador que podem mudar a qualquer momento. Por isso a biblioteca de uma versão é compilada pelo compilador da mesma versão.
+
+Os crates do compilador, ao contrário, precisam funcionar com dois compiladores diferentes, o stage 0 e o stage 1. Quando um recurso muda entre eles, o código usa a condição `bootstrap`, que só é verdadeira na primeira etapa:
+
+```rust rust="compiler/rustc_data_structures/src/lib.rs:13,14,15" {1,3}
+#![cfg_attr(bootstrap, feature(allocator_api))]
+#![cfg_attr(bootstrap, feature(never_type))]
+#![cfg_attr(not(bootstrap), feature(allocator_ext))]
+```
+
+Quando a próxima versão sai, o stage 0 é atualizado, e essas linhas podem ser apagadas.
+
+## No dia a dia
+
+Quem trabalha no rustc raramente compila tudo. O stage 1 já tem o código novo e basta para a maioria dos testes. O stage 2 é feito nas máquinas do projeto, antes de publicar uma versão.
+
+O resultado está no seu computador. No meu, o executável `rustc` tem só 633 KB, porque o trabalho está em duas bibliotecas. `librustc_driver` tem 157 MB e contém todos os crates que você viu nesta trilha. `libLLVM` tem 199 MB.

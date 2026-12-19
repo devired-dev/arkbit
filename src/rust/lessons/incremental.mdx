@@ -1,0 +1,128 @@
+---
+title: "Compilar só o que mudou"
+part: 2
+order: 10
+description: "Na segunda compilação, o rustc aproveita as respostas da primeira. Aqui você muda uma função e vê quais partes do programa precisam ser refeitas."
+quiz:
+  question: "Você muda o valor que `preco` devolve, sem mexer na assinatura. O que acontece com os tipos de `total`, que chama `preco`?"
+  options:
+    - text: "São verificados de novo, porque `preco` mudou."
+      correct: false
+      why: "A verificação de `total` usou só a assinatura de `preco`. O corpo é outra pergunta, que `total` não fez."
+    - text: "São reaproveitados."
+      correct: true
+      why: "A assinatura foi calculada de novo e deu o mesmo resultado. Tudo que dependia só dela continua valendo."
+    - text: "São reaproveitados só se `total` estiver em outro arquivo."
+      correct: false
+      why: "A divisão em arquivos não interfere. O rustc compara itens, não arquivos."
+---
+
+## O que fica no disco
+
+Com a compilação incremental ligada, que é o padrão do `cargo build` sem `--release`, o rustc grava três coisas na pasta `target/debug/incremental`:
+
+- `dep-graph.bin`, o grafo com todas as perguntas e as ligações entre elas;
+- `query-cache.bin`, as respostas de algumas delas;
+- os arquivos `.o`, com o código de máquina já pronto.
+
+No grafo, cada resposta é representada por uma **impressão digital**, um hash de 128 bits. Para saber se uma resposta mudou, basta comparar dois hashes. A resposta antiga nem precisa estar guardada.
+
+```rust rust="compiler/rustc_data_structures/src/fingerprint.rs:13"
+pub struct Fingerprint(u64, u64);
+```
+
+## Verde e vermelho
+
+Na compilação seguinte, cada nó do grafo recebe uma cor. **Verde** significa que a resposta é igual à da vez passada. **Vermelho** significa que ela mudou. No começo, todos estão sem cor.
+
+<IncrLab />
+
+Em cada opção do laboratório, o resultado final é o que o rustc 1.100 informou para esse mesmo programa. Conferi com um atributo interno, `#[rustc_clean]`, que os testes do compilador usam para saber quais respostas mudaram.
+
+## Provar que não mudou
+
+Quando alguém faz uma pergunta que existia na vez passada, o rustc tenta pintá-la de verde sem calcular nada. Ele olha para as perguntas das quais ela dependia:
+
+```rust rust="compiler/rustc_middle/src/dep_graph/graph.rs:957,958,0,961,962,963,964,0,968,0,971,972,0,977,978,979,980,981,0,984,985,986,987,988,989" {1,4,9,15}
+for parent_dep_node_index in self.previous.edge_targets_from(prev_dep_node_index) {
+    match self.colors.get(parent_dep_node_index) {
+        // ...
+        DepNodeColor::Green(parent_index) => {
+            edges.push(parent_index);
+            continue;
+        }
+        // ...
+        DepNodeColor::Red => return None,
+        // ...
+        DepNodeColor::Unknown => {}
+    }
+    // ...
+    if !tcx.is_eval_always(parent_dep_node.kind)
+        && let Some(parent_index) = self.try_mark_previous_green(
+            tcx,
+            parent_dep_node_index,
+            Some(&frame),
+            // ...
+            edges.buf,
+        )
+    {
+        edges.push(parent_index);
+        continue;
+    }
+```
+
+Se todas as dependências forem verdes, o nó também é. Uma dependência vermelha encerra a tentativa. Se ela ainda não tem cor, o rustc faz a mesma análise nela primeiro.
+
+Pode acontecer de não ser possível provar nada sobre uma dependência. Nesse caso ela é calculada de novo, e o rustc compara o hash novo com o antigo:
+
+```rust rust="compiler/rustc_middle/src/dep_graph/graph.rs:799,800,0,803,804,0,807,808" {2,4,7}
+let is_green = if let Some(value_fingerprint) = value_fingerprint {
+    if value_fingerprint == self.previous.value_fingerprint_for_index(prev_index) {
+        // ...
+        true
+    } else {
+        // ...
+        false
+    }
+```
+
+É esta parte que economiza mais trabalho. Uma pergunta que foi refeita e deu a mesma resposta fica verde, e quem dependia dela não precisa ser refeito. No laboratório, a assinatura de `preco` é recalculada quando o corpo muda, e o recálculo para ali.
+
+<Sources>
+<Src p="compiler/rustc_middle/src/dep_graph/graph.rs#L909-L939">try_mark_green</Src>
+<Src p="compiler/rustc_middle/src/dep_graph/graph.rs#L943-L1035">try_mark_previous_green</Src>
+<Src p="compiler/rustc_middle/src/dep_graph/graph.rs#L791-L835">alloc_and_color_node, onde os hashes são comparados</Src>
+</Sources>
+
+## Como o grafo é montado
+
+As ligações são anotadas durante a compilação, sem que o autor de cada pergunta precise declarar nada. Enquanto uma resposta é calculada, há uma lista aberta. Toda vez que o código lê a resposta de outra pergunta, ela entra na lista:
+
+```rust rust="compiler/rustc_middle/src/dep_graph/graph.rs:387,388,389,0,394,395,0,397,398,399" {5,8}
+let (result, task_deps) = if tcx.is_eval_always(dep_node.kind) {
+    (with_deps(TaskDepsRef::EvalAlways, op), None)
+} else {
+    // ...
+    (with_deps(TaskDepsRef::Allow(&task_deps), op), Some(task_deps.into_inner()))
+};
+// ...
+let edges: &[DepNodeIndex] = task_deps.as_ref().map_or(&[], |deps| deps.edges());
+let dep_node_index =
+    self.hash_result_and_alloc_node(tcx, dep_node, edges, &result, hash_result);
+```
+
+Isso só funciona se não houver caminhos escondidos. Se uma resposta dependesse da hora do sistema ou de uma variável global, o rustc não saberia quando refazê-la. Por isso, até a leitura de uma variável de ambiente com `env!` é registrada.
+
+## O que usar no dia a dia
+
+A partir daí dá para prever o custo de cada tipo de mudança. Mexer no corpo de uma função refaz pouca coisa. Mudar a assinatura de uma função refaz quem a chama. Mudar um tipo usado no crate inteiro refaz quase tudo.
+
+Um comentário em uma linha separada, acima da função, não muda nenhuma das respostas do laboratório, apesar de mudar a posição de tudo que vem depois. O rustc guarda as posições em relação ao começo de cada item, e não do arquivo. O código de máquina ainda pode ser refeito se contiver números de linha, como os das mensagens de panic e os das informações de depuração.
+
+Essa análise vale dentro de um crate. Entre crates, o cargo é quem decide se um crate precisa ser recompilado.
+
+<Sources>
+<Src p="compiler/rustc_middle/src/dep_graph/graph.rs#L368-L405">with_task</Src>
+<Src p="compiler/rustc_query_impl/src/execution.rs#L470-L515">execute_job_incr</Src>
+<Src p="compiler/rustc_query_impl/src/execution.rs#L521-L586">Carregar a resposta do disco</Src>
+</Sources>

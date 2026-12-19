@@ -1,50 +1,49 @@
 ---
-title: "Uma async fn é um enum"
+title: "De async fn a máquina de estados"
 part: 4
-order: 12
-description: "O compilador corta a função em cada `.await` e guarda o que atravessa o corte."
+order: 21
+description: "Uma função `async` consegue parar no meio e continuar depois. Para isso, o rustc a divide em pedaços, um para cada `.await`, e guarda em uma struct as variáveis que serão usadas mais tarde."
 quiz:
   question: "Você chama `conta()` e ignora o retorno. O que executa?"
   options:
     - text: "Tudo até o primeiro `.await`."
       correct: false
-      why: "É assim em JavaScript. Em Rust a chamada só monta o valor inicial."
+      why: "É assim em JavaScript. Em Rust a chamada só cria o valor inicial."
     - text: "Nada."
       correct: true
-      why: "Você recebe um future no estado `Unresumed`. O corpo só anda quando alguém chama `poll`."
-    - text: "Tudo, numa thread separada."
+      why: "Você recebe um future no estado `Unresumed`. O corpo só roda quando alguém chama `poll`."
+    - text: "Tudo, em uma thread separada."
       correct: false
-      why: "A linguagem não cria threads. Isso seria trabalho de um runtime, e ele também precisaria receber o future."
+      why: "O rustc não cria threads. Isso seria trabalho de um runtime, e ele também precisaria receber o future."
 ---
 
-## O await por dentro
+## O await some na HIR
 
-Na HIR, `.await` já desapareceu. No lugar dele ficou um laço:
+Uma função comum, quando retorna, perde as variáveis locais. Uma função `async` precisa retornar no meio do caminho, para deixar outras tarefas rodarem, e depois continuar de onde parou.
+
+O primeiro passo é transformar cada `.await` em um laço. Isso acontece na passagem da AST para a HIR. De forma simplificada, o resultado é este:
 
 ```rust
-loop {
-    match poll(Pin::new(&mut futuro), contexto) {
-        Poll::Ready(valor) => break valor,
-        Poll::Pending => {}
+match into_future(expr) {
+    mut __awaitee => loop {
+        match poll(new_unchecked(&mut __awaitee), get_context(contexto)) {
+            Ready(result) => break result,
+            Pending => {}
+        }
+        contexto = yield ();
     }
-    contexto = yield;
 }
 ```
 
-Pergunta se está pronto. Se estiver, sai com o valor. Se não, suspende a função e, ao ser retomada, pergunta de novo. O trait por trás tem um método:
+O laço chama `poll` para saber se o valor já está pronto. Se estiver, sai com ele. Se não, executa `yield`, que suspende a função. Quando ela for retomada, o laço pergunta outra vez.
 
-```rust rust="library/core/src/future/future.rs:37,0,41,0,113,114" {5}
-pub trait Future {
-    // ...
-    type Output;
-    // ...
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output>;
-}
-```
+`yield` não existe no Rust estável. É uma construção interna, e a MIR tem um terminador com esse nome.
 
-O `yield` é que precisa de mágica, porque uma função comum não sabe parar no meio e devolver a pilha. Quem cuida dele é o passe `StateTransform`, o mesmo da lista na lição sobre MIR.
+<Sources>
+<Src p="compiler/rustc_ast_lowering/src/expr.rs#L1000-L1199">make_lowered_await</Src>
+</Sources>
 
-## Cortar em estados
+## Dividir em estados
 
 ```rust
 async fn conta() -> u32 {
@@ -56,7 +55,7 @@ async fn conta() -> u32 {
 }
 ```
 
-Cada `.await` vira um ponto de parada numerado. Os três primeiros números são reservados:
+Nenhum processador sabe executar um `yield`. O passe `StateTransform` o substitui por instruções comuns. Ele numera cada ponto de parada, e os três primeiros números são reservados:
 
 ```rust rust="compiler/rustc_middle/src/ty/sty.rs:86,0,88,0,90,0,94" {1,3,5}
 const UNRESUMED: usize = 0;
@@ -69,10 +68,10 @@ const RESERVED_VARIANTS: usize = 3;
 ```
 
 <Diagram id="rs-async">
-Os estados de `conta`. Cada `poll` entra pelo estado atual e anda até a próxima parada.
+Os estados de `conta`. Cada chamada a `poll` começa no estado atual e segue até a próxima parada.
 </Diagram>
 
-Onde havia `yield` fica uma gravação do estado e um `return`:
+No lugar de cada `yield`, o passe grava o número do estado e retorna:
 
 ```rust rust="compiler/rustc_mir_transform/src/coroutine/mod.rs:500,0,503,0,505,0,535,536,537" {3,8,9}
 TerminatorKind::Yield { ref value, resume, mut resume_arg, drop } => {
@@ -86,14 +85,14 @@ TerminatorKind::Yield { ref value, resume, mut resume_arg, drop } => {
     data.terminator_mut().kind = TerminatorKind::Return;
 ```
 
-E no começo da função entra um `switch` que pula para o lugar certo. Está visível na MIR de `conta`:
+No começo da função, ele coloca um desvio que lê esse número e pula para o lugar certo. Na MIR de `conta`:
 
 ```rust
 _41 = discriminant((*_42));
 switchInt(move _41) -> [0: bb25, 1: bb24, 2: bb23, 3: bb21, 4: bb22, otherwise: bb5];
 ```
 
-Com um executor de brinquedo, que só chama `poll` em laço, a saída foi esta:
+Os estados 3 e 4 são os dois `.await`. Escrevi um executor mínimo, que chama `poll` até terminar, e a saída foi esta:
 
 ```text
 nada rodou ainda
@@ -104,17 +103,16 @@ poll 3: pendente
 poll 4: pronto 15
 ```
 
-Entre o `poll 2` e o 3 a função andou do primeiro `.await` ao segundo e parou de novo.
+No `poll 3`, a função continuou depois do primeiro `.await`, imprimiu `a = 7` e parou no segundo.
 
 <Sources>
-<Src p="compiler/rustc_ast_lowering/src/expr.rs#L1000-L1199">make_lowered_await, com o laço</Src>
 <Src p="compiler/rustc_mir_transform/src/coroutine/mod.rs#L484-L543">Trocar yield por return</Src>
 <Src p="compiler/rustc_mir_transform/src/coroutine/mod.rs#L868-L950">create_coroutine_resume_function</Src>
 </Sources>
 
-## O que precisa ser guardado
+## Quais variáveis guardar
 
-A pilha some a cada `return`. Então toda variável usada antes e depois de um `.await` tem de morar no future. O rustc descobre quais são com uma análise de uso em cada ponto de parada:
+As variáveis que serão usadas depois de um `.await` não podem ficar na pilha, que é desmontada a cada retorno. Elas passam a ser campos do future. O rustc descobre quais são com uma análise de uso em cada ponto de parada:
 
 ```rust rust="compiler/rustc_mir_transform/src/coroutine/layout.rs:113,114,0,118,119,0,154,0,156" {2,5,7}
 for (block, data) in body.basic_blocks.iter_enumerated() {
@@ -128,7 +126,7 @@ for (block, data) in body.basic_blocks.iter_enumerated() {
     live_locals_at_suspension_points.push(live_locals);
 ```
 
-O resultado é o layout de um enum, e `-Zprint-type-sizes` mostra campo por campo:
+O future tem, então, um conjunto de campos para cada estado. A opção `-Zprint-type-sizes` mostra todos. Tirei desta saída as linhas de alinhamento:
 
 ```text
 type: `{async fn body of conta()}`: 112 bytes
@@ -142,33 +140,32 @@ type: `{async fn body of conta()}`: 112 bytes
         local `.__awaitee`: 4 bytes
 ```
 
-`__awaitee` é o future que está sendo esperado, guardado dentro do seu. Futures ficam aninhados assim, e um que espera outro que espera outro é um único bloco de memória.
+`__awaitee` é o future que está sendo esperado. Ele fica guardado dentro do seu.
 
-Os 100 bytes de `grande` estão ali por causa de uma leitura na última linha. Lendo `grande[0]` num bloco antes do `.await`, e guardando só o resultado, o future caiu de 112 para 12 bytes. Quando um `tokio::spawn` aparece pesado num perfil de memória, vale procurar um buffer atravessando um `.await`.
+Os 100 bytes de `grande` estão nos dois estados por causa da última linha da função, que ainda lê `grande[0]`. Fiz a leitura antes do primeiro `.await`, guardando só o resultado, e o future passou de 112 para 12 bytes. Vale lembrar disso quando um future ficar grande demais.
 
-## Pin e waker
+<Sources>
+<Src p="compiler/rustc_mir_transform/src/coroutine/layout.rs#L83-L184">locals_live_across_suspend_points</Src>
+</Sources>
 
-Sobraram duas peças na assinatura de `poll`.
+## Por que o future não pode ser movido
 
-Uma variável do future pode apontar para outra, por exemplo um `&grande` guardado entre dois `.await`. Se o future mudasse de endereço, a referência apontaria para o lugar antigo. O `Pin` é a promessa de que ele não vai mais se mexer.
+Uma variável guardada pode ser uma referência para outra:
 
-O `Context` carrega o **waker**. Um future que devolve `Pending` fica com a obrigação de chamar `wake` quando valer a pena tentar de novo. Sem isso o executor teria de perguntar sem parar, como fez o meu. O trait é pequeno a ponto de caber num exemplo:
-
-```rust rust="library/alloc/src/task.rs:95,0,98,0,108,109,110,111" {3}
-pub trait Wake {
-    // ...
-    fn wake(self: Arc<Self>);
-    // ...
-    fn wake_by_ref(self: &Arc<Self>) {
-        self.clone().wake();
-    }
+```rust
+async fn f() -> u8 {
+    let g = [1u8; 4];
+    let r = &g;
+    std::future::ready(()).await;
+    r[0]
 }
 ```
 
-Nada disso traz um executor. A biblioteca padrão define o contrato e para aí; quem chama `poll`, em que thread e em que ordem, fica para o tokio e os demais.
+Aqui `r` aponta para `g`, e os dois estão dentro do mesmo future. Se ele mudasse de lugar na memória, `r` ficaria apontando para o endereço antigo. Para impedir isso, o rustc não implementa `Unpin` para nenhum corpo de função `async`. Uma função que exija `Unpin` recusa o future:
 
-<Sources>
-<Src p="library/core/src/future/future.rs#L37-L114">Future</Src>
-<Src p="compiler/rustc_mir_transform/src/coroutine/layout.rs#L83-L184">locals_live_across_suspend_points</Src>
-<Src p="library/alloc/src/task.rs#L95-L111">Wake</Src>
-</Sources>
+```text
+error[E0277]: `{async fn body of f()}` cannot be unpinned
+  = note: consider using the `pin!` macro
+```
+
+Quem for chamar `poll` precisa antes fixar o future com `pin!` ou `Box::pin`, e a partir daí o verificador de tipos não deixa mais movê-lo.

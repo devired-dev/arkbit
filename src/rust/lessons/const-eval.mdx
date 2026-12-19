@@ -1,0 +1,159 @@
+---
+title: "Executar código durante a compilação"
+part: 4
+order: 20
+description: "Para calcular uma `const`, o rustc executa o seu código com um interpretador que faz parte do compilador. Você vai ver como ele funciona e por que ele consegue apontar erros de memória."
+quiz:
+  question: "Com `const X: u64 = fib(50)`, o que existe no binário?"
+  options:
+    - text: "Uma chamada a `fib`, feita quando o programa começa."
+      correct: false
+      why: "Rust não executa código antes do `main` para preparar constantes."
+    - text: "Só o resultado, 12586269025."
+      correct: true
+      why: "O rustc executou `fib` durante a compilação e guardou o número."
+    - text: "O resultado e uma cópia de `fib` para conferir."
+      correct: false
+      why: "Não há nada para conferir depois. Se `fib` não for usada em outro lugar, ela nem entra no binário."
+---
+
+## Um resultado pronto
+
+```rust
+pub const fn fib(n: u32) -> u64 {
+    let (mut a, mut b, mut i) = (0, 1, 0);
+    while i < n { let t = a + b; a = b; b = t; i += 1; }
+    a
+}
+
+pub fn pega() -> u64 { const X: u64 = fib(50); X }
+```
+
+Compilei com otimização e olhei o assembly de `pega`:
+
+```asm
+movabs rax, 12586269025
+ret
+```
+
+O laço não está lá. O rustc rodou `fib(50)` enquanto compilava. Isso também acontece com otimização desligada, porque o valor de uma `const` faz parte do significado do programa. Ela pode, por exemplo, ser o tamanho de um array, e nesse caso o rustc precisa do número para terminar de verificar os tipos.
+
+## Um interpretador de MIR
+
+O código ainda não foi compilado nesse momento, então não há como executá-lo no processador. O rustc lê a MIR da função e faz o que cada instrução manda. O laço principal é este:
+
+```rust rust="compiler/rustc_const_eval/src/const_eval/eval_queries.rs:123,124,125,126,127" {1}
+while ecx.step()? {
+    if CTRL_C_RECEIVED.load(Relaxed) {
+        throw_exhaust!(Interrupted);
+    }
+}
+```
+
+Cada `step` executa um passo do bloco atual ou, no fim do bloco, a decisão de para onde ir:
+
+```rust rust="compiler/rustc_const_eval/src/interpret/step.rs:53,0,55,0,57,0,61,62,63,0,67,68" {5,7,11}
+let basic_block = &self.body().basic_blocks[loc.block];
+// ...
+if let Some(stmt) = basic_block.statements.get(loc.statement_index) {
+    // ...
+    self.eval_statement(stmt)?;
+    // ...
+    self.frame_mut().loc.as_mut().left().unwrap().statement_index += 1;
+    return interp_ok(true);
+}
+// ...
+let terminator = basic_block.terminator();
+self.eval_terminator(terminator)?;
+```
+
+Uma conta como `a + b` lê os dois operandos, calcula e grava o resultado:
+
+```rust rust="compiler/rustc_const_eval/src/interpret/step.rs:188,189,190,191,192,193,194,195,196" {3,5,6}
+BinaryOp(bin_op, (ref left, ref right)) => {
+    let layout = util::binop_left_homogeneous(bin_op).then_some(dest.layout);
+    let left = self.read_immediate(&self.eval_operand(left, layout)?)?;
+    let layout = util::binop_right_homogeneous(bin_op).then_some(left.layout);
+    let right = self.read_immediate(&self.eval_operand(right, layout)?)?;
+    let result = self.binary_op(bin_op, &left, &right)?;
+    assert_eq!(result.layout, dest.layout, "layout mismatch for result of {bin_op:?}");
+    self.write_immediate(*result, &dest)?;
+}
+```
+
+<Diagram id="rs-interp">
+O interpretador tem a própria pilha e a própria memória. Nada do programa é executado pelo processador diretamente.
+</Diagram>
+
+<Sources>
+<Src p="compiler/rustc_const_eval/src/interpret/step.rs#L41-L75">step</Src>
+<Src p="compiler/rustc_const_eval/src/const_eval/eval_queries.rs#L94-L130">eval_body_using_ecx</Src>
+</Sources>
+
+## Uma memória que sabe mais
+
+A memória do interpretador guarda mais informação que a do computador:
+
+```rust rust="compiler/rustc_middle/src/mir/interpret/allocation.rs:95,0,98,0,103,0,107,0,110" {3,5,7}
+pub struct Allocation<Prov: Provenance = CtfeProvenance, Extra = (), Bytes = Box<[u8]>> {
+    // ...
+    bytes: Bytes,
+    // ...
+    provenance: ProvenanceMap<Prov>,
+    // ...
+    init_mask: InitMask,
+    // ...
+    pub align: Align,
+```
+
+Além dos bytes, ela anota quais já foram preenchidos e quais fazem parte de um ponteiro. Com isso, o rustc reconhece erros que em um programa comum passariam despercebidos. Esta constante lê 4 bytes de um array de 2:
+
+```rust
+const P: u32 = unsafe { let x = [0u8; 2]; *(x.as_ptr() as *const u32) };
+```
+
+```text
+error[E0080]: memory access failed: attempting to access 4 bytes, but got alloc9 which is only 2 bytes from the end of the allocation
+```
+
+Os enganos mais comuns também viram erros de compilação, com o mesmo código:
+
+```text
+error[E0080]: index out of bounds: the length is 3 but the index is 5
+error[E0080]: attempt to compute `i32::MAX + 1_i32`, which would overflow
+```
+
+O Miri, ferramenta usada para procurar erros em código `unsafe`, é construído sobre esse mesmo interpretador. Ele executa o programa inteiro dessa forma.
+
+## E se não terminar
+
+O rustc não tem como saber se um laço vai acabar. Ele conta as voltas de laço e as chamadas de função. Quando a soma chega a dois milhões, emite um aviso que por padrão é tratado como erro:
+
+```rust rust="compiler/rustc_const_eval/src/const_eval/machine.rs:37"
+const LINT_TERMINATOR_LIMIT: usize = 2_000_000;
+```
+
+```text
+error: constant evaluation is taking a long time
+  = note: `#[deny(long_running_const_eval)]` on by default
+```
+
+Se a demora for esperada, você pode desligar o aviso. Testei com um laço de 50 milhões de voltas, e a compilação levou 35 segundos. Interpretar é bem mais lento do que executar código compilado.
+
+## Constantes em código genérico
+
+Uma constante pode depender de um parâmetro genérico:
+
+```rust
+impl<const N: usize> Buf<N> {
+    const OK: () = assert!(N.is_power_of_two(), "N precisa ser potencia de 2");
+    fn new() -> Self { let () = Self::OK; Buf([0; N]) }
+}
+```
+
+Aqui o valor só pode ser calculado quando `N` for conhecido. Com `Buf::<100>`, a compilação falha e mostra a mensagem do `assert!`. Mas o `cargo check` não mostra esse erro, porque ele para antes da etapa que descobre quais versões de cada função genérica o programa usa. É uma das poucas situações em que o `check` passa e o `build` falha.
+
+<Sources>
+<Src p="compiler/rustc_middle/src/mir/interpret/allocation.rs#L95-L117">Allocation</Src>
+<Src p="compiler/rustc_const_eval/src/const_eval/machine.rs#L989-L1045">A contagem de passos</Src>
+</Sources>

@@ -1,25 +1,29 @@
 ---
-title: "Entregar para o LLVM"
-part: 3
-order: 10
-description: "O crate é fatiado para várias threads trabalharem juntas. O preço aparece na otimização."
+title: "Dividir o trabalho entre threads"
+part: 5
+order: 25
+description: "O rustc divide o crate em partes para gerar código em várias threads ao mesmo tempo. A lição mede quanto isso economiza, o que se perde na otimização e quais partes nem precisam ser refeitas."
 quiz:
   question: "Por que `codegen-units = 1` costuma deixar o programa mais rápido e a compilação mais lenta?"
   options:
     - text: "Porque liga um nível de otimização a mais."
       correct: false
-      why: "O nível é o mesmo. Muda o tamanho do pedaço que o LLVM enxerga de cada vez."
-    - text: "Porque o LLVM vê o crate todo, mas numa thread só."
+      why: "O nível é o mesmo. Muda o tamanho da parte que o LLVM enxerga de cada vez."
+    - text: "Porque o LLVM vê o crate todo, mas em uma thread só."
       correct: true
-      why: "Com tudo no mesmo módulo há mais chance de inlining, e nada para dividir entre os núcleos."
+      why: "Com tudo junto há mais chances de inline, mas não há como dividir o trabalho entre os núcleos."
     - text: "Porque desliga a compilação incremental."
       correct: false
-      why: "São opções separadas, ainda que as duas mexam no número de fatias."
+      why: "São opções separadas, embora as duas mudem o número de partes."
 ---
 
-## Fatias
+## Codegen units
 
-O LLVM otimiza um módulo por vez, e cada módulo ocupa uma thread. Para usar os núcleos da máquina, o rustc divide as funções do crate em **codegen units**, as CGUs. A primeira divisão segue os módulos do seu código. Se sobrarem fatias demais, as menores são fundidas:
+Agora o rustc tem a lista de funções que o programa precisa. Ele vai entregá-las ao LLVM, que gera o código de máquina e costuma ser a parte mais demorada de uma compilação otimizada.
+
+O LLVM trabalha com um **módulo** por vez, em uma thread. Para usar os outros núcleos do processador, o rustc divide as funções em grupos, chamados de **codegen units** ou CGUs, e cria um módulo para cada um.
+
+A primeira divisão segue os módulos do seu código. Se houver grupos demais, os menores são unidos:
 
 ```rust rust="compiler/rustc_monomorphize/src/partitioning.rs:344,345,0,347" {2,4}
 let max_codegen_units = cx.tcx.sess.codegen_units().as_usize();
@@ -28,7 +32,7 @@ while codegen_units.len() > max_codegen_units {
     codegen_units.sort_by_key(|cgu| cmp::Reverse(cgu.size_estimate()));
 ```
 
-O limite padrão é 16, ou 256 na compilação incremental. O motivo do número maior está num comentário ao lado do valor: com fatias pequenas, uma mudança de uma linha estraga menos coisa.
+O máximo padrão é 16. Na compilação incremental ele sobe para 256, porque grupos menores fazem com que uma mudança pequena invalide menos código:
 
 ```rust rust="compiler/rustc_session/src/session.rs:1186,1187,1188" {2}
 if self.opts.incremental.is_some() {
@@ -37,10 +41,10 @@ if self.opts.incremental.is_some() {
 ```
 
 <Diagram id="rs-cgu">
-Uma thread escreve LLVM IR, e as outras otimizam cada módulo assim que ele fica pronto.
+Uma thread escreve o LLVM IR, e as outras otimizam cada módulo assim que ele fica pronto.
 </Diagram>
 
-A ordem em que as fatias são processadas também foi pensada. Elas são ordenadas por tamanho e depois intercaladas, uma grande e uma pequena, para que o LLVM nunca fique só com as enormes na mão, o que consumiria memória demais:
+Os grupos não são processados do maior para o menor. O rustc alterna um grande e um pequeno. Se todos os grandes ficassem juntos, o consumo de memória subiria demais:
 
 ```rust rust="compiler/rustc_codegen_ssa/src/base.rs:790,791,0,793,794" {2,5}
 let mut sorted_cgus = codegen_units.iter().collect::<Vec<_>>();
@@ -56,81 +60,70 @@ first_half.iter().interleave(second_half.iter().rev()).copied().collect()
 <Src p="compiler/rustc_codegen_ssa/src/base.rs#L715-L916">codegen_crate</Src>
 </Sources>
 
-## Declarar, depois definir
+## Quanto isso economiza
 
-Cada fatia passa duas vezes pela sua lista. Na primeira só declara os nomes, na segunda escreve os corpos. Assim duas funções que se chamam mutuamente não dependem de ordem:
+Gerei um arquivo de 12 mil linhas e o compilei com `-O` em uma máquina de 12 CPUs, mudando só o número de CGUs:
 
-```rust rust="compiler/rustc_codegen_llvm/src/base.rs:116,117,118,119,120,121,122,123,124,0,127,128,129" {3,12}
-let mono_items = cx.codegen_unit.items_in_deterministic_order(cx.tcx);
-for &(mono_item, data) in &mono_items {
-    mono_item.predefine::<Builder<'_, '_, '_>>(
-        &mut cx,
-        cgu_name.as_str(),
-        data.linkage,
-        data.visibility,
-    );
-}
-// ...
-for &(mono_item, item_data) in &mono_items {
-    mono_item.define::<Builder<'_, '_, '_>>(&mut cx, cgu_name.as_str(), item_data);
-}
-```
+| CGUs | Tempo total | Tempo de CPU |
+| --- | --- | --- |
+| 1 | 29,2 a 29,5 s | cerca de 28 s |
+| 4 | 13,5 a 13,8 s | cerca de 31 s |
+| 16 | 9,8 a 10,1 s | 40 a 41 s |
+| 64 | 10,2 a 11,4 s | 50 a 52 s |
 
-A tradução do corpo é quase mecânica, já que a MIR foi desenhada perto do que o LLVM quer. Um bloco vira um bloco. Um `Add` vira um `add`:
+<Diagram id="rs-jobs">
+O mesmo trabalho com 1, 4 e 16 partes. A compilação termina antes, mas a soma do trabalho de todas as threads aumenta.
+</Diagram>
 
-```rust rust="compiler/rustc_codegen_ssa/src/mir/rvalue.rs:901,902,903,904,905,906,907" {5}
-mir::BinOp::Add => {
-    if is_float {
-        bx.fadd(lhs, rhs)
-    } else {
-        bx.add(lhs, rhs)
-    }
-}
-```
+Com 16 partes, a compilação levou um terço do tempo. O trabalho total, porém, cresceu. Cada módulo repete algumas preparações, e funções pequenas são copiadas para vários deles. Com 64, a máquina já não tinha núcleos para aproveitar a divisão.
 
-## O overflow que some
+Há também um custo para o programa final. Uma função só pode ser copiada para dentro de outra se as duas estiverem no mesmo módulo. Uma lição mais adiante mostra como o rustc recupera parte dessas oportunidades.
 
-Nem tudo é tradução. Pegue `fn mais_um(x: i32) -> i32 { x + 1 }`. Sem otimização, a MIR tem uma soma com teste e um `assert`, e o LLVM IR sai assim:
+## Reaproveitar um módulo inteiro
 
-```llvm
-%0 = call { i32, i1 } @llvm.sadd.with.overflow.i32(i32 %x, i32 1)
-%_2.1 = extractvalue { i32, i1 } %0, 1
-br i1 %_2.1, label %panic, label %bb1
-```
-
-Com `-O`, sobra isto:
-
-```llvm
-%_0 = add i32 %x, 1
-ret i32 %_0
-```
-
-A checagem de estouro vem ligada em debug e desligada em release, e a mesma MIR precisa servir aos dois: as funções genéricas da biblioteca padrão, por exemplo, já chegam prontas na sua máquina. Por isso quem decide é a geração de código, ao encontrar o `assert`:
-
-```rust rust="compiler/rustc_codegen_ssa/src/mir/block.rs:772,773,774,0,777,778,779" {1,2,6}
-if !bx.sess().overflow_checks() && msg.is_optional_overflow_check() {
-    const_cond = Some(expected);
-}
-// ...
-if const_cond == Some(expected) {
-    return helper.funclet_br(self, bx, target, mergeable_succ, &[]);
-}
-```
-
-Com a opção desligada, a condição é dada como satisfeita e o bloco de panic nunca é criado. O teste de limite do `v[i]` passa pela mesma função e fica, porque `is_optional_overflow_check` só vale para aritmética. Nesse caso, quem às vezes consegue eliminá-lo é o LLVM, ao provar que `i` nunca passa do tamanho.
-
-<Sources>
-<Src p="compiler/rustc_codegen_llvm/src/base.rs#L63-L222">compile_codegen_unit</Src>
-<Src p="compiler/rustc_codegen_ssa/src/mir/mod.rs#L203-L386">codegen_mir</Src>
-<Src p="compiler/rustc_codegen_ssa/src/mir/block.rs#L752-L857">codegen_assert_terminator</Src>
-</Sources>
-
-## Pular a fatia inteira
-
-Antes de gerar uma fatia, o rustc pergunta ao grafo de dependências se algo nela mudou desde a última vez. É a mesma `try_mark_green` da lição sobre queries. Se a fatia está verde, o arquivo objeto que ficou no disco é reaproveitado e o LLVM nem é chamado:
+Antes de gerar um módulo, o rustc consulta o grafo de dependências:
 
 ```rust rust="compiler/rustc_codegen_ssa/src/base.rs:1283" {1}
 if tcx.dep_graph.try_mark_green(tcx, &dep_node).is_some() {
 ```
 
-Nessa etapa é que se ganha mais tempo, porque o LLVM costuma ser a parte mais demorada de um `cargo build --release`. Também é por isso que uma função genérica muito usada atrapalha: suas cópias se espalham por várias fatias, e mudar uma linha dela invalida todas.
+Se nada do que o módulo usa mudou, ele fica verde. O arquivo `.o` da compilação anterior é aproveitado, e o LLVM nem é chamado para aquele grupo.
+
+Uma função genérica usada em muitos lugares pode ter cópias em vários módulos. Mudar uma linha dela faz com que todos precisem ser refeitos.
+
+## As outras etapas em paralelo
+
+As etapas anteriores, como a verificação de tipos, rodam em uma thread só por padrão. Desde que tudo passou a funcionar por queries, é possível dividir esse trabalho também, porque a verificação de cada função é uma pergunta separada:
+
+```rust rust="compiler/rustc_data_structures/src/sync/parallel.rs:106,107,108,109,0,111,0,114,115,116,117,118,119" {6,9,10}
+pub fn par_join<A, B, RA: DynSend, RB: DynSend>(oper_a: A, oper_b: B) -> (RA, RB)
+where
+    A: FnOnce() -> RA + DynSend,
+    B: FnOnce() -> RB + DynSend,
+    // ...
+    if let Some(proof) = mode::check_dyn_thread_safe() {
+        // ...
+        let (a, b) = parallel_guard(|guard| {
+            rustc_thread_pool::join(
+                move || guard.run(move || proof.derive(oper_a.into_inner()())),
+                move || guard.run(move || proof.derive(oper_b.into_inner()())),
+            )
+        });
+```
+
+Se uma thread precisa de uma resposta que outra está calculando, ela espera. Duas threads podem acabar esperando uma pela outra, e nesse caso o rustc procura um ciclo entre as perguntas, como o das constantes circulares.
+
+No mesmo arquivo, só com as verificações e sem gerar código, medi com a opção `--jobs-frontend`:
+
+| Threads | Tempo |
+| --- | --- |
+| 1 | 3,0 s |
+| 2 | 2,0 a 2,1 s |
+| 4 | 1,3 a 1,4 s |
+| 8 | 1,0 s |
+
+<Sources>
+<Src p="compiler/rustc_codegen_ssa/src/base.rs#L1255-L1298">determine_cgu_reuse</Src>
+<Src p="compiler/rustc_data_structures/src/sync/parallel.rs#L106-L186">par_join e par_for_each_in</Src>
+<Src p="compiler/rustc_query_impl/src/job.rs#L438-L450">break_query_cycle</Src>
+</Sources>

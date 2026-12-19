@@ -1,0 +1,154 @@
+---
+title: "Um tipo, um endereço"
+part: 2
+order: 11
+description: "O compilador compara tipos o tempo todo. Para que isso seja rápido, cada tipo diferente existe uma vez só na memória. Esta lição mostra a tabela que garante isso e o alocador por trás dela."
+quiz:
+  question: "Como o rustc descobre se dois `Vec<Vec<u8>>` são o mesmo tipo?"
+  options:
+    - text: "Compara a estrutura dos dois, parte por parte."
+      correct: false
+      why: "Seria correto, mas lento. A comparação foi feita uma vez, quando o tipo entrou na tabela."
+    - text: "Compara os endereços."
+      correct: true
+      why: "A tabela garante que tipos iguais tenham o mesmo endereço, então basta comparar dois ponteiros."
+    - text: "Compara os nomes impressos."
+      correct: false
+      why: "Os nomes só são montados para as mensagens de erro. Além disso, dois tipos diferentes podem ter o mesmo nome."
+---
+
+## Guardar uma vez
+
+O tipo `&[i32]` aparece várias vezes no nosso programa: no parâmetro de `soma`, no iterador, na chamada em `main`. Se o compilador criasse um objeto para cada aparição, gastaria memória à toa e teria que comparar as estruturas toda vez que precisasse saber se dois tipos são iguais.
+
+O rustc usa uma técnica chamada **interning**. Todo tipo passa por uma tabela. Se já existir um igual, a tabela devolve o endereço dele. Se não existir, ela guarda o novo:
+
+```rust rust="compiler/rustc_data_structures/src/sharded.rs:239,240,0,242,243,244,245,246,247,248,249,250" {5,7,8}
+    let hash = make_hash(&value);
+    let mut shard = self.lock_shard_by_hash(hash);
+    // ...
+    match table_entry(&mut shard, hash, &value) {
+        Entry::Occupied(e) => e.get().0,
+        Entry::Vacant(e) => {
+            let v = make(value);
+            e.insert((v, ()));
+            v
+        }
+    }
+}
+```
+
+<Diagram id="rs-intern">
+`&[i32]` e `Vec<i32>` apontam para o mesmo `i32`. Os tipos formam um grafo em que nada se repete.
+</Diagram>
+
+Dentro do compilador, um tipo é representado por `Ty`, que é só uma referência:
+
+```rust rust="compiler/rustc_middle/src/ty/mod.rs:517"
+pub struct Ty<'tcx>(Interned<'tcx, WithCachedTypeInfo<TyKind<'tcx>>>);
+```
+
+Como cada tipo tem um endereço único, a comparação não precisa olhar o conteúdo:
+
+```rust rust="compiler/rustc_data_structures/src/intern.rs:70,0,72,73,74,75,76" {5}
+impl<'a, T> PartialEq for Interned<'a, T> {
+    // ...
+    fn eq(&self, other: &Self) -> bool {
+        // Pointer equality implies equality, due to the uniqueness constraint.
+        ptr::eq(self.0, other.0)
+    }
+}
+```
+
+Comparar dois tipos enormes custa o mesmo que comparar dois números inteiros.
+
+<Sources>
+<Src p="compiler/rustc_middle/src/ty/context.rs#L214-L227">intern_ty</Src>
+<Src p="compiler/rustc_data_structures/src/intern.rs#L36-L76">Interned</Src>
+</Sources>
+
+## Quantos tipos existem
+
+O rustc imprime as estatísticas da tabela quando `RUSTC_LOG` está ligado. Para o programa da trilha, foram 642 tipos. Alguns grupos:
+
+| Tipo | Quantidade |
+| --- | --- |
+| Referências, como `&i32` | 188 |
+| Variáveis de inferência | 127 |
+| Structs e enums | 123 |
+| Funções | 39 |
+| Arrays | 22 |
+
+Parece muito para nove linhas. O `println!` traz os tipos da formatação, e o rustc cria alguns antes de começar, porque sabe que vai usá-los. É o caso dos primitivos e de uma centena de variáveis de inferência.
+
+A mesma técnica vale para lifetimes, listas de argumentos genéricos, constantes e layouts. Cada um tem a própria tabela.
+
+## Informação junto do tipo
+
+A primeira vez que um tipo aparece é também um bom momento para calcular certas informações sobre ele:
+
+```rust rust="compiler/rustc_middle/src/ty/context.rs:214,215,216,217,218,219,220,221,222,223,224,225,226,227" {5,7}
+fn intern_ty(&self, kind: TyKind<'tcx>) -> Ty<'tcx> {
+    Ty(Interned::new_unchecked(
+        self.type_
+            .intern(kind, |kind| {
+                let flags = ty::FlagComputation::<TyCtxt<'tcx>>::for_kind(&kind);
+                InternedInSet(self.arena.alloc(WithCachedTypeInfo {
+                    internee: kind,
+                    flags: flags.flags,
+                    outer_exclusive_binder: flags.outer_exclusive_binder,
+                }))
+            })
+            .0,
+    ))
+}
+```
+
+`flags` responde perguntas como "há alguma variável de inferência dentro deste tipo?". Se a resposta for não, funções que substituem essas variáveis podem pular o tipo inteiro, sem percorrer a estrutura.
+
+O tamanho de cada entrada é vigiado. Se alguém acrescentar um campo e o tipo crescer, o próprio rustc deixa de compilar:
+
+```rust rust="compiler/rustc_middle/src/ty/sty.rs:2222,2223" {1,2}
+static_assert_size!(TyKind<'_>, 32);
+static_assert_size!(ty::WithCachedTypeInfo<TyKind<'_>>, 40);
+```
+
+Os números são em bytes: 32 para o tipo e 40 com as informações extras.
+
+## Arenas
+
+Todos esses objetos vivem até o fim da compilação. Liberar um por um seria trabalho perdido, então o rustc usa **arenas**. Uma arena pede um bloco grande de memória ao sistema e entrega pedaços dele em sequência. Para alocar, basta mover um ponteiro:
+
+```rust rust="compiler/rustc_arena/src/lib.rs:427,428,429,0,433,0,438,439,440,441,0,445,446,447,448" {7,9,12}
+let start = self.start.get().addr();
+let old_end = self.end.get();
+let end = old_end.addr();
+// ...
+let bytes = align_up(layout.size(), DROPLESS_ALIGNMENT);
+// ...
+if let Some(sub) = end.checked_sub(bytes) {
+    let new_end = align_down(sub, layout.align());
+    if start <= new_end {
+        let new_end = old_end.with_addr(new_end);
+        // ...
+        self.end.set(new_end);
+        return new_end;
+    }
+}
+```
+
+Aqui o ponteiro anda do fim para o começo do bloco. Quando o espaço acaba, a arena pede outro bloco, que costuma ter o dobro do tamanho do anterior. O primeiro tem 4 KB, e o crescimento para em 2 MB.
+
+<Diagram id="rs-arena">
+Três tipos entrando em uma arena. Não existe operação para liberar só um deles.
+</Diagram>
+
+No fim, a arena devolve todos os blocos de uma vez.
+
+Esse desenho explica o `'tcx` que aparece em quase todas as assinaturas do compilador, como em `Ty<'tcx>`. É o lifetime das arenas. Ele garante que nenhuma referência para um tipo sobreviva à memória em que o tipo está guardado. O compilador do Rust usa o borrow checker para conferir a própria memória.
+
+<Sources>
+<Src p="compiler/rustc_arena/src/lib.rs#L421-L454">alloc_raw</Src>
+<Src p="compiler/rustc_arena/src/lib.rs#L383-L418">grow</Src>
+<Src p="compiler/rustc_middle/src/ty/context.rs#L137-L169">CtxtInterners, todas as tabelas</Src>
+</Sources>

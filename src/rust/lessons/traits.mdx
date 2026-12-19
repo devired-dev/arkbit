@@ -1,23 +1,23 @@
 ---
 title: "Achar o impl certo"
-part: 2
-order: 5
-description: "Chamar um método de trait dispara uma busca, e um impl encontrado costuma abrir outra."
+part: 3
+order: 14
+description: "Para aceitar uma chamada com trait, o rustc precisa provar que o tipo o implementa, e uma prova pode exigir outras. A lição também explica por que dois impls não podem valer para o mesmo tipo."
 quiz:
   question: "O erro diz que `&str` não implementa `Fala`, mas você passou um `Vec<Vec<&str>>`. Por quê?"
   options:
-    - text: "O compilador se confundiu com o tipo."
+    - text: "O compilador confundiu o tipo."
       correct: false
-      why: "Ele percorreu a cadeia de exigências e mostrou a ponta que falhou."
-    - text: "Os impls de `Vec` foram encontrados, e a exigência deles levou até `&str`."
+      why: "Ele seguiu a cadeia de exigências e mostrou o ponto em que ela falhou."
+    - text: "Os impls de `Vec` servem, mas exigem que o item também implemente `Fala`."
       correct: true
-      why: "Cada `impl<T: Fala> Fala for Vec<T>` troca a pergunta por outra sobre `T`. A última ficou sem resposta."
-    - text: "`Vec` nunca implementa traits do usuário."
+      why: "Cada `impl<T: Fala> Fala for Vec<T>` troca a pergunta por outra, sobre `T`. A última, sobre `&str`, ficou sem resposta."
+    - text: "`Vec` nunca implementa traits criados por você."
       correct: false
-      why: "Implementa, desde que o trait ou o tipo seja seu."
+      why: "Pode implementar. Basta que o trait ou o tipo seja do seu crate."
 ---
 
-## Uma pergunta gera outra
+## Uma pergunta leva a outra
 
 ```rust
 trait Fala { fn fala(&self) -> String; }
@@ -28,13 +28,13 @@ impl<T: Fala> Fala for Vec<T> { /* ... */ }
 fn diz(x: impl Fala) { /* ... */ }
 ```
 
-Para aceitar `diz(vec![vec![1u8]])`, o rustc precisa de uma prova de `Vec<Vec<u8>>: Fala`. O segundo impl encaixa com `T = Vec<u8>`, só que ele vem com uma condição, `T: Fala`. A prova agora depende de `Vec<u8>: Fala`. Mesma coisa de novo, e então `u8: Fala`, que tem um impl sem condições.
+Para aceitar `diz(vec![vec![1u8]])`, o rustc precisa provar que `Vec<Vec<u8>>` implementa `Fala`. O segundo impl serve, com `T = Vec<u8>`, mas ele tem uma condição: `T` também precisa implementar `Fala`. A pergunta passa a ser sobre `Vec<u8>`, e depois sobre `u8`, que tem um impl sem condições.
 
 <Diagram id="rs-traits">
-Cada impl troca a pergunta por outra mais simples. No caminho de baixo, a última não tem quem responda.
+Em cima, a prova que funciona. Embaixo, a mesma cadeia com textos, que termina em uma pergunta sem resposta.
 </Diagram>
 
-Troque os números por textos e a cadeia quebra na ponta. O erro conta a história inteira, de dentro para fora:
+Se você trocar os números por textos, a última pergunta falha. O erro mostra a cadeia, começando pelo ponto em que ela quebrou:
 
 ```text
 error[E0277]: the trait bound `&str: Fala` is not satisfied
@@ -43,9 +43,9 @@ note: required for `Vec<&str>` to implement `Fala`
   = note: required for `Vec<Vec<&str>>` to implement `Fala`
 ```
 
-## Candidatos
+## Reunir os candidatos
 
-A busca tem duas fases. Na primeira, o rustc junta tudo que talvez sirva. Um `impl` é só uma das possibilidades:
+A busca tem duas fases. Na primeira, o rustc junta tudo que poderia servir como prova:
 
 ```rust rust="compiler/rustc_middle/src/traits/select.rs:99,0,102,0,115,116,0,131,132,133,0,169" {5,6,13}
 pub enum SelectionCandidate<'tcx> {
@@ -62,9 +62,9 @@ pub enum SelectionCandidate<'tcx> {
     ObjectCandidate(usize),
 ```
 
-`ParamCandidate` é um `T: Fala` escrito na assinatura da função em que você está. `ClosureCandidate` faz closures implementarem `Fn`. `ObjectCandidate` é um `dyn Fala`, que implementa `Fala` por definição. O `Sized` e alguns outros são respondidos pelo próprio compilador, sem `impl` em lugar nenhum.
+`ImplCandidate` é um `impl` comum. `ParamCandidate` é uma condição escrita na função atual, como `T: Fala`. `ClosureCandidate` existe porque closures implementam `Fn` sem que ninguém escreva o impl. `ObjectCandidate` é um `dyn Fala`. Alguns traits, como `Sized`, são respondidos pelo próprio compilador.
 
-Na segunda fase, cada candidato é testado com suas condições:
+Na segunda fase, cada candidato é testado junto com as condições dele:
 
 ```rust rust="compiler/rustc_trait_selection/src/traits/select/mod.rs:438,439,440,0,444,445,446,0,450,0,471,0,480" {2,7,13}
 if candidates.len() == 1 {
@@ -82,7 +82,7 @@ if candidates.is_empty() {
         Err(SelectionError::Unimplemented)
 ```
 
-Se sobra um só logo de cara, ele é aceito sem teste. Parece descuido, mas ajuda nas mensagens: as condições viram perguntas novas, e o erro acaba apontando a condição que falhou em vez de dizer apenas que nenhum impl serviu.
+Quando há um candidato só, ele é aceito sem teste. As condições dele viram perguntas novas, que serão respondidas depois. Isso melhora as mensagens, porque o erro aponta a condição que falhou em vez de dizer apenas que nenhum impl serviu.
 
 <Sources>
 <Src p="compiler/rustc_middle/src/traits/select.rs#L99-L183">Todos os tipos de candidato</Src>
@@ -90,9 +90,9 @@ Se sobra um só logo de cara, ele é aceito sem teste. Parece descuido, mas ajud
 <Src p="compiler/rustc_trait_selection/src/traits/select/mod.rs#L362-L488">candidate_from_obligation_no_cache</Src>
 </Sources>
 
-## "Ainda não sei"
+## Responder "ainda não sei"
 
-Há uma terceira resposta além de sim e não. Se o tipo ainda é uma variável de inferência, procurar impl seria chute, já que qualquer um serviria:
+A resposta pode não ser sim nem não. Se o tipo ainda é uma variável de inferência, qualquer impl poderia servir:
 
 ```rust rust="compiler/rustc_trait_selection/src/traits/select/candidate_assembly.rs:43,0,54,55" {3}
 if obligation.predicate.skip_binder().self_ty().is_ty_var() {
@@ -101,8 +101,49 @@ if obligation.predicate.skip_binder().self_ty().is_ty_var() {
 }
 ```
 
-A pergunta volta para uma lista de pendências, e o verificador de tipos tenta de novo mais tarde, quando souber mais. Essa lista é revisitada várias vezes durante um corpo de função. O que ainda estiver pendente no fim vira o erro pedindo anotação de tipo, aquele do `collect()` sem destino.
+A pergunta vai para uma lista de pendências, e o verificador de tipos tenta de novo quando souber mais. Essa lista é revista várias vezes durante a verificação de uma função. Se algo ainda estiver pendente no fim, sai o erro que pede uma anotação de tipo, como o do `collect()` sem destino.
 
-## Por que só um impl
+## Nunca dois impls para o mesmo tipo
 
-Se dois crates pudessem implementar `Display` para `Vec<u8>`, a resposta dependeria de quais crates estão no programa, e juntar duas bibliotecas poderia mudar o comportamento de uma terceira. A regra de que o trait ou o tipo precisa ser seu (*orphan rule*) evita esse cenário. Ela irrita, e o jeito usual de contornar é criar um tipo em volta: `struct MeuVec(Vec<u8>)`. Em tempo de execução ele custa zero.
+Para que a busca tenha uma resposta só, o Rust exige que dois impls de um trait nunca valham para o mesmo tipo. Essa propriedade se chama **coerência**, e o rustc a verifica comparando os impls aos pares.
+
+A verificação reaproveita a inferência. Ele troca os parâmetros dos dois impls por variáveis e tenta igualar os tipos:
+
+```rust rust="compiler/rustc_trait_selection/src/traits/coherence.rs:290,291,0,302,303" {2,5}
+let mut obligations =
+    equate_impl_headers(selcx.infcx, param_env, &impl1_header, &impl2_header)?;
+    // ...
+    match impl_intersection_has_impossible_obligation(selcx, &obligations) {
+        IntersectionHasImpossibleObligations::Yes => return None,
+```
+
+Se não for possível igualar, o `?` encerra a comparação, porque os impls nunca se encontram. Se for, o rustc ainda verifica se alguma condição é impossível de cumprir. Neste exemplo, as duas coisas são possíveis:
+
+```rust
+impl<T: std::fmt::Display> Nome for T { /* ... */ }
+impl Nome for Vec<u8> { /* ... */ }
+```
+
+```text
+error[E0119]: conflicting implementations of trait `Nome` for type `Vec<u8>`
+  = note: upstream crates may add a new impl of trait `std::fmt::Display` for type `std::vec::Vec<u8>` in future versions
+```
+
+Hoje `Vec<u8>` não implementa `Display`. A nota explica que a biblioteca padrão poderia implementar em uma versão futura, e então o seu código deixaria de compilar por causa de uma atualização. Com um tipo do seu próprio crate, o mesmo par de impls é aceito, porque só você poderia criar o conflito.
+
+## A regra do órfão
+
+Comparar aos pares só funciona se todos os impls estiverem visíveis. Se dois crates pudessem implementar `Display` para `Vec<u8>`, nenhum deles veria o problema. Ele só apareceria no programa que usasse os dois.
+
+Por isso existe a *orphan rule*, que exige que o trait ou o tipo seja do seu crate:
+
+```text
+error[E0117]: only traits defined in the current crate can be implemented for types defined outside of the crate
+```
+
+A saída mais comum é criar um tipo em volta, como `struct MeuVec(Vec<u8>)`. Ele ocupa a mesma memória que o `Vec` de dentro.
+
+<Sources>
+<Src p="compiler/rustc_trait_selection/src/traits/coherence.rs#L238-L348">overlap, a comparação de dois impls</Src>
+<Src p="compiler/rustc_hir_analysis/src/coherence/orphan.rs#L22-L294">orphan_check_impl</Src>
+</Sources>

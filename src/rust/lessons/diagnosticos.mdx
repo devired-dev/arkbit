@@ -1,0 +1,137 @@
+---
+title: "Como nasce uma mensagem de erro"
+part: 6
+order: 30
+description: "Uma mensagem do rustc é um objeto com posição, notas e sugestões antes de virar texto. Veja como ele é montado e por que um erro não costuma puxar dezenas de outros."
+quiz:
+  question: "O que significa uma função do rustc devolver `ErrorGuaranteed`?"
+  options:
+    - text: "Que a função nunca falha."
+      correct: false
+      why: "É o contrário. Ela falhou, e quem chamou recebeu a prova."
+    - text: "Que um erro já foi mostrado ao usuário."
+      correct: true
+      why: "Só é possível criar esse valor emitindo um erro. Quem o recebe pode parar sem reclamar de novo."
+    - text: "Que o erro será corrigido automaticamente."
+      correct: false
+      why: "Correções automáticas dependem de outra informação, a aplicabilidade da sugestão."
+---
+
+## Um erro é um objeto
+
+```text
+error: expected `;`, found `println`
+ --> p1.rs:2:14
+  |
+2 |     let x = 1
+  |              ^ help: add `;` here
+3 |     println!("{x}");
+  |     ------- unexpected token
+```
+
+Antes de ser desenhada assim, a mensagem é uma struct:
+
+```rust rust="compiler/rustc_errors/src/diagnostic.rs:186,0,189,0,191,192,193,194,195" {5,6,7,8,9}
+pub struct DiagInner {
+    // ...
+    pub(crate) level: Level,
+    // ...
+    pub messages: Vec<(DiagMessage, Style)>,
+    pub code: Option<ErrCode>,
+    pub span: MultiSpan,
+    pub children: Vec<Subdiag>,
+    pub suggestions: Suggestions,
+```
+
+`span` guarda as posições sublinhadas. `children` são as notas. `suggestions` são os trechos que o rustc propõe trocar. O desenho com setas e barras é feito no fim, por outra parte do código.
+
+Com `--error-format=json`, você recebe os mesmos dados sem o desenho. É assim que o cargo e os editores obtêm os erros para mostrar do jeito deles.
+
+<Diagram id="rs-diag">
+O caminho de um erro. O mesmo objeto pode virar texto, JSON ou uma correção automática.
+</Diagram>
+
+## Sugestões com grau de certeza
+
+Cada sugestão diz o quanto o rustc confia nela:
+
+```rust rust="compiler/rustc_lint_defs/src/lib.rs:62,0,69,0,73,0,78,0,81,82" {3,5,7}
+pub enum Applicability {
+    // ...
+    MachineApplicable,
+    // ...
+    MaybeIncorrect,
+    // ...
+    HasPlaceholders,
+    // ...
+    Unspecified,
+}
+```
+
+`MachineApplicable` quer dizer que a troca pode ser feita sem ninguém conferir. São essas que o `cargo fix` usa. Quando a sugestão é só um palpite ou tem partes para preencher, ela aparece na mensagem, mas a ferramenta não mexe no seu código.
+
+<Sources>
+<Src p="compiler/rustc_errors/src/diagnostic.rs#L186-L202">DiagInner</Src>
+<Src p="compiler/rustc_errors/src/diagnostic.rs#L884-L899">span_suggestion_verbose</Src>
+<Src p="compiler/rustc_parse/src/diagnostics.rs#L1599-L1604">ExpectedSemi, a mensagem do ponto e vírgula</Src>
+</Sources>
+
+## Não repetir o mesmo erro
+
+Este código tem um problema só, um nome escrito errado:
+
+```rust
+let z = y_errado;
+z.metodo();
+```
+
+`z` fica sem tipo, e por isso `z.metodo()` também não pode ser verificado. Mesmo assim, o rustc mostra apenas o erro de `y_errado`.
+
+Ao emitir um erro, o rustc recebe de volta um valor especial:
+
+```rust rust="compiler/rustc_span/src/lib.rs:2849" {1}
+pub struct ErrorGuaranteed(());
+```
+
+O campo é privado, então nenhuma outra parte do compilador consegue criar um `ErrorGuaranteed` do nada. Ter um desses é a prova de que o usuário já foi avisado.
+
+Esse valor é guardado dentro do tipo de `z`. Quando o verificador encontra um tipo assim, ele não reclama, porque sabe que existe outro erro por trás. Na lição sobre o parser, a AST também guardava um `ErrorGuaranteed` no lugar do pedaço que não foi entendido.
+
+## Erros que não podem ser esquecidos
+
+Um erro montado e nunca emitido seria um problema sério. O compilador aceitaria um programa errado sem avisar. Para evitar isso, o próprio objeto reclama quando é destruído:
+
+```rust rust="compiler/rustc_errors/src/diagnostic.rs:1268,1269,1270,1271,1272,1273,1274,1275,1276,1277,1278,1279,1280,1281,1282" {4,10}
+impl Drop for Diag<'_> {
+    fn drop(&mut self) {
+        match self.diag.take() {
+            Some(diag) if !panicking() => {
+                self.dcx.emit_diagnostic(DiagInner::new(
+                    Level::Bug,
+                    DiagMessage::from("the following error was constructed but not emitted"),
+                ));
+                self.dcx.emit_diagnostic(*diag);
+                panic!("error was constructed but not emitted");
+            }
+            _ => {}
+        }
+    }
+}
+```
+
+O caso oposto também existe. Às vezes uma etapa encontra algo estranho e supõe que outra já mostrou o erro. Ela registra isso com `span_delayed_bug`. Se a compilação terminar sem nenhum erro de verdade, a suposição estava errada, e o rustc para com um erro interno.
+
+<Sources>
+<Src p="compiler/rustc_span/src/lib.rs#L2849-L2861">ErrorGuaranteed</Src>
+<Src p="compiler/rustc_errors/src/lib.rs#L1080-L1086">span_delayed_bug</Src>
+</Sources>
+
+## Encontrar a origem de um erro
+
+Se você quiser saber que parte do rustc criou uma mensagem, a versão nightly tem uma opção para isso. Com `-Ztrack-diagnostics`, o erro do ponto e vírgula ganha uma linha como esta. Tirei o começo do caminho:
+
+```text
+-Ztrack-diagnostics: created at compiler/rustc_parse/src/parser/diagnostics.rs:438:39
+```
+
+É um bom ponto de partida para quem quer estudar o compilador. Escolha um erro que você já encontrou e abra o arquivo indicado.

@@ -1,0 +1,158 @@
+---
+title: "Qual método o ponto chama"
+part: 3
+order: 13
+description: "Você escreve `b.len()` e `b` é um `Box` dentro de outro ponteiro. O rustc acrescenta os `*` e `&` que faltam. Veja em que ordem ele tenta cada possibilidade."
+quiz:
+  question: "`S` tem um método próprio `g(&self)` e também implementa um trait com `g(self)`. Qual é chamado em `S.g()`?"
+  options:
+    - text: "O próprio, porque métodos do tipo sempre ganham dos de traits."
+      correct: false
+      why: "Eles só têm preferência dentro do mesmo passo. Aqui os dois métodos são encontrados em passos diferentes."
+    - text: "O do trait, porque recebe o valor sem precisar de `&`."
+      correct: true
+      why: "O rustc testa primeiro o receptor como ele é. Nesse passo só o método do trait serve, e a busca termina."
+    - text: "Nenhum. O rustc reclama da ambiguidade."
+      correct: false
+      why: "Só há ambiguidade quando dois métodos empatam no mesmo passo, por exemplo vindos de dois traits."
+---
+
+## Um len em três camadas
+
+```rust
+let b = Box::new(Rc::new(String::from("oi")));
+b.len();
+```
+
+`Box` não tem um método `len`, e `Rc` também não. Mesmo assim, o código compila e devolve 2. O rustc encontrou `String::len`, que recebe `&String`, e completou a chamada como se você tivesse escrito `String::len(&**b)`.
+
+Para isso ele monta uma lista de tipos, partindo do que você escreveu e aplicando `*` enquanto for possível. Para cada um, faz três tentativas: o valor como está, com `&` e com `&mut`.
+
+<Diagram id="rs-autoderef">
+As tentativas para `b.len()`, de cima para baixo e da esquerda para a direita. A busca para na primeira que funciona.
+</Diagram>
+
+## A lista de passos
+
+A primeira parte se chama *autoderef*. A cada volta, o rustc tira uma camada. Referências são desfeitas pela própria linguagem. Para tipos como `Box`, `Rc` e os seus, ele usa o trait `Deref`:
+
+```rust rust="compiler/rustc_hir_analysis/src/autoderef.rs:87,88,89,90,91,92,93,94,95,96" {2,4,6,9}
+let (kind, new_ty) =
+    if let Some(ty) = self.state.cur_ty.builtin_deref(self.include_raw_pointers) {
+        debug_assert_eq!(ty, self.infcx.deeply_resolve_ignoring_regions(ty));
+        (AutoderefKind::Builtin, ty)
+    } else if let Some(ty) = self.overloaded_deref_ty(self.state.cur_ty) {
+        // The overloaded deref check already normalizes the pointee type.
+        (AutoderefKind::Overloaded, ty)
+    } else {
+        return None;
+    };
+```
+
+Se o último tipo for um array, entra mais um passo, com o slice correspondente. É por isso que `[3, 1, 2].len()` funciona, embora `len` seja um método de slices.
+
+## As tentativas
+
+Depois vem a busca. Cortei do código as partes que tratam de avisos:
+
+```rust rust="compiler/rustc_hir_typeck/src/method/probe.rs:1335,1336,0,1347,0,1359,1360,1361,1362,1363,1364,0,1387,1388,1389,1390,1391,1392,1393,1394,0,1438,1439,1440,1441,1442,1443,1444,1445" {6,13,17,22,26}
+self.steps
+    .iter()
+    // ...
+    .find_map(|step| {
+        // ...
+        let by_value_pick = self.pick_by_value_method(
+            step,
+            self_ty,
+            &instantiate_self_ty_obligations,
+            pick_diag_hints,
+        );
+        // ...
+        let autoref_pick = self.pick_autorefd_method(
+            step,
+            self_ty,
+            &instantiate_self_ty_obligations,
+            hir::Mutability::Not,
+            pick_diag_hints,
+            None,
+        );
+        // ...
+        self.pick_autorefd_method(
+            step,
+            self_ty,
+            &instantiate_self_ty_obligations,
+            hir::Mutability::Mut,
+            pick_diag_hints,
+            None,
+        )
+```
+
+Como a busca para no primeiro sucesso, a ordem decide o resultado. Um método que recebe `self` ganha de um que recebe `&self`, que ganha de um que recebe `&mut self`. E tudo isso é testado em um tipo antes de passar para o próximo.
+
+Dentro de cada tentativa, o rustc olha duas listas, nesta ordem:
+
+```rust rust="compiler/rustc_hir_typeck/src/method/probe.rs:1734,1735,1736,0,1738,1739,1740,1741,1742,1743,1744,1745,1746,1747,1748" {2}
+for (kind, candidates) in
+    [("inherent", &self.inherent_candidates), ("extension", &self.extension_candidates)]
+{
+    // ...
+    let res = self.consider_candidates(
+        self_ty,
+        instantiate_self_ty_obligations,
+        candidates,
+        pick_diag_hints,
+        pick_constraints,
+    );
+    if let Some(pick) = res {
+        return Some(pick);
+    }
+}
+```
+
+`inherent` são os métodos escritos em um `impl` do próprio tipo. `extension` são os que vêm de traits, e só entram na lista os traits visíveis naquele módulo. Quando um método de trait "não existe", muitas vezes falta só o `use`.
+
+<Sources>
+<Src p="compiler/rustc_hir_typeck/src/method/probe.rs#L634-L800">method_autoderef_steps</Src>
+<Src p="compiler/rustc_hir_typeck/src/method/probe.rs#L1330-L1463">pick_all_method</Src>
+<Src p="compiler/rustc_hir_typeck/src/method/probe.rs#L1725-L1765">pick_method</Src>
+</Sources>
+
+## Um resultado que surpreende
+
+```rust
+struct S;
+trait T { fn g(self) -> &'static str where Self: Sized { "trait" } }
+impl T for S {}
+impl S { fn g(&self) -> &'static str { "próprio" } }
+
+fn main() { println!("{}", S.g()); }
+```
+
+O programa imprime `trait`. No primeiro passo, o rustc testa `S` sem `&`. O método próprio precisa de `&S` e não serve. O do trait recebe `S` e serve. A preferência pelos métodos próprios só vale quando os dois aparecem na mesma tentativa.
+
+Um caso parecido acontece com `clone`. Em `r.clone()`, com `r: Rc<i32>`, o primeiro tipo da lista já tem um `clone` que aceita `&Rc<i32>`, e você recebe outro `Rc`. Para copiar o número, é preciso escrever `(*r).clone()`.
+
+## Quando nada serve
+
+Se a lista acaba sem resultado, o rustc faz uma segunda busca, só para montar a mensagem. Ele procura nomes parecidos:
+
+```text
+error[E0599]: no method named `lenn` found for struct `Vec<{integer}>` in the current scope
+help: there is a method `len` with a similar name
+```
+
+E, se algum trait conhecido tem um método com aquele nome, ele cita o trait:
+
+```text
+error[E0599]: no method named `clone` found for struct `P` in the current scope
+  = help: items from traits can only be used if the trait is implemented and in scope
+  = note: the following trait defines an item `clone`, perhaps you need to implement it:
+          candidate #1: `Clone`
+```
+
+Repare no `{integer}` da primeira mensagem. O vetor tinha só um `1` dentro, e naquele momento o tipo do número ainda era uma variável de inferência. É também por isso que, às vezes, o rustc pede uma anotação de tipo em uma chamada de método. Sem conhecer o tipo, ele não tem como montar a lista de passos.
+
+<Sources>
+<Src p="compiler/rustc_hir_analysis/src/autoderef.rs#L52-L108">Autoderef::next</Src>
+<Src p="compiler/rustc_hir_typeck/src/method/probe.rs#L2499-L2558">probe_for_similar_candidate</Src>
+</Sources>

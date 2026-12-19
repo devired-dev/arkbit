@@ -1,29 +1,29 @@
 ---
-title: "Um compilador que responde perguntas"
-part: 1
-order: 3
-description: "Por dentro, o rustc é um conjunto de funções com cache. É isso que faz a segunda compilação ser rápida."
+title: "Um compilador feito de perguntas"
+part: 2
+order: 9
+description: "Depois das primeiras etapas, o rustc deixa de seguir uma fila e passa a calcular cada informação quando alguém pede. Você vai ver como uma dessas perguntas é declarada, respondida e guardada."
 quiz:
-  question: "Você muda o corpo de `dobro`, mas não a assinatura. O que acontece com a checagem de tipos de quem chama `dobro`?"
+  question: "Duas partes do compilador pedem o tipo da função `soma`. Quantas vezes ele é calculado?"
   options:
-    - text: "É refeita, porque `dobro` mudou."
+    - text: "Duas, uma para cada pedido."
       correct: false
-      why: "Quem chama depende da assinatura. O corpo é outra pergunta, que a checagem do chamador nunca fez."
-    - text: "É reaproveitada do disco."
+      why: "A primeira resposta fica guardada em uma tabela, e o segundo pedido a encontra."
+    - text: "Uma."
       correct: true
-      why: "A assinatura foi recalculada, deu o mesmo resultado e ficou verde. Tudo que depende só dela continua valendo."
-    - text: "É refeita só se `dobro` for genérica."
+      why: "Cada pergunta é calculada uma vez por chave. Depois disso, a resposta vem do cache."
+    - text: "Nenhuma, se `soma` nunca for chamada."
       correct: false
-      why: "Para checar tipos, um chamador de função genérica também só olha a assinatura."
+      why: "Mesmo sem uso, a função é verificada, e para isso o rustc precisa do tipo dela."
 ---
 
-## Puxar em vez de empurrar
+## Pedir em vez de esperar
 
-Compiladores costumam ser apresentados como uma esteira: uma fase termina, a próxima começa. O começo do rustc é assim mesmo, até a expansão das macros. Daí para a frente, o programa todo vira um conjunto de perguntas.
+É comum imaginar um compilador como uma linha de montagem, em que uma etapa termina e a outra começa. O rustc funciona assim só no início, até os nomes serem resolvidos. Depois disso, ele trabalha com **queries**, que são perguntas sobre o programa. "Qual é a assinatura desta função?" e "Este corpo passa no borrow checker?" são dois exemplos.
 
-"Qual é o tipo deste item?" "Este corpo passa no borrow checker?" Cada pergunta tem nome, uma chave e uma função que sabe responder. Quem precisa da resposta chama o método no `tcx`, e se ela depender de outras, as outras são chamadas no meio do caminho.
+Cada pergunta é uma função que recebe uma chave, como o identificador de um item, e devolve a resposta. Todas são chamadas a partir do `tcx`. Se, para responder uma, o compilador precisar de outra, ele chama a outra no meio do caminho.
 
-A declaração de uma delas:
+Esta é a declaração da pergunta que verifica os tipos de um corpo:
 
 ```rust rust="compiler/rustc_middle/src/queries.rs:1254,1255,1256,1257" {1,3}
 query typeck_root(key: LocalDefId) -> &'tcx ty::TypeckResults<'tcx> {
@@ -32,23 +32,32 @@ query typeck_root(key: LocalDefId) -> &'tcx ty::TypeckResults<'tcx> {
 }
 ```
 
-Aquele texto em `desc` você já leu. Ele aparece nos erros de ciclo, quando uma pergunta acaba dependendo dela mesma:
+A primeira linha diz o nome, a chave e o tipo da resposta. O `desc` é a frase usada quando o compilador precisa falar dessa pergunta em um erro. O `cache_on_disk` diz que a resposta pode ser gravada em disco, para a compilação seguinte.
 
-```rust
-const A: u32 = B + 1;
-const B: u32 = A + 1;
+A declaração fica em um crate, e a função que responde fica em outro. Cada parte do compilador registra as respostas que sabe dar:
+
+```rust rust="compiler/rustc_hir_typeck/src/lib.rs:721,722,723,724,725,726,727,728,729,730" {3,4}
+pub fn provide(providers: &mut Providers) {
+    *providers = Providers {
+        method_autoderef_steps: method::probe::method_autoderef_steps,
+        typeck_root,
+        used_trait_imports,
+        check_transmutes: intrinsicck::check_transmutes,
+        check_offloads: intrinsicck::check_offloads,
+        ..*providers
+    };
+}
 ```
 
-```text
-error[E0391]: cycle detected when simplifying constant for the type system `A`
-note: ...which requires const-evaluating + checking `A`...
-note: ...which requires simplifying constant for the type system `B`...
-note: ...which requires const-evaluating + checking `B`...
-```
+Com essa separação, o crate do borrow checker pode pedir os tipos sem depender do crate que calcula os tipos, e os dois podem ser compilados ao mesmo tempo.
 
-Nenhuma parte do rustc procura constantes circulares. Ele só percebeu que uma pergunta já estava em andamento quando foi feita de novo.
+<Diagram id="rs-queries">
+Para verificar os empréstimos de `main`, o rustc pede a MIR dela, que pede os tipos, que pedem a assinatura de `soma`. A segunda vez que alguém precisa da assinatura, ela já está pronta.
+</Diagram>
 
-## A primeira vez e as outras
+## Responder uma vez só
+
+Todo pedido passa primeiro pelo cache. Se a resposta não estiver lá, o rustc verifica se alguém já está trabalhando nela:
 
 ```rust rust="compiler/rustc_query_impl/src/execution.rs:304,305,0,308,309,310,0,320,321,322,323,324,0,332" {2,6,9,14}
 match state_lock.entry(key_hash, equivalent_key(key), |(k, _)| sharded::make_hash(k)) {
@@ -67,73 +76,40 @@ match state_lock.entry(key_hash, equivalent_key(key), |(k, _)| sharded::make_has
         job_guard.complete(&query.cache, value, dep_node_index);
 ```
 
-`Vacant` quer dizer que ninguém está calculando isso agora: registra o trabalho, calcula, guarda no cache. No `Occupied`, ou outra thread está no meio do serviço, ou se achou um ciclo.
+`Vacant` quer dizer que ninguém começou. O rustc registra o trabalho, calcula e guarda o resultado. O outro caso, `Occupied`, quer dizer que a pergunta já está em andamento. Com uma thread só, isso significa que ela depende dela mesma.
 
 <Sources>
 <Src p="compiler/rustc_query_impl/src/execution.rs#L279-L360">try_execute_query</Src>
-<Src p="compiler/rustc_query_impl/src/handle_cycle_error.rs#L17-L22">O que fazer com um ciclo</Src>
+<Src p="compiler/rustc_middle/src/queries.rs">A lista com todas as perguntas</Src>
 </Sources>
 
-## Verde e vermelho
+## Quando a pergunta depende dela mesma
 
-Enquanto uma pergunta é respondida, o rustc anota quais outras ela fez. No fim da compilação esse grafo vai para o disco, com uma impressão digital de cada resposta. É o conteúdo da pasta `target/debug/incremental`.
-
-Na compilação seguinte, antes de recalcular algo, ele tenta provar que não precisa:
-
-```rust rust="compiler/rustc_query_impl/src/execution.rs:483,484,485,486,487,488,489,490,491,492,493" {2,3}
-if let Some(ret) = start_query(job_id, false, || try {
-    let (prev_index, dep_node_index) = dep_graph_data.try_mark_green(tcx, &dep_node)?;
-    let value = load_from_disk_or_invoke_provider_green(
-        tcx,
-        dep_graph_data,
-        query,
-        key,
-        &dep_node,
-        prev_index,
-        dep_node_index,
-    );
+```rust
+const A: u32 = B + 1;
+const B: u32 = A + 1;
 ```
 
-`try_mark_green` consulta as dependências da vez passada. Se todas continuam verdes, a resposta antiga serve, e nada é executado. Uma dependência de cor desconhecida é investigada do mesmo jeito, descendo:
-
-```rust rust="compiler/rustc_middle/src/dep_graph/graph.rs:957,958,0,961,962,963,964,0,968,0,971,972,0,977,978,979,980,981,0,984,985,986,987,988,989" {1,9,15}
-for parent_dep_node_index in self.previous.edge_targets_from(prev_dep_node_index) {
-    match self.colors.get(parent_dep_node_index) {
-        // ...
-        DepNodeColor::Green(parent_index) => {
-            edges.push(parent_index);
-            continue;
-        }
-        // ...
-        DepNodeColor::Red => return None,
-        // ...
-        DepNodeColor::Unknown => {}
-    }
-    // ...
-    if !tcx.is_eval_always(parent_dep_node.kind)
-        && let Some(parent_index) = self.try_mark_previous_green(
-            tcx,
-            parent_dep_node_index,
-            Some(&frame),
-            // ...
-            edges.buf,
-        )
-    {
-        edges.push(parent_index);
-        continue;
-    }
+```text
+error[E0391]: cycle detected when simplifying constant for the type system `A`
+note: ...which requires const-evaluating + checking `A`...
+note: ...which requires simplifying constant for the type system `B`...
+note: ...which requires const-evaluating + checking `B`...
 ```
 
-A parte mais esperta vem quando não dá para provar. O rustc recalcula só aquela dependência e compara a impressão digital nova com a velha. Se deram iguais, ela fica verde mesmo tendo sido refeita, e a onda de recálculo para ali.
+Não existe no rustc uma verificação específica para constantes circulares. O erro sai do próprio mecanismo. Ao pedir `A`, ele encontrou `A` em andamento. Cada linha da mensagem é o `desc` de uma pergunta que estava aberta naquele momento.
 
-<Diagram id="rs-verde">
-Só o corpo de `dobro` mudou. A assinatura foi recalculada e deu a mesma coisa, então a checagem de `main` sobreviveu.
-</Diagram>
+## Quantas perguntas
 
-Repare no que isso sugere para o dia a dia: mexer no corpo de uma função é barato, mexer num tipo que o crate inteiro usa é caro. E o limite de um crate continua sendo o limite da esperteza, já que a comparação fina acontece dentro dele.
+Compilei um programa com três funções pequenas, `preco`, `total` e `main`, e pedi as estatísticas com `-Zincremental-info`. Mesmo nesse tamanho, o rustc registrou 2.189 nós e mais de 5.800 ligações entre eles:
 
-<Sources>
-<Src p="compiler/rustc_query_impl/src/execution.rs#L470-L515">execute_job_incr</Src>
-<Src p="compiler/rustc_middle/src/dep_graph/graph.rs#L909-L939">try_mark_green</Src>
-<Src p="compiler/rustc_middle/src/dep_graph/graph.rs#L943-L1035">try_mark_previous_green</Src>
-</Sources>
+```text
+implementations_of_trait   209
+layout_of                  151
+def_kind                   119
+generics_of                 78
+```
+
+Um nó é, quase sempre, uma pergunta com a sua chave. A maioria delas é sobre a biblioteca padrão, porque o `println!` usa vários tipos e traits de lá. Essas respostas não são calculadas a partir do código-fonte. O rustc as lê do arquivo de metadados da biblioteca.
+
+Guardar quem perguntou o quê também tem outra utilidade. É o que permite ao rustc saber, na próxima compilação, o que ainda vale.

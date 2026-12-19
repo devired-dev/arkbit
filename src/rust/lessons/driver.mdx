@@ -1,0 +1,121 @@
+---
+title: "O que roda quando você digita rustc"
+part: 1
+order: 2
+description: "O comando `rustc` é um programa minúsculo que chama uma biblioteca grande. Aqui você vê a função que organiza a compilação inteira, do parser ao linker."
+quiz:
+  question: "O `clippy` consegue analisar o seu código sem ter um parser próprio. Como?"
+  options:
+    - text: "Ele lê o binário que o rustc gerou."
+      correct: false
+      why: "O binário não tem mais nomes de variáveis, tipos nem a estrutura do código. Os avisos do clippy dependem disso tudo."
+    - text: "Ele usa o rustc como biblioteca e acrescenta as próprias verificações."
+      correct: true
+      why: "O driver aceita um objeto com funções que ele chama no meio da compilação. O clippy usa isso para registrar os lints dele."
+    - text: "Ele executa o rustc e interpreta as mensagens de erro."
+      correct: false
+      why: "As mensagens só falam do que o rustc achou. O clippy precisa do programa já analisado."
+---
+
+## Um executável quase vazio
+
+O arquivo `bin/rustc` da minha instalação tem 633 KB. Não cabe um compilador ali. O `main` dele só chama outra função:
+
+```rust rust="compiler/rustc/src/main.rs:38,39,40" {2}
+fn main() -> ExitCode {
+    rustc_driver::main()
+}
+```
+
+O compilador de verdade está em bibliotecas dinâmicas ao lado do executável. `librustc_driver` tem 157 MB, e o LLVM, que fica em outra, tem 199 MB.
+
+Essa separação é útil porque outros programas podem carregar a mesma biblioteca. O `clippy`, o `rustdoc` e o Miri fazem isso. Cada um passa ao driver um objeto com funções que serão chamadas em certos momentos da compilação:
+
+```rust rust="compiler/rustc_driver_impl/src/lib.rs:123,0,127,128,129,130,131,132,133,0,136,137,138,139,140,141,142" {1,3,11}
+fn config(&mut self, _config: &mut interface::Config) {}
+// ...
+fn after_crate_root_parsing(
+    &mut self,
+    _compiler: &interface::Compiler,
+    _krate: &mut ast::Crate,
+) -> Compilation {
+    Compilation::Continue
+}
+// ...
+fn after_expansion<'tcx>(
+    &mut self,
+    _compiler: &interface::Compiler,
+    _tcx: TyCtxt<'tcx>,
+) -> Compilation {
+    Compilation::Continue
+}
+```
+
+O `rustc` comum usa as versões que estão aí, que não fazem nada. O clippy troca a primeira, `config`, para registrar os avisos dele. Uma ferramenta que só quer os tipos pode devolver `Compilation::Stop` e encerrar antes de gerar código.
+
+## A sessão
+
+Antes de ler o seu código, o rustc transforma os argumentos da linha de comando em uma **sessão**. Ela guarda as opções, o alvo da compilação (por exemplo, x86-64 com Linux), os caminhos de entrada e saída e o objeto que emite os erros. Quase todas as funções do compilador conseguem chegar até ela, normalmente por `tcx.sess`.
+
+## A compilação em uma função
+
+A função `run_compiler` mostra o roteiro completo. Retirei dela os casos especiais:
+
+```rust rust="compiler/rustc_driver_impl/src/lib.rs:269,0,294,0,296,0,316,0,328,0,337,0,341,342,343" {1,3,5,7,9,14}
+let mut krate = passes::parse(sess);
+// ...
+let linker = create_and_enter_global_ctxt(compiler, krate, |tcx| {
+    // ...
+    let _ = tcx.resolver_for_lowering();
+    // ...
+    tcx.ensure_ok().analysis(());
+    // ...
+    let linker = Linker::codegen_and_build_linker(tcx, codegen_backend);
+    // ...
+});
+// ...
+if let (Some(linker), incr_comp_session) = linker {
+    linker.link(sess, incr_comp_session, codegen_backend);
+}
+```
+
+<Terms>
+<Term name="parse">Lê o arquivo principal e monta a AST. Os arquivos dos outros módulos são lidos depois, durante a expansão das macros.</Term>
+<Term name="create_and_enter_global_ctxt">Cria o `tcx`, o objeto que guarda tudo que o compilador sabe sobre o programa. A partir daqui, as informações são pedidas a ele.</Term>
+<Term name="resolver_for_lowering">Abre as macros e resolve os nomes.</Term>
+<Term name="analysis">Verifica tipos, traits, padrões e empréstimos.</Term>
+<Term name="codegen_and_build_linker">Gera o código de máquina.</Term>
+<Term name="link">Junta o resultado com as bibliotecas e grava o executável.</Term>
+</Terms>
+
+<Diagram id="rs-driver">
+As etapas de `run_compiler`. O clippy e outras ferramentas podem entrar nos pontos marcados embaixo.
+</Diagram>
+
+O `link` fica fora do bloco de propósito. Quando ele começa, o `tcx` já foi destruído e a memória dele pode ser devolvida, o que ajuda em projetos grandes, nos quais o linker também gasta bastante.
+
+<Sources>
+<Src p="compiler/rustc_driver_impl/src/lib.rs#L173-L345">run_compiler</Src>
+<Src p="compiler/rustc_session/src/session.rs#L450-L557">Session</Src>
+<Src p="compiler/rustc_interface/src/passes.rs#L930-L1061">create_and_enter_global_ctxt</Src>
+</Sources>
+
+## Para onde vai o tempo
+
+A opção `-Ztime-passes` mostra quanto cada etapa demorou. Para o programa da trilha, sem otimização:
+
+```text
+time:   0.003;  macro_expand_crate
+time:   0.003;  type_check_crate
+time:   0.002;  MIR_borrow_checking
+time:   0.004;  codegen_crate
+time:   0.002;  LLVM_passes
+time:   0.025;  run_linker
+time:   0.046;  total
+```
+
+Tirei da saída as linhas mais curtas e a coluna de memória. Num programa deste tamanho, mais da metade do tempo é do linker, porque ele precisa juntar a biblioteca padrão, que é muito maior que o seu código. Em um projeto grande com otimização, o LLVM costuma ficar com a maior parte.
+
+## O papel do cargo
+
+O `cargo` não compila nada sozinho. Ele descobre quais crates são necessários, calcula uma ordem e executa um `rustc` para cada um. Com `cargo build -v` você vê os comandos. Dentro do rustc, a unidade de trabalho é sempre um crate, e as informações dos outros chegam por arquivos, como veremos na lição sobre metadados.

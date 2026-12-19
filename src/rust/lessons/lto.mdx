@@ -1,0 +1,91 @@
+---
+title: "Otimizar entre crates"
+part: 5
+order: 27
+description: "Normalmente o LLVM otimiza cada módulo sem conhecer os outros. O LTO junta tudo no final, e você vai comparar o tamanho do mesmo programa em seis configurações."
+quiz:
+  question: "Você não configurou LTO e compilou com `--release`. O que o rustc faz com as 16 CGUs do seu crate?"
+  options:
+    - text: "Otimiza cada uma separadamente, sem nenhuma troca entre elas."
+      correct: false
+      why: "Isso só acontece com `lto = \"off\"`."
+    - text: "Faz ThinLTO entre elas, mas não com as dependências."
+      correct: true
+      why: "É o modo chamado `ThinLocal`, o padrão quando há otimização e mais de uma CGU."
+    - text: "Junta todas com as da biblioteca padrão."
+      correct: false
+      why: "Isso precisa ser pedido, com `lto = \"thin\"` ou `lto = \"fat\"`."
+---
+
+## O que a divisão impede
+
+Ao dividir o crate em módulos, o rustc ganhou tempo e perdeu oportunidades. Se uma função pequena está em um módulo e quem a chama está em outro, o LLVM não pode copiar o corpo dela. O mesmo vale entre crates.
+
+**LTO** significa *link-time optimization*. Em vez de entregar código de máquina pronto, cada módulo é guardado em bitcode, a forma binária do LLVM IR. No fim, com todos disponíveis, o LLVM faz outra rodada de otimização.
+
+## Duas formas de juntar
+
+O LTO **fat** une todos os módulos em um só. O rustc escolhe o maior como base e acrescenta os outros a ele:
+
+```rust rust="compiler/rustc_codegen_llvm/src/back/lto.rs:305,306,0,312,0,315,316,317,318,319" {1,6}
+let linker = unsafe { llvm::LLVMRustLinkerNew(llmod) };
+for (bc_decoded, name) in serialized_modules {
+    // ...
+    let data = bc_decoded.data();
+        // ...
+        if !llvm::LLVMRustLinkerAdd(
+            linker,
+            data.as_ptr() as *const libc::c_char,
+            data.len(),
+        ) {
+```
+
+Depois disso há um módulo enorme, otimizado em uma thread.
+
+O LTO **thin** mantém os módulos separados. Primeiro o LLVM lê um resumo de cada um, com a lista de funções e o tamanho delas, e decide quais vale a pena copiar de um para outro. Depois cada módulo recebe as cópias que precisa e é otimizado em paralelo.
+
+<Diagram id="rs-lto">
+No fat, tudo vira um módulo. No thin, os módulos trocam só as funções que interessam e continuam independentes.
+</Diagram>
+
+## O padrão
+
+Se você não disser nada, a escolha depende do nível de otimização e do número de CGUs:
+
+```rust rust="compiler/rustc_session/src/session.rs:1040,1041,1042,0,1046,1047,1048,1049" {1,5,6}
+if self.codegen_units().as_usize() == 1 {
+    return config::Lto::No;
+}
+// ...
+match self.opts.optimize {
+    config::OptLevel::No => config::Lto::No,
+    _ => config::Lto::ThinLocal,
+}
+```
+
+`ThinLocal` é um ThinLTO só entre as CGUs do próprio crate. Ele recupera boa parte do que a divisão tirou, sem processar de novo as dependências.
+
+<Sources>
+<Src p="compiler/rustc_session/src/session.rs#L979-L1050">Session::lto</Src>
+<Src p="compiler/rustc_codegen_llvm/src/back/lto.rs#L205-L341">fat_lto</Src>
+<Src p="compiler/rustc_codegen_llvm/src/back/lto.rs#L373-L536">thin_lto</Src>
+</Sources>
+
+## Comparando
+
+Compilei um programa pequeno, quase todo formado por código da biblioteca padrão, com várias configurações:
+
+| Configuração | Tempo | Tamanho |
+| --- | --- | --- |
+| Perfil `dev` | 0,06 a 0,11 s | 4.512.072 bytes |
+| Perfil `release` | 0,06 s | 445.728 bytes |
+| mais `lto = "thin"` | 1,6 s | 413.888 bytes |
+| mais `lto = "fat"`, 1 CGU | 1,8 s | 364.928 bytes |
+| mais `panic = "abort"`, `strip` | 1,8 s | 290.800 bytes |
+| o anterior com `opt-level = "z"` | 1,7 s | 283.568 bytes |
+
+A queda da primeira para a segunda linha não vem do LTO. Quase toda a diferença são informações de depuração da biblioteca padrão, que o cargo deixa de incluir no perfil de release.
+
+A partir da terceira linha, o tempo aumenta porque o bitcode da biblioteca padrão passa a ser otimizado junto com o programa. Com isso o LLVM vê o que é usado de verdade e descarta o resto.
+
+Cada programa se comporta de um jeito. Em um projeto grande, o LTO fat pode levar minutos e usar muita memória, e o thin costuma chegar a um resultado parecido em bem menos tempo. Vale medir antes de escolher.

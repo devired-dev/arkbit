@@ -1,0 +1,176 @@
+---
+title: "Do texto aos tokens"
+part: 1
+order: 3
+description: "O lexer lê o arquivo caractere por caractere e separa as palavras e os símbolos. Você vai ver a saída dele e entender como o Rust distingue um lifetime de um caractere."
+quiz:
+  question: "O lexer encontra `'a` no código. Como ele decide entre um lifetime e um caractere?"
+  options:
+    - text: "Ele pergunta ao parser se naquele ponto cabe um lifetime."
+      correct: false
+      why: "O lexer trabalha sozinho e não sabe em que parte do programa está."
+    - text: "Ele olha se há outra aspa simples depois da letra."
+      correct: true
+      why: "Em `'a'` a segunda aspa vem logo depois, então é um caractere. Sem ela, é um lifetime."
+    - text: "Lifetimes precisam estar dentro de `<` e `>`."
+      correct: false
+      why: "`&'a str` usa um lifetime fora de `<>`, e o lexer nem sabe que está dentro de uma lista de genéricos."
+---
+
+## Separar as palavras
+
+Para o computador, um arquivo `.rs` é uma sequência de bytes. O primeiro trabalho do compilador é separar essa sequência em **tokens**, que são as menores partes com algum significado: um nome, um número, um ponto e vírgula.
+
+O lexer do rustc fica em um crate pequeno, `rustc_lexer`, que não depende de nenhum outro crate do compilador. Por isso consegui compilar só ele e entregar a linha `total += x; // fim`:
+
+```text
+"total"   5  Ident
+" "       1  Whitespace
+"+"       1  Plus
+"="       1  Eq
+" "       1  Whitespace
+"x"       1  Ident
+";"       1  Semi
+" "       1  Whitespace
+"// fim"  6  LineComment
+```
+
+Cada linha é um token, com o texto, o tamanho em bytes e o tipo. O lexer só devolve os dois últimos. O texto eu recortei do original, usando os tamanhos.
+
+<Diagram id="rs-tokens">
+Os 18 bytes da linha e os tokens encontrados pelo lexer.
+</Diagram>
+
+O programa inteiro da trilha tem 151 bytes e gera 89 tokens. Sem contar os espaços, são 58.
+
+## Um caractere decide
+
+A função central se chama `advance_token`. Ela consome um caractere e escolhe o que fazer a partir dele:
+
+```rust rust="compiler/rustc_lexer/src/lib.rs:533,534,535,536,537,538,0,566,567,568,569,570,0,606,0,609,610,611,612,613,614,0,623,0,645,0,651" {2,6,8,14,23}
+pub fn advance_token(&mut self) -> Token {
+    let Some(first_char) = self.bump() else {
+        return Token::new(TokenKind::Eof, 0);
+    };
+
+    let token_kind = match first_char {
+        // ...
+        '/' => match self.first() {
+            '/' => self.line_comment(),
+            '*' => self.block_comment(),
+            _ => Slash,
+        },
+        // ...
+        c if is_id_start(c) => self.ident_or_unknown_prefix(),
+        // ...
+        c @ '0'..='9' => {
+            let literal_kind = self.number(c);
+            let suffix_start = self.pos_within_token();
+            self.eat_literal_suffix();
+            TokenKind::Literal { kind: literal_kind, suffix_start }
+        }
+        // ...
+        ';' => Semi,
+        // ...
+        '+' => Plus,
+        // ...
+        '\'' => self.lifetime_or_char(),
+```
+
+Quando o primeiro caractere não basta, o lexer espia os próximos, sem consumi-los. O caso mais curioso é o da aspa simples, que pode começar um caractere (`'a'`) ou um lifetime (`'a`):
+
+```rust rust="compiler/rustc_lexer/src/lib.rs:978,979,980,981,982,983,984,985,986" {1,3,8}
+let can_be_a_lifetime = if self.second() == '\'' {
+    // It's surely not a lifetime.
+    false
+} else {
+    // If the first symbol is valid for identifier, it can be a lifetime.
+    // Also check if it's a number for a better error reporting (so '0 will
+    // be reported as invalid lifetime and not as unterminated char literal).
+    is_id_start(self.first()) || self.first().is_ascii_digit()
+};
+```
+
+Com `self.second()` ele olha dois caracteres adiante. Se houver uma aspa ali, é um caractere. Se não houver, e a primeira letra puder começar um nome, é um lifetime.
+
+O lexer não reclama de nada. Uma string sem a aspa final, por exemplo, vira um token com a anotação `terminated: false`. Quem transforma isso em mensagem de erro é a etapa seguinte.
+
+<Sources>
+<Src p="compiler/rustc_lexer/src/lib.rs#L533-L676">advance_token</Src>
+<Src p="compiler/rustc_lexer/src/lib.rs#L975-L1029">lifetime_or_char</Src>
+</Sources>
+
+## A segunda passada
+
+Os tokens crus ainda não servem para o parser. O crate `rustc_parse` percorre essa lista e faz quatro coisas.
+
+**Descarta espaços e comentários.** Os comentários de documentação, que começam com `///`, ficam, porque viram atributos.
+
+**Guarda cada nome uma vez só.** O texto `total` vai para uma tabela e passa a ser representado por um número, do tipo `Symbol`. Comparar dois nomes vira uma comparação entre dois inteiros:
+
+```rust rust="compiler/rustc_span/src/symbol.rs:2705,0,2723,2724,2725" {1,4}
+pub struct Symbol(SymbolIndex);
+    // ...
+    pub fn intern(str: &str) -> Self {
+        with_session_globals(|session_globals| session_globals.symbol_interner.intern_str(str))
+    }
+```
+
+**Junta símbolos.** O lexer devolveu `+` e `=` separados. Como não havia espaço entre eles, os dois se tornam um `+=`:
+
+```rust rust="compiler/rustc_ast/src/token.rs:1012,1013,1014,0,1025,0,1032,0,1036" {3,5,7,9}
+pub fn glue(&self, joint: &Token) -> Option<Token> {
+    let kind = match (&self.kind, &joint.kind) {
+        (Eq, Eq) => EqEq,
+        // ...
+        (Gt, Gt) => Shr,
+        // ...
+        (Plus, Eq) => PlusEq,
+        // ...
+        (Minus, Gt) => RArrow,
+```
+
+Esse último passo pode ser desfeito. Em `Vec<Vec<i32>>`, o `>>` é lido como um deslocamento de bits, e o parser o separa em dois quando percebe que está fechando listas de genéricos.
+
+**Confere os pares.** Parênteses, colchetes e chaves são agrupados em árvores de tokens. Se faltar um, o erro sai agora, antes de qualquer análise da gramática. Este código esquece de fechar o `if`:
+
+```rust
+fn a() {
+    if true {
+        println!("a");
+}
+fn main() { a(); }
+```
+
+```text
+error: this file contains an unclosed delimiter
+ --> p3.rs:5:20
+  |
+1 | fn a() {
+  |        - unclosed delimiter
+2 |     if true {
+  |             - this delimiter might not be properly closed...
+3 |         println!("a");
+4 | }
+  | - ...as it matches this but it has different indentation
+```
+
+Para o lexer, a chave da linha 4 fecha o `if`, e quem ficou aberta foi a da função. A dica sobre o `if` vem de uma comparação simples, que procura uma chave de abertura com o mesmo recuo:
+
+```rust rust="compiler/rustc_parse/src/lexer/tokentrees.rs:118,119,120,121,122,123,124,125" {2,6}
+for (delimiter, delimiter_span) in &self.diag_info.open_delimiters {
+    if same_indentation_level(sm, self.token.span, *delimiter_span)
+        && delimiter == &close_delim
+    {
+        // high likelihood of these two corresponding
+        candidate = Some(*delimiter_span);
+    }
+}
+```
+
+A indentação não tem significado em Rust, mas costuma revelar a intenção de quem escreveu. O compilador usa esse indício só para melhorar a mensagem.
+
+<Sources>
+<Src p="compiler/rustc_parse/src/lexer/mod.rs#L161-L494">next_token_from_cursor</Src>
+<Src p="compiler/rustc_parse/src/lexer/tokentrees.rs#L54-L163">lex_token_tree_open_delim</Src>
+</Sources>
