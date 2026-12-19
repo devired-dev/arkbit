@@ -1,0 +1,42 @@
+---
+import '~/diagrams/graph.css';
+import '~/diagrams/scene.css';
+const N = 12, W = 78;
+const at = (b: number) => b * (W + 2);
+const fields = [{ t: 'a: u8', size: 1, c: 0, rust: 6, k: 'a' }, { t: 'b: u32', size: 4, c: 4, rust: 0, k: 'b' }, { t: 'c: u16', size: 2, c: 8, rust: 4, k: 'c' }];
+---
+<ark-bytes class="scene bytes">
+  <div class="graph-scroll" tabindex="0" role="group" aria-label="Os bytes da struct">
+    <svg viewBox="0 0 958 136" role="img" aria-label="Com repr(C) a struct ocupa 12 bytes, com a ordem do Rust ocupa 8">
+      {Array.from({ length: N }, (_, b) => <g class="hole" data-b={b}><rect x={at(b)} y="10" width={W} height="62" /><text x={at(b) + W / 2} y="98" text-anchor="middle">{b}</text></g>)}
+      {fields.map((f) => <g class={`field ${f.k}`} data-c={at(f.c)} data-rust={at(f.rust)}><rect x="0" y="10" width={at(f.size) - 2} height="62" /><text class="px" x="12" y="48">{f.size === 1 ? 'a' : f.t}</text></g>)}
+      <path class="end" data-c={at(12) - 2} data-rust={at(8) - 2} d="M-2,4v76" />
+      <text x="0" y="130" data-size>12 bytes, dos quais 5 são preenchimento</text>
+    </svg>
+  </div>
+  <div class="scene-bar" role="group" aria-label="Representação"><button type="button" data-frame="0" aria-pressed="true">#[repr(C)]</button><button type="button" data-frame="1" aria-pressed="false">o padrão do Rust</button></div>
+  <div><p class="scene-note" data-note="0">A ordem é a que você escreveu. <code>b</code> precisa começar num múltiplo de 4, então os bytes 1, 2 e 3 ficam vazios, e mais dois sobram no fim.</p><p class="scene-note" data-note="1" hidden>O mais alinhado vem primeiro. Sobra um byte só, no fim, e a struct encolhe um terço sem você mexer em nada.</p></div>
+</ark-bytes>
+<style is:global>
+  .bytes .hole rect { fill: #0b1430; }
+  .bytes .hole.out { opacity: .25; }
+  .bytes .field rect { fill: #3f7bff; }
+  .bytes .field text { fill: #fff; }
+  .bytes .field.b rect { fill: var(--ivory); }
+  .bytes .field.b text { fill: var(--ink); }
+  .bytes .field.c rect { fill: #9dbcff; }
+  .bytes .field.c text { fill: var(--ink); }
+  .bytes .end { fill: none; stroke: var(--hit); stroke-width: 4; }
+  @media (prefers-reduced-motion: no-preference) { .bytes .field, .bytes .end { transition: transform .5s steps(8); } }
+</style>
+<script>
+  import { Frames } from '~/diagrams/frames';
+  customElements.define('ark-bytes', class extends Frames {
+    total = 2;
+    show(i: number) {
+      this.querySelectorAll<SVGElement>('[data-rust]').forEach((g) => { g.style.transform = `translateX(${i ? g.dataset.rust : g.dataset.c}px)`; });
+      this.querySelectorAll<SVGElement>('.hole').forEach((g) => g.classList.toggle('out', i === 1 && Number(g.dataset.b) >= 8));
+      this.querySelector('[data-size]')!.textContent = i ? '8 bytes, dos quais 1 é preenchimento' : '12 bytes, dos quais 5 são preenchimento';
+    }
+  });
+</script>

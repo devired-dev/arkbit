@@ -1,0 +1,46 @@
+---
+import '~/diagrams/graph.css';
+import '~/diagrams/scene.css';
+const bytes = [0, 1, 2, 3, -1, 253, 254, 255];
+const at = (i: number) => i * 120;
+const frames = [
+  { t: 'bool', on: { 0: 'false', 1: 'true' }, note: 'Um `bool` ocupa um byte inteiro e só usa dois dos 256 valores. Os outros 254 formam o nicho.' },
+  { t: 'Option<bool>', on: { 0: 'Some(false)', 1: 'Some(true)', 2: 'None' }, note: 'O `None` fica com o 2. Nenhum byte a mais.' },
+  { t: 'Option<Option<bool>>', on: { 0: 'false', 1: 'true', 2: 'Some(None)', 255: 'None' }, note: 'Outro `Option` por fora precisa de outro valor. Ele pega o 255, e o motivo está na próxima seção.' },
+  { t: 'mais um Option', on: { 0: 'false', 1: 'true', 2: 'Some(Some(None))', 255: 'Some(None)', 254: 'None' }, note: 'Três camadas, ainda um byte. Agora foi o 254.' },
+];
+---
+<ark-niches class="scene niches" data-frames={JSON.stringify(frames.map((f) => f.on))}>
+  <div class="graph-scroll" tabindex="0" role="group" aria-label="Os valores possíveis de um byte">
+    <svg viewBox="0 0 958 118" role="img" aria-label="Valores de um byte e o que cada um significa">
+      {bytes.map((b, i) => b < 0
+        ? <text class="px" x={at(i) + 59} y="48" text-anchor="middle">...</text>
+        : <g class="val" data-v={b}><rect x={at(i)} y="8" width="118" height="62" /><text class="px" x={at(i) + 59} y="46" text-anchor="middle">{b}</text><text class="means" x={at(i) + 59} y="96" text-anchor="middle"></text></g>)}
+    </svg>
+  </div>
+  <div class="scene-bar" role="group" aria-label="Tipo">{frames.map((f, i) => <button type="button" data-frame={i} aria-pressed={i === 0 ? 'true' : 'false'}>{f.t}</button>)}</div>
+  <div>{frames.map((f, i) => <p class="scene-note" data-note={i} hidden={i > 0} set:html={f.note.replace(/`([^`]+)`/g, '<code>$1</code>')} />)}</div>
+</ark-niches>
+<style is:global>
+  .niches .val rect { fill: #0b1430; }
+  .niches .val .px { fill: #4b5f92; }
+  .niches .val .means { font-size: 13px; fill: var(--head); }
+  .niches .on rect { fill: var(--ivory); }
+  .niches .on .px { fill: var(--ink); }
+  .niches .none rect { fill: #3f7bff; }
+  .niches .none .px { fill: #fff; }
+</style>
+<script>
+  import { Frames } from '~/diagrams/frames';
+  customElements.define('ark-niches', class extends Frames {
+    total = 4;
+    show(i: number) {
+      const on: Record<string, string> = JSON.parse(this.dataset.frames!)[i];
+      this.querySelectorAll<SVGGElement>('[data-v]').forEach((g) => {
+        const t = on[g.dataset.v!];
+        g.classList.toggle('on', !!t); g.classList.toggle('none', !!t?.includes('None'));
+        g.querySelector('.means')!.textContent = t ?? '';
+      });
+    }
+  });
+</script>
