@@ -85,9 +85,13 @@ O trecho `acc + x` cai em `OpApp`, com `acc` à esquerda, `+` no meio e `x` à d
 <Src p="compiler/GHC/Driver/Main.hs#L475-L530">Onde o parser é chamado</Src>
 </Sources>
 
-## A letra p
+## O que significa o `p` de `HsExpr p`
 
-Repare no `p` de `HsExpr p`. É um parâmetro de tipo, como o `T` de uma classe genérica, e ele diz em que fase a árvore está:
+A árvore passa por três etapas antes de virar Core. O parser a monta, o renamer descobre a que cada nome se refere, e o type checker calcula os tipos. A cada etapa, o GHC sabe mais sobre o programa, e a árvore precisa guardar essa informação nova.
+
+Daria para criar três tipos de árvore quase iguais, um por etapa. O GHC prefere ter um só, o `HsExpr`, com um parâmetro que diz de qual etapa a árvore saiu. Esse parâmetro é o `p`. Ele funciona como o `T` de `List<T>` em Java ou TypeScript: `List<String>` é uma lista de textos, e `HsExpr GhcPs` é uma expressão que acabou de sair do parser.
+
+Estes são os três valores que o `p` pode ter, e o que muda em cada um:
 
 ```haskell ghc="compiler/GHC/Hs/Extension.hs:169,170,171,0,197,198,199,200"
 type GhcPs   = GhcPass 'Parsed      -- Output of parser
@@ -100,9 +104,15 @@ type family IdGhcP pass where
   IdGhcP 'Typechecked = Id
 ```
 
-A mesma definição serve para três momentos. Recém-saída do parser, a árvore guarda nomes como `RdrName`, que é pouco mais que o texto lido. O renamer devolve uma árvore com `Name`, e cada um aponta para uma definição só. Depois do type checker, as variáveis são do tipo `Id`, que carrega o tipo junto.
+As três primeiras linhas dão um nome curto a cada etapa: `GhcPs` para o parser, `GhcRn` para o renamer e `GhcTc` para o type checker. A segunda parte é uma função que recebe uma etapa e devolve um tipo. Ela define como um nome é guardado na árvore.
 
-Isso protege quem mexe no compilador. Uma função que espera `HsExpr GhcRn` não compila se alguém passar uma árvore que ainda não teve os nomes resolvidos. O GHC é escrito em Haskell, e usa o próprio sistema de tipos para não se confundir.
+Veja o `acc` da nossa função:
+
+- Em `HsExpr GhcPs`, ele é um `RdrName`. O GHC só sabe que ali está escrito "acc".
+- Em `HsExpr GhcRn`, ele é um `Name`. O GHC já sabe que esse `acc` é o primeiro parâmetro da equação, e não outra variável com o mesmo nome.
+- Em `HsExpr GhcTc`, ele é um `Id`. Além de saber quem ele é, o GHC sabe que o tipo dele é `Int`.
+
+Isso também evita erros de quem trabalha no compilador. O type checker precisa dos nomes já resolvidos, e por isso pede uma `HsExpr GhcRn`. Se alguém passar a árvore que saiu do parser, o próprio GHC recusa o código ao compilá-lo.
 
 ## Por que tantas línguas
 
