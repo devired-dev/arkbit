@@ -1,0 +1,67 @@
+---
+import '~/diagrams/graph.css';
+import '~/diagrams/scene.css';
+import { inline } from '~/lesson/inline';
+import { V8_COMMIT } from '../source.mjs';
+import { PIECES, VIEW, draw, summary } from './map';
+const start = 'maglev';
+const tree = `https://github.com/v8/v8/tree/${V8_COMMIT}/src/`;
+const folder = (id: string) => (id === 'turboshaft' ? 'compiler/turboshaft' : id);
+---
+<ark-deps class="scene deps">
+  <div class="deps-pick" role="group" aria-label="Escolha uma peça do V8">{Object.keys(PIECES).map((id) => <button type="button" data-go={id} aria-pressed={id === start ? 'true' : 'false'}>{id}</button>)}</div>
+  <div class="graph-scroll" tabindex="0" role="group" aria-label="Mapa de dependências">
+    <svg viewBox={VIEW} role="img" aria-label={summary(start)} set:html={draw(start)} />
+  </div>
+  <div class="deps-notes" aria-live="polite">{Object.entries(PIECES).map(([id, p]) => (
+    <p data-note={id} hidden={id !== start}><span set:html={inline(p.note)} /> <a href={`${tree}${folder(id)}`}>{`src/${folder(id)}`}</a></p>
+  ))}</div>
+  <p class="deps-key">O número é a quantidade de linhas <code>#include</code> de uma pasta para a outra, nos arquivos .h e .cc do V8. Cantos rosa marcam quem depende e também é dependência. Pastas de apoio, como <code>utils</code> e <code>flags</code>, ficaram de fora.</p>
+</ark-deps>
+<style is:global>
+  .deps-pick { display: flex; flex-wrap: wrap; gap: 6px; margin: 26px 0 28px; }
+  .deps-pick button { padding: 5px 12px; border: 1px solid var(--line-2); border-radius: 2px; background: none; color: var(--text); font-size: 15px; line-height: 1.5; }
+  .deps-pick button:hover { background: var(--raise); color: var(--head); }
+  .deps-pick button[aria-pressed='true'] { background: var(--blue); border-color: var(--blue); color: #fff; }
+  .deps .head { fill: var(--muted); }
+  .deps .flow { color: #2a5bd0; stroke: currentColor; opacity: .62; }
+  .deps .flow:not([fill]) { fill: currentColor; stroke: none; }
+  .deps .flow.in { color: #6fa6ff; opacity: .42; }
+  .deps .flow.lit { opacity: 1; }
+  .deps .piece { cursor: pointer; }
+  .deps .piece .body { fill: #14265a; }
+  .deps .piece:hover .body { fill: var(--blue); }
+  .deps .piece .frame { fill: none; stroke: var(--hit); stroke-width: 3; }
+  .deps .piece .count { fill: #c3d2f4; font-size: 15px; }
+  .deps .core .body { fill: var(--ivory); }
+  .deps .core .px { fill: var(--ink); font-size: 27px; }
+  .deps .core .sub { fill: #24345c; }
+  .deps-notes { min-height: 5em; max-width: 72ch; margin-top: 8px; }
+  .deps-key { max-width: 82ch; margin-top: 10px; color: var(--muted); font-size: 16px; line-height: 1.6; }
+  @media (max-width: 640px) { .deps-notes { min-height: 10em; } }
+  @media (prefers-reduced-motion: no-preference) {
+    .deps .moved .flow, .deps .moved .piece { animation: deps-in .18s steps(3) calc(var(--i) * 28ms) backwards; }
+    @keyframes deps-in { from { opacity: 0; } }
+  }
+</style>
+<script>
+  import { draw, summary } from './map';
+  customElements.define('ark-deps', class extends HTMLElement {
+    connectedCallback() {
+      const svg = this.querySelector('svg')!;
+      this.addEventListener('click', (e) => {
+        const id = (e.target as Element).closest<HTMLElement>('[data-go]')?.dataset.go;
+        if (!id) return;
+        svg.innerHTML = draw(id);
+        svg.classList.add('moved');
+        svg.setAttribute('aria-label', summary(id));
+        this.querySelectorAll<HTMLElement>('button[data-go]').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.go === id)));
+        this.querySelectorAll<HTMLElement>('[data-note]').forEach((p) => { p.hidden = p.dataset.note !== id; });
+      });
+      svg.addEventListener('pointerover', (e) => {
+        const piece = (e.target as Element).closest<SVGElement>('.piece');
+        svg.querySelectorAll<SVGElement>('.flow').forEach((f) => f.classList.toggle('lit', f.dataset.link === piece?.dataset.go));
+      });
+    }
+  });
+</script>

@@ -1,5 +1,6 @@
 ---
 import Base from '~/site/Base.astro';
+import Deps from '~/v8/deps/Deps.astro';
 import Trace from '~/v8/trace/Trace.astro';
 import { V8_PARTS, getV8Items } from '~/v8/track';
 import { inline } from '~/lesson/inline';
@@ -21,6 +22,10 @@ const parts = await getV8Items();
         </ol>
       </section>
     ))}</div>
+    <section class="trace-band">
+      <h2>Quem depende de quem</h2>
+      <Deps />
+    </section>
     <section class="trace-band">
       <h2>Uma função, cinco formas</h2>
       <Trace />

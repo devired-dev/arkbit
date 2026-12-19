@@ -1,0 +1,21 @@
+{
+ "parsing": {"base": 48, "ast": 30, "objects": 19, "execution": 5, "heap": 5, "codegen": 2, "regexp": 2, "runtime": 1},
+ "ast": {"objects": 26, "base": 22, "parsing": 7, "heap": 7, "codegen": 3, "builtins": 3, "execution": 2, "regexp": 1, "runtime": 1},
+ "interpreter": {"objects": 44, "codegen": 21, "ast": 20, "base": 16, "heap": 8, "builtins": 8, "execution": 5, "turboshaft": 4, "ic": 4, "parsing": 3, "compiler": 3, "runtime": 3},
+ "baseline": {"objects": 31, "codegen": 30, "base": 21, "interpreter": 8, "heap": 8, "execution": 6, "builtins": 3},
+ "maglev": {"objects": 112, "base": 110, "codegen": 108, "compiler": 78, "interpreter": 24, "deoptimizer": 17, "execution": 10, "heap": 10, "builtins": 7, "turboshaft": 5, "ic": 1},
+ "compiler": {"objects": 221, "codegen": 220, "base": 197, "wasm": 99, "turboshaft": 67, "heap": 32, "execution": 24, "builtins": 19, "deoptimizer": 13, "interpreter": 9, "ic": 8, "runtime": 7, "ast": 3},
+ "turboshaft": {"compiler": 157, "base": 125, "objects": 84, "codegen": 48, "maglev": 37, "wasm": 27, "builtins": 11, "execution": 10, "heap": 7, "interpreter": 3, "deoptimizer": 3, "runtime": 2, "ic": 1},
+ "codegen": {"base": 169, "objects": 157, "execution": 74, "heap": 38, "deoptimizer": 23, "builtins": 22, "snapshot": 14, "turboshaft": 11, "runtime": 11, "parsing": 10, "wasm": 10, "ic": 5, "regexp": 5, "ast": 4, "interpreter": 3, "compiler": 3, "maglev": 2, "baseline": 1},
+ "deoptimizer": {"objects": 31, "codegen": 23, "execution": 15, "wasm": 12, "base": 11, "heap": 4, "builtins": 2, "maglev": 1, "snapshot": 1},
+ "execution": {"base": 130, "objects": 86, "codegen": 80, "heap": 30, "wasm": 25, "runtime": 10, "builtins": 7, "snapshot": 7, "interpreter": 5, "ast": 4, "baseline": 4, "deoptimizer": 4, "parsing": 2, "maglev": 2, "ic": 2, "regexp": 2},
+ "ic": {"objects": 53, "codegen": 18, "execution": 12, "base": 6, "heap": 4, "builtins": 4, "ast": 3, "compiler": 2, "wasm": 1, "runtime": 1},
+ "heap": {"objects": 398, "base": 352, "execution": 70, "codegen": 18, "wasm": 16, "builtins": 8, "snapshot": 8, "ast": 3, "interpreter": 3, "deoptimizer": 2, "ic": 2, "regexp": 2, "baseline": 1},
+ "objects": {"base": 186, "heap": 167, "execution": 95, "codegen": 28, "wasm": 20, "builtins": 14, "ast": 11, "ic": 8, "interpreter": 7, "deoptimizer": 6, "snapshot": 5, "regexp": 4, "baseline": 2, "parsing": 1},
+ "builtins": {"objects": 299, "codegen": 179, "execution": 62, "base": 46, "wasm": 35, "heap": 30, "turboshaft": 15, "ic": 11, "deoptimizer": 10, "compiler": 9, "runtime": 8, "interpreter": 5, "regexp": 5, "ast": 1, "baseline": 1, "maglev": 1, "snapshot": 1},
+ "wasm": {"base": 186, "codegen": 99, "objects": 97, "execution": 35, "compiler": 28, "heap": 26, "turboshaft": 12, "builtins": 10, "snapshot": 3, "deoptimizer": 2, "runtime": 2},
+ "regexp": {"base": 43, "codegen": 37, "objects": 37, "execution": 15, "heap": 9, "snapshot": 7, "ast": 1},
+ "snapshot": {"objects": 83, "base": 46, "heap": 29, "codegen": 15, "execution": 12, "builtins": 6, "baseline": 2, "wasm": 1},
+ "runtime": {"objects": 114, "execution": 72, "wasm": 29, "base": 21, "heap": 16, "builtins": 11, "interpreter": 10, "snapshot": 5, "codegen": 4, "deoptimizer": 4, "regexp": 3, "maglev": 2, "ast": 1, "compiler": 1, "ic": 1},
+ "base": {}
+}
