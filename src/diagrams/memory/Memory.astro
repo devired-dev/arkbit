@@ -13,7 +13,7 @@ const KIND: Record<string, string> = { '#': 'live', '=': 'alt', 'x': 'dead', '*'
     <svg viewBox={`0 0 962 ${spec.h}`} role="img" aria-label={spec.frames.map((f) => f.note).join(' ')}>
       {spec.regions.map((r, k) => (
         <g data-region>
-          <text class="px" x={r.x} y="18">{r.name}</text>
+          <text class="px" x={r.x} y={r.y - 16}>{r.name}</text>
           {[...first.cells[k]].map((c, i) => (
             <rect class={KIND[c]} x={r.x + (i % r.cols) * (r.w + gap)} y={r.y + Math.floor(i / r.cols) * (r.h + gap)} width={r.w} height={r.h} style={`--n:${i % r.cols + Math.floor(i / r.cols) * 3}`} />
           ))}
