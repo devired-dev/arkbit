@@ -2,24 +2,24 @@
 title: "O que o setState faz"
 part: 3
 order: 8
-description: "Ele não muda o valor. Deixa um bilhete numa fila e pede que alguém passe lá depois."
+description: "Chamar `setState` não altera o estado na hora. O React guarda o pedido em uma fila e calcula o valor novo quando o componente é renderizado de novo. Esta lição acompanha um pedido do clique até esse cálculo."
 quiz:
   question: "`n` vale 0 e o clique chama `setN(n + 1)` três vezes seguidas. Quanto vale `n` no próximo render?"
   options:
     - text: "3, porque as atualizações se somam."
       correct: false
-      why: "Somariam com `setN(x => x + 1)`. Aqui os três bilhetes dizem a mesma coisa: “passe a valer 1”."
+      why: "Elas se somariam com `setN(x => x + 1)`. Com `setN(n + 1)`, as três atualizações pedem a mesma coisa: que o estado passe a ser 1."
     - text: "1, porque os três pedidos são iguais."
       correct: true
-      why: "`n` é uma constante daquele render e vale 0 nas três linhas. A fila recebe 1, 1 e 1, e o componente roda uma vez só."
+      why: "`n` é uma constante daquele render e vale 0 nas três linhas. A fila recebe 1, 1 e 1, e o componente é renderizado uma vez só."
     - text: "1, porque o React descarta as chamadas repetidas."
       correct: false
-      why: "O resultado está certo, o motivo não. As três entram na fila e são processadas."
+      why: "O resultado está certo, mas o motivo é outro. As três atualizações entram na fila e são processadas."
 ---
 
-## Um bilhete na fila
+## A função que o useState devolve
 
-Quando `mountState` cria o hook, ela também monta a função que você recebe. O fiber e a fila já vão presos nela:
+`useState` devolve um par: o valor atual e uma função para atualizá-lo. Essa função, que costuma ser chamada de `setState` mesmo quando tem outro nome no código, é criada uma única vez, na primeira renderização do componente. Quem a cria é `mountState`:
 
 ```ts react="react-reconciler/src/ReactFiberHooks.js:1953,1954,1955,1956,1957,1959" {1,3,4}
 const dispatch: Dispatch<BasicStateAction<S>> = dispatchSetState.bind(
@@ -30,9 +30,11 @@ const dispatch: Dispatch<BasicStateAction<S>> = dispatchSetState.bind(
 return [hook.memoizedState, dispatch];
 ```
 
-É por isso que `setNome` funciona mesmo chamada de longe, num callback de rede ou três componentes abaixo. Ela carrega o endereço de onde nasceu.
+Por dentro, ela é a função `dispatchSetState` com dois argumentos já preenchidos pelo `bind`. O primeiro é o fiber, o objeto com que o React representa aquele componente. O segundo é a fila de atualizações daquele estado. Como os dois acompanham a função, ela pode ser passada a outros componentes ou chamada depois de uma resposta da rede, e o React ainda saberá qual estado deve mudar.
 
-Chamar a função cria um objeto com o que você pediu:
+## O que acontece na chamada
+
+Cada chamada cria um objeto do tipo `Update`, que descreve a mudança pedida:
 
 ```ts react="react-reconciler/src/ReactFiberHooks.js:3662,3663,0,3666,3667,3668,3669,3670" {4}
 const update: Update<S, A> = {
@@ -45,15 +47,17 @@ const update: Update<S, A> = {
 };
 ```
 
-`action` é o que veio entre parênteses, valor ou função. `lane` é a urgência do pedido, tema da [próxima lição](/react/lanes/). Depois de enfileirar, a função avisa a raiz e volta. Nenhum componente rodou, e `n` continua com o valor antigo, porque é uma constante do render que já passou.
+O campo `action` guarda o que foi passado entre parênteses, seja um valor ou uma função. Já `lane` indica a prioridade da atualização, assunto da [próxima lição](/react/lanes/). Os campos com `eager` servem a uma otimização explicada mais adiante.
+
+O objeto vai para a fila, o React agenda uma renderização e a chamada termina. Até aqui nenhum componente foi executado de novo. Por isso, um `console.log(n)` logo depois de `setN(5)` ainda mostra o valor antigo: `n` é uma constante, criada quando o componente rodou pela última vez, e só a próxima execução terá outra.
 
 <Diagram id="r-fila">
-Do clique ao valor novo. A parte de cima roda na hora; a de baixo, quando o React renderizar.
+O percurso de uma atualização. A parte de cima acontece durante a chamada, e a de baixo, na renderização seguinte.
 </Diagram>
 
-## Quando a fila é lida
+## O cálculo do novo valor
 
-No render seguinte, `useState` percorre os bilhetes e aplica um a um:
+Quando o componente é renderizado, `useState` percorre a fila na ordem em que as atualizações chegaram. Cada uma parte do resultado da anterior:
 
 ```ts react="react-reconciler/src/ReactFiberHooks.js:1534,0,1537,1538,1539,1540,0,1542" {3,5,8}
   if (update.hasEagerState) {
@@ -66,7 +70,7 @@ No render seguinte, `useState` percorre os bilhetes e aplica um a um:
 update = update.next;
 ```
 
-Para `useState`, o `reducer` é este:
+A função `reducer` que aparece no trecho calcula um estado a partir do anterior. Com `useReducer`, quem a escreve é você. No caso de `useState`, o React usa uma versão própria, bem curta:
 
 ```ts react="react-reconciler/src/ReactFiberHooks.js:1265,1267,1268" {2}
 function basicStateReducer<S>(state: S, action: BasicStateAction<S>): S {
@@ -74,9 +78,9 @@ function basicStateReducer<S>(state: S, action: BasicStateAction<S>): S {
 }
 ```
 
-Uma função recebe o resultado do bilhete anterior. Um valor passa por cima. A diferença entre `setN(n + 1)` e `setN(x => x + 1)` está toda nessa linha.
+Se `action` é uma função, ela recebe o estado acumulado até aquele ponto. Qualquer outro valor substitui o estado, sem levar em conta o que havia antes. Daí a diferença entre duas formas parecidas de incrementar um contador. Em um clique com `n` igual a 0, três chamadas a `setN(n + 1)` pedem o valor 1 três vezes, e o resultado é 1. Com `setN(x => x + 1)`, cada função soma ao resultado da anterior, e o contador chega a 3.
 
-Vários `setState` no mesmo clique viram uma fila e um render só. O React chama isso de **batching**. Ele sai quase de graça: o pedido de renderizar vai para uma microtask, e na hora em que ela roda o seu código já terminou.
+Nos dois casos o componente é renderizado uma vez só, e não três. Esse agrupamento é conhecido como *batching*. Em vez de renderizar a cada chamada, o React agenda o trabalho em uma microtask, uma tarefa que o navegador só executa depois que o código em andamento termina. Nesse momento, todas as atualizações do clique já estão na fila.
 
 <Sources>
 <Src p="react-reconciler/src/ReactFiberHooks.js#L1948-L1960">mountState</Src>
@@ -85,9 +89,9 @@ Vários `setState` no mesmo clique viram uma fila e um render só. O React chama
 <Src p="react-reconciler/src/ReactFiberRootScheduler.js#L116-L152">ensureRootIsScheduled</Src>
 </Sources>
 
-## O mesmo valor outra vez
+## Quando o valor não muda
 
-Se o componente não tem nada pendente, o React adianta a conta ali mesmo:
+Se o componente não tem outras atualizações pendentes, o React calcula o novo estado já na chamada, antes de agendar qualquer coisa:
 
 ```ts react="react-reconciler/src/ReactFiberHooks.js:3692,0,3699,0,3705,3706,3707" {1,3,6}
 const eagerState = lastRenderedReducer(currentState, action);
@@ -99,13 +103,15 @@ if (is(eagerState, currentState)) {
 }
 ```
 
-`is` é o `Object.is`. Deu o mesmo valor, nem agenda. Vem daí o velho tropeço de fazer `lista.push(x); setLista(lista)`: o array é o mesmo objeto, a comparação dá igual e a tela não muda.
+O resultado é comparado ao estado atual com `is`, que equivale ao `Object.is` do JavaScript. Se os dois forem iguais, nenhuma renderização é agendada.
 
-O atalho tem uma condição, a de não haver marca de trabalho nos dois fibers do par. Como a marca do par antigo às vezes ainda está lá, é normal ver o componente rodar mais uma vez depois de um `setState` com o mesmo valor e só parar na seguinte.
+Para objetos e arrays, essa comparação verifica se são o mesmo objeto na memória, sem olhar o conteúdo. É a causa de um erro comum: em `lista.push(x); setLista(lista)`, a lista ganhou um item, mas continua sendo o mesmo array, e a tela não é atualizada. Com `setLista([...lista, x])`, o React recebe um array novo e renderiza normalmente.
 
-## Pedidos que ficam para depois
+Às vezes, o componente roda mais uma vez mesmo com um valor igual ao atual. O React mantém até duas versões de cada fiber, a que está na tela e a que é usada para preparar a próxima, e só faz a comparação antecipada quando nenhuma delas está marcada com trabalho pendente. Uma dessas marcas pode ter sobrado da atualização anterior. O React então renderiza o componente, percebe que nada mudou e não segue para os filhos.
 
-Nem todo bilhete é lido na primeira passada. Se a urgência dele não entrou neste render, ele é guardado em `baseQueue`, junto com todos os que vieram depois:
+## Atualizações adiadas
+
+Uma renderização cuida apenas de certas prioridades. Ao encontrar na fila uma atualização que não faz parte delas, o React a copia para outra lista, a `baseQueue`, que será processada em uma renderização futura:
 
 ```ts react="react-reconciler/src/ReactFiberHooks.js:1419,0,1432,1433,1434,1435,1436,1437" {1,4,5}
 if (shouldSkipUpdate) {
@@ -118,4 +124,6 @@ if (shouldSkipUpdate) {
   }
 ```
 
-Guardar os seguintes também, até os que já foram aplicados, mantém a ordem. Se `A` espera e `B` é urgente, a tela mostra primeiro `B` e em seguida `AB`, nunca `BA`.
+A partir da primeira atualização adiada, todas as seguintes também são copiadas, inclusive as que já foram aplicadas. Isso preserva a ordem em que foram pedidas.
+
+Considere um estado que começa como um texto vazio e recebe duas atualizações: a primeira acrescenta a letra A, com prioridade baixa, e a segunda acrescenta B, com urgência. A tela mostra primeiro `B`, porque A foi adiada. Na renderização seguinte, o React volta ao texto vazio e aplica as duas na ordem original, o que resulta em `AB`. Se apenas A tivesse sido guardada, ela seria aplicada sobre `B`, e o resultado final seria `BA`.
