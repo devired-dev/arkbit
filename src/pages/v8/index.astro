@@ -10,7 +10,7 @@ const parts = await getV8Items();
   <main id="conteudo" class="overview">
     <header class="overview-head">
       <h1>V8 por dentro</h1>
-      <p>É ele que executa JavaScript no Chrome e no Node. As lições são curtas e dá para começar por qualquer uma; o Maglev, o Turboshaft e o coletor de lixo ganharam trilhas inteiras.</p>
+      <p>O V8 é o programa que roda o seu JavaScript no Chrome e no Node. Dá para ler as lições em qualquer ordem, mas, se for a sua primeira vez, comece pelo Parser. Maglev, Turboshaft e o coletor de lixo têm assunto de sobra, por isso viraram trilhas separadas.</p>
     </header>
     <div class="part-grid">{V8_PARTS.map((g, i) => (
       <section class="part">
@@ -24,10 +24,12 @@ const parts = await getV8Items();
     ))}</div>
     <section class="trace-band">
       <h2>Quem depende de quem</h2>
+      <p class="band-lead">O V8 é dividido em pastas, e cada uma cuida de uma parte do trabalho. Aqui dá para ver quais precisam de quais.</p>
       <Deps />
     </section>
     <section class="trace-band">
       <h2>Uma função, cinco formas</h2>
+      <p class="band-lead">A mesma função passa por cinco versões dentro do V8. Clique nas abas para ver cada uma.</p>
       <Trace />
     </section>
   </main>

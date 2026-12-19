@@ -2,7 +2,7 @@
 title: "Leituras à toa"
 part: 3
 order: 9
-description: "Se o programa acabou de guardar um valor em `a.x`, não precisa buscar o mesmo valor na memória logo depois. Veja quando o compilador pode pular essa leitura."
+description: "Se você acabou de guardar um valor em `a.x`, não faz sentido buscar o mesmo valor na memória logo depois. O compilador pula essa leitura, desde que ninguém possa ter mudado `a.x` no meio."
 quiz:
   question: "`a.x = 1; b.x = 2; return a.x`. Quando `a` e `b` têm o mesmo map, por que o V8 lê `a.x` de novo?"
   options:

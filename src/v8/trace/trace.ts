@@ -2,7 +2,7 @@ import { url } from '~/site/url';
 
 export const SOURCE = 'function dobra(x) { return x * 2 + 1; }';
 export const TRACE = [
-  { name: 'Parser', href: url('/v8/parser/'), size: 'árvore', lang: 'tree', text: 'Primeiro o texto vira uma árvore. A multiplicação ficou dentro da soma, então a precedência já está resolvida.',
+  { name: 'Parser', href: url('/v8/parser/'), size: 'árvore', lang: 'tree', text: 'Primeiro o V8 lê o texto e monta uma árvore. Repare que a multiplicação está dentro da soma: ele já sabe que precisa fazer x * 2 antes.',
     code: `FunctionLiteral dobra
 └─ ReturnStatement
    └─ BinaryOperation  +
@@ -10,12 +10,12 @@ export const TRACE = [
       │  ├─ VariableProxy  x
       │  └─ Literal  2
       └─ Literal  1` },
-  { name: 'Ignition', href: url('/v8/ignition/'), size: '9 bytes', lang: 'ir', text: 'São 9 bytes de bytecode para um interpretador executar. No último par de colchetes de cada conta está o slot em que ele anota os tipos que viu.',
+  { name: 'Ignition', href: url('/v8/ignition/'), size: '9 bytes', lang: 'ir', text: 'A árvore vira 9 bytes de bytecode, que o interpretador executa um por um. Enquanto roda, ele anota que tipos apareceram em cada conta. O número do último par de colchetes diz onde fica essa anotação.',
     code: `Ldar a0              // acumulador = x
 MulSmi [2], [1]      // acumulador *= 2
 AddSmi [1], [0]      // acumulador += 1
 Return` },
-  { name: 'Sparkplug', href: url('/v8/sparkplug/'), size: '76 bytes', lang: 'ir', text: 'Cada conta virou uma chamada a uma rotina pronta. Otimizar, ninguém otimizou, mas também ninguém perde mais tempo decodificando bytecode.',
+  { name: 'Sparkplug', href: url('/v8/sparkplug/'), size: '76 bytes', lang: 'ir', text: 'Agora é código de máquina, mas sem nenhuma esperteza: cada conta chama uma rotina pronta. Já roda mais rápido porque ninguém precisa ficar interpretando o bytecode.',
     code: `mov  rax, [rbp+0x18]          // Ldar a0
 mov  rdx, Smi(2)
 mov  rbx, 1                   // slot de feedback
@@ -24,7 +24,7 @@ mov  rdx, Smi(1)
 xor  rbx, rbx
 call AddSmi_Baseline          // AddSmi
 jmp  BaselineLeaveFrame       // Return` },
-  { name: 'Maglev', href: url('/v8/maglev/'), size: '284 bytes', lang: 'ir', text: 'Como até agora só passaram inteiros pequenos por aqui, o Maglev confere isso uma vez e faz a conta direto na CPU. Se algum teste falhar, a execução volta ao Ignition.',
+  { name: 'Maglev', href: url('/v8/maglev/'), size: '284 bytes', lang: 'ir', text: 'Até aqui só apareceram inteiros pequenos, então o Maglev aposta que vai continuar assim. Ele confere o tipo uma vez e faz a conta direto na CPU. Se a aposta falhar, a função volta para o Ignition.',
     code: `test al, 1
 jnz  deopt            // x não é Smi
 shr  rax, 32          // tira a tag
@@ -41,7 +41,7 @@ soma:
 add  eax, 1           // + 1
 jo   deopt
 sub  [budget], 8      // conta para subir de tier` },
-  { name: 'TurboFan', href: url('/v8/turbofan/'), size: '160 bytes', lang: 'ir', text: 'O TurboFan teve mais tempo para pensar. Trocou x * 2 por x + x e jogou fora o teste de -0, já que somando 1 dá 1 de qualquer jeito.',
+  { name: 'TurboFan', href: url('/v8/turbofan/'), size: '160 bytes', lang: 'ir', text: 'O TurboFan demora mais e encontra o que o Maglev deixou passar. Trocou x * 2 por x + x e tirou o teste de -0, que aqui não faz diferença: somando 1, dá 1 de qualquer jeito.',
     code: `test dl, 1
 jnz  deopt            // x não é Smi
 mov  rcx, rdx

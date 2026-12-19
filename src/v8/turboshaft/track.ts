@@ -7,13 +7,13 @@ export const TURBOSHAFT: Track = {
   dir: 'turboshaft',
   title: 'Turboshaft por dentro',
   description: 'Trilha sobre o Turboshaft, o back-end de otimização do V8: buffer de operações, cópia de grafo, reducers, laços, memória e seleção de instruções.',
-  intro: 'O Turboshaft é a parte do V8 que pega uma função muito usada, otimiza e transforma em código de máquina. Para ver como, vamos acompanhar uma função pequena, que soma os números de um array, em cada etapa do caminho.',
+  intro: 'Quando uma função roda muito, vale a pena o V8 gastar um tempo a mais para deixá-la rápida. O Turboshaft cuida do fim desse trabalho. Escolhemos uma função bem pequena, que soma os números de um array, e vamos com ela até o código de máquina.',
   source: 'Código do V8',
   commit: `https://github.com/v8/v8/commit/${V8_COMMIT}`,
   parts: [
-    { title: 'Um grafo em blocos', text: 'Antes de otimizar, o compilador precisa representar o programa de algum jeito. Veja como o Turboshaft faz isso e por que o V8 abandonou o jeito antigo.' },
-    { title: 'Copiar para otimizar', text: 'A ideia central do Turboshaft: a cada etapa, ele escreve uma versão nova e melhor do programa, sem mexer na anterior.' },
-    { title: 'As passadas', text: 'As otimizações, uma por lição. Em cada uma você vê o que o V8 gerou antes e depois.' },
-    { title: 'Até a CPU', text: 'Como o programa otimizado vira instruções do processador, e o que mais usa o Turboshaft além do JavaScript.' },
+    { title: 'Um grafo em blocos', text: 'Para otimizar um programa, o compilador primeiro precisa guardá-lo de um jeito fácil de mexer. O V8 mudou de ideia sobre esse jeito, e começamos por aí.' },
+    { title: 'Copiar para otimizar', text: 'O Turboshaft nunca conserta o programa no lugar. Ele escreve uma versão nova a cada etapa, e isso sai mais barato do que parece.' },
+    { title: 'As passadas', text: 'Uma otimização por lição, sempre com o que o V8 gerou antes e depois.' },
+    { title: 'Até a CPU', text: 'O programa já está otimizado e falta virar instruções do processador. Também falamos de quem usa o Turboshaft além do JavaScript.' },
   ],
 };

@@ -5,16 +5,16 @@ import { TURBOSHAFT } from './turboshaft/track';
 import { GC } from './gc/track';
 
 export const V8_PARTS = [
-  { title: 'Do texto ao bytecode', text: 'Tudo que o V8 faz antes de executar a sua primeira linha.' },
-  { title: 'Do bytecode à máquina', text: 'Três compiladores. Quanto mais a função roda, mais tempo o V8 aceita gastar com ela.' },
-  { title: 'Objetos e memória', text: 'Onde os objetos ficam, como são achados e quem limpa depois.' },
-  { title: 'Em volta da linguagem', text: 'Biblioteca padrão, regex, WebAssembly e o segredo de abrir tão rápido.' },
+  { title: 'Do texto ao bytecode', text: 'O que acontece entre você salvar o arquivo e a primeira linha rodar.' },
+  { title: 'Do bytecode à máquina', text: 'O V8 tem três compiladores. Uma função que roda pouco passa pelo mais simples, e as que rodam muito vão ganhando versões cada vez melhores.' },
+  { title: 'Objetos e memória', text: 'Como o V8 guarda os seus objetos, encontra as propriedades deles e libera a memória quando você não precisa mais.' },
+  { title: 'Em volta da linguagem', text: 'O que vem junto com o JavaScript: funções prontas, expressões regulares e WebAssembly.' },
 ];
 
 const INNER: { track: Track; part: number; order: number; description: string }[] = [
-  { track: MAGLEV, part: 2, order: 5, description: 'O compilador que deixa o código rápido sem demorar muito para isso. A trilha começa explicando o que é um compilador e termina em uma otimização real, linha por linha.' },
-  { track: TURBOSHAFT, part: 2, order: 6.5, description: 'Quando uma função roda muito, o V8 gasta mais tempo para deixá-la rápida. O Turboshaft faz a parte final desse trabalho: otimiza o código e gera as instruções da CPU. Nesta trilha, você acompanha uma função simples do começo ao fim.' },
-  { track: GC, part: 3, order: 7, description: 'Como o V8 descobre quais objetos o programa não usa mais e libera a memória deles. A trilha começa do zero e termina em vazamentos de memória.' },
+  { track: MAGLEV, part: 2, order: 5, description: 'Entra em cena quando uma função já rodou bastante. Ele otimiza o que dá para otimizar rápido. A trilha começa pelo básico, então não precisa saber nada de compiladores.' },
+  { track: TURBOSHAFT, part: 2, order: 6.5, description: 'É a segunda metade do TurboFan, a que faz as últimas otimizações e escreve o código de máquina. Para entender como funciona, pegamos uma função que soma um array e acompanhamos até ela virar instruções da CPU.' },
+  { track: GC, part: 3, order: 7, description: 'Você cria objetos o tempo todo e nunca precisa apagar nenhum. Quem faz isso é o coletor de lixo, e aqui dá para ver como ele descobre o que pode ir embora.' },
 ];
 
 export const getV8Lessons = () => getLessons({ dir: 'v8', base: '/v8/' });

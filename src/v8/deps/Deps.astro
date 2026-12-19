@@ -6,7 +6,7 @@ import { V8_COMMIT } from '../source.mjs';
 import { EDGES, GROUPS, NODES, PIECES, VIEW, usersOf, usesOf, type Link } from './map';
 const tree = `https://github.com/v8/v8/tree/${V8_COMMIT}/src/`;
 const folder = (id: string) => (id === 'turboshaft' ? 'compiler/turboshaft' : id);
-const list = (links: Link[]) => links.map((l) => `${l.id} ${l.n}`).join(', ') || 'nenhuma destas peças';
+const list = (links: Link[]) => links.map((l) => `${l.id} ${l.n}`).join(', ') || 'nenhuma destas pastas';
 ---
 <ark-deps class="scene deps">
   <div class="graph-scroll" tabindex="0" role="group" aria-label="Grafo de dependências do V8">
@@ -21,9 +21,9 @@ const list = (links: Link[]) => links.map((l) => `${l.id} ${l.n}`).join(', ') ||
       ))}
     </svg>
   </div>
-  <ul class="legend deps-legend">{Object.entries(GROUPS).map(([k, t]) => <li><i class={k}></i>{t}</li>)}<li><i class="mutual"></i>dependência nos dois sentidos, ao clicar</li></ul>
+  <ul class="legend deps-legend">{Object.entries(GROUPS).map(([k, t]) => <li><i class={k}></i>{t}</li>)}<li><i class="mutual"></i>uma usa a outra (aparece ao clicar)</li></ul>
   <div class="deps-notes" aria-live="polite">
-    <p data-note="">A seta vai de quem depende para a dependência. Clique numa peça para ver todas as ligações dela; por enquanto aparecem só as duas mais fortes de cada uma.</p>
+    <p data-note="">Cada seta aponta para a pasta que está sendo usada. Para não virar bagunça, o desenho começa só com as duas ligações mais fortes de cada pasta. Clique em uma para ver o resto.</p>
     {Object.entries(PIECES).map(([id, p]) => (
       <div data-note={id} hidden>
         <p><strong>{id}</strong>, {p.sub}. <span set:html={inline(p.note)} /> <a href={`${tree}${folder(id)}`}>{`src/${folder(id)}`}</a></p>
@@ -32,7 +32,7 @@ const list = (links: Link[]) => links.map((l) => `${l.id} ${l.n}`).join(', ') ||
       </div>
     ))}
   </div>
-  <p class="deps-key">Os números são linhas <code>#include</code> de uma pasta para a outra, nos arquivos .h e .cc do V8. Nó maior é peça mais usada. Pastas de apoio, como <code>utils</code> e <code>flags</code>, ficaram de fora.</p>
+  <p class="deps-key">Para montar o grafo, contei quantas vezes os arquivos .h e .cc de uma pasta dão <code>#include</code> nos de outra. Quanto maior a bolinha, mais a pasta é usada. Algumas pastas de apoio, como <code>utils</code> e <code>flags</code>, ficaram de fora.</p>
 </ark-deps>
 <style is:global>
   .deps { --front: #6fa6ff; --code: #1c59f5; --run: #c99bff; --store: #eaf2ff; --base: #5fe0b8; margin-top: 26px; }

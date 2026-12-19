@@ -2,7 +2,7 @@
 title: "Duas alocações, uma conferência"
 part: 3
 order: 10
-description: "Criar um objeto exige conferir se há espaço na memória. Quando o código cria dois em seguida, o compilador reserva o espaço de ambos de uma vez."
+description: "Antes de criar um objeto, o V8 confere se há espaço. Quando o código cria dois em seguida, ele confere uma vez só e já reserva o lugar dos dois."
 quiz:
   question: "Por que uma alocação dentro de um laço não é dobrada numa alocação feita antes dele?"
   options:
