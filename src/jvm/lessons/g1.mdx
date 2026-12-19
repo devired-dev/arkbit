@@ -82,6 +82,49 @@ __ jcc(Assembler::equal, done);
 
 O XOR zera os bits iguais dos dois endereços. Se só sobrarem diferenças dentro do tamanho de uma região, não há nada para anotar. Como objetos criados juntos costumam ficar perto, muitas escritas terminam aí.
 
+## Cartões sujos
+
+Quando a referência atravessa regiões, o G1 precisa lembrar de onde ela saiu. Ele não anota o campo exato. A heap é dividida em **cartões** de 512 bytes, e existe uma tabela com um byte para cada um. O código marca como sujo o cartão em que está o campo:
+
+```cpp jdk="src/hotspot/cpu/x86/gc/g1/g1BarrierSetAssembler_x86.cpp:273,274,0,277,278,279,280,281,282" {1,4}
+__ cmpb(Address(tmp, 0), G1CardTable::dirty_card_val());       // *(card address) == dirty_card_val?
+__ jcc(Assembler::equal, done);
+// ...
+__ movb(Address(tmp, 0), G1CardTable::dirty_card_val());       // *(card address) := dirty_card_val
+generate_queue_insertion(masm,
+                         G1ThreadLocalData::dirty_card_queue_index_offset(),
+                         G1ThreadLocalData::dirty_card_queue_buffer_offset(),
+                         runtime,
+                         thread, tmp, tmp2);
+```
+
+Se o cartão já estava sujo, não há nada a fazer. Se não estava, ele é marcado e entra numa fila da própria thread. Cartões de regiões novas também são ignorados, porque essas regiões serão coletadas por inteiro de qualquer jeito.
+
+<Diagram id="j-cartoes">
+Um pedaço de uma região antiga. Na coleta, só o cartão marcado precisa ser lido.
+</Diagram>
+
+Outras threads da JVM esvaziam essas filas enquanto o programa roda. Elas leem os 512 bytes do cartão, procuram as referências que saem da região e avisam a região de destino:
+
+```cpp jdk="src/hotspot/share/gc/g1/g1HeapRegionRemSet.inline.hpp:135,0,139,140,0,142" {6}
+if (G1FromCardCache::contains_or_replace(tid, cur_idx, from_card)) {
+  // ...
+  return;
+}
+// ...
+card_set()->add_card(to_card(from));
+```
+
+Cada região tem assim um **remembered set**, o conjunto dos cartões que apontam para ela. Para coletá-la, o G1 começa por esses cartões e não precisa olhar o resto da heap.
+
+Esse cuidado tem um preço. Gravei uma referência em cada um de um milhão de objetos antigos. Com `null`, que não precisa de anotação, levou de 1,1 a 1,4 ms. Com um objeto antigo de outra região, de 2,3 a 2,4 ms. No coletor Parallel, que sempre marca o cartão sem perguntar nada, os dois casos empataram.
+
+<Sources>
+<Src p="src/hotspot/cpu/x86/gc/g1/g1BarrierSetAssembler_x86.cpp#L238-L284">A write barrier do G1, caminho rápido e lento</Src>
+<Src p="src/hotspot/share/gc/g1/g1HeapRegionRemSet.inline.hpp#L127-L143">add_reference</Src>
+<Src p="src/hotspot/share/gc/g1/g1RemSet.cpp#L1603-L1646">A leitura de um cartão, com o programa rodando</Src>
+</Sources>
+
 ## As regiões antigas
 
 Com o tempo, as regiões antigas também acumulam lixo. Para descobrir quanto, o G1 percorre os objetos vivos **enquanto o programa roda**. Neste outro teste, com a heap quase cheia:
@@ -99,7 +142,6 @@ Ele tenta manter cada pausa dentro de uma meta, que por padrão é de 200 ms. É
 
 <Sources>
 <Src p="src/hotspot/share/gc/g1/g1ConcurrentMarkThread.cpp#L271-L312">As fases da marcação concorrente</Src>
-<Src p="src/hotspot/cpu/x86/gc/g1/g1BarrierSetAssembler_x86.cpp#L238-L264">A write barrier do G1</Src>
 </Sources>
 
-Se quiser comparar com outro coletor, o do V8 tem [uma trilha própria](/v8/gc/).
+A próxima lição compara o G1 com os [outros coletores](/jvm/coletores/) da JVM. O coletor do V8 tem [uma trilha própria](/v8/gc/).
