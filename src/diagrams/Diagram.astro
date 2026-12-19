@@ -4,6 +4,7 @@ import Legend from './Legend.astro';
 import Timeline from './Timeline.astro';
 import { V8_DIAGRAMS } from '~/v8/diagrams';
 import { MAGLEV_DIAGRAMS } from '~/v8/maglev/diagrams';
+import { TURBOSHAFT_DIAGRAMS } from '~/v8/turboshaft/diagrams';
 import { GC_DIAGRAMS } from '~/v8/gc/diagrams';
 import { REACT_DIAGRAMS } from '~/react/diagrams';
 import { RUST_DIAGRAMS } from '~/rust/diagrams';
@@ -11,15 +12,18 @@ import { GHC_DIAGRAMS } from '~/ghc/diagrams';
 import AddressBits from '~/v8/gc/AddressBits.astro';
 import Memory from '~/v8/gc/memory/Memory.astro';
 import { MEMORY } from '~/v8/gc/memory/scenes';
+import Strip from '~/v8/turboshaft/strip/Strip.astro';
+import { STRIPS } from '~/v8/turboshaft/strip/scenes';
 import Lanes from '~/react/Lanes.astro';
 import Trees from '~/react/Trees.astro';
 import Bytes from '~/rust/Bytes.astro';
 import Niches from '~/rust/Niches.astro';
 import Thunk from '~/ghc/Thunk.astro';
 import Acumulador from '~/ghc/Acumulador.astro';
-const DIAGRAMS = { ...V8_DIAGRAMS, ...MAGLEV_DIAGRAMS, ...GC_DIAGRAMS, ...REACT_DIAGRAMS, ...RUST_DIAGRAMS, ...GHC_DIAGRAMS };
+const DIAGRAMS = { ...V8_DIAGRAMS, ...MAGLEV_DIAGRAMS, ...TURBOSHAFT_DIAGRAMS, ...GC_DIAGRAMS, ...REACT_DIAGRAMS, ...RUST_DIAGRAMS, ...GHC_DIAGRAMS };
 const SCENES: Record<string, (props: Record<string, unknown>) => unknown> = {
   ...Object.fromEntries(Object.keys(MEMORY).map((k) => [k, Memory])),
+  ...Object.fromEntries(Object.keys(STRIPS).map((k) => [k, Strip])),
   'endereco': AddressBits,
   'r-lanes': Lanes,
   'r-arvores': Trees,

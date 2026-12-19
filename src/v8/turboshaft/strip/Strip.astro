@@ -1,0 +1,68 @@
+---
+import '~/diagrams/graph.css';
+import '~/diagrams/scene.css';
+import { STRIPS } from './scenes';
+const { id } = Astro.props;
+const s = STRIPS[id];
+const U = s.unit, TOP = 46, H = 70, LOW = 226;
+const height = s.low ? 280 : 186;
+const tip = (x: number, y: number) => `M${x - 10},${y + 12}v-4h4v-4h4v-4h4v4h4v4h4v4z`;
+---
+<ark-strip class="scene strip" data-id={id}>
+  <div class="graph-scroll" tabindex="0" role="group" aria-label={s.label}>
+    <svg viewBox={`0 0 962 ${height}`} role="img" aria-label={s.frames.map((f) => f.note).join(' ')}>
+      {Array.from({ length: s.slots }, (_, i) => <rect class="slot" x={i * U} y={TOP} width={U - 2} height={H} />)}
+      {s.cells.map((c) => (
+        <g class={`cell ${c.k}`} data-cell><rect x={c.at * U} y={TOP} width={c.len * U - 2} height={H} /><text class="px" x={c.at * U + 12} y={TOP + 43}>{c.t}</text></g>
+      ))}
+      {s.frames.map((f, i) => (
+        <g data-only={i}>
+          {f.marks.map((m) => <g class={`mark ${m.k ?? ''}`}><path d={`M${Math.max(0, m.at * U - 3)},${TOP - 12}h4v${H + 24}h-4z`} /><text class="px" x={m.at * U + (m.at * U > 700 ? -10 : 10)} y="24" text-anchor={m.at * U > 700 ? 'end' : 'start'}>{m.t}</text></g>)}
+          {f.arc && <g class="arc"><path class="run" d={`M${f.arc[0] * U},${TOP + H + 14}v22H${f.arc[1] * U}v-10`} /><path class="tip" d={tip(f.arc[1] * U, TOP + H + 10)} /></g>}
+        </g>
+      ))}
+      <text x={Math.min(958, s.slots * U - 2)} y={TOP + H + 30} text-anchor="end">{s.scale}</text>
+      {s.low && <text class="px low" x="0" y={LOW - 16}>{s.low.name}</text>}
+      {s.low?.cells.map((c, i) => (
+        <g class="num" data-num><rect x={c.at * U} y={LOW} width={c.len * U - 2} height="44" /><text x={c.at * U + 12} y={LOW + 27}>{i}</text><text class="px" x={c.at * U + c.len * U - 16} y={LOW + 29} text-anchor="end">{c.t}</text></g>
+      ))}
+    </svg>
+  </div>
+  <div class="scene-bar" role="group" aria-label="Momentos">{s.frames.map((f, i) => <button type="button" data-frame={i} aria-pressed={i === 0 ? 'true' : 'false'}>{f.tab}</button>)}</div>
+  <div class="scene-notes" aria-live="off">{s.frames.map((f, i) => <p class="scene-note" data-note={i} hidden={i !== 0}>{f.note}</p>)}</div>
+</ark-strip>
+<style is:global>
+  .strip .slot { fill: #0b1430; }
+  .strip .cell.a rect { fill: #2a5bd0; }
+  .strip .cell.b rect { fill: #3f7bff; }
+  .strip .cell.c rect { fill: #9dbcff; }
+  .strip .cell text { fill: #fff; }
+  .strip .cell.c text { fill: var(--ink); }
+  .strip .cell.hot rect { fill: var(--ivory); }
+  .strip .cell.hot text { fill: var(--ink); }
+  .strip .cell.off { opacity: 0; }
+  .strip .mark path { fill: var(--accent); }
+  .strip .mark.hit path { fill: var(--hit); }
+  .strip .arc .run { fill: none; stroke: var(--ivory); stroke-width: 4; }
+  .strip .arc .tip { fill: var(--ivory); }
+  .strip .low { fill: var(--muted); }
+  .strip .num rect { fill: #0e1936; }
+  .strip .num.hot rect { fill: var(--ivory); }
+  .strip .num.hot text { fill: var(--ink); }
+  .strip [data-only].gone { display: none; }
+  @media (prefers-reduced-motion: no-preference) { .strip .cell, .strip .cell rect { transition: opacity .2s steps(3), fill .2s steps(3); } }
+</style>
+<script>
+  import { STRIPS } from './scenes';
+  import { Frames } from '~/diagrams/frames';
+  customElements.define('ark-strip', class extends Frames {
+    frames = STRIPS[this.dataset.id!].frames;
+    total = this.frames.length;
+    show(i: number) {
+      const f = this.frames[i];
+      this.querySelectorAll('[data-cell]').forEach((c, n) => { c.classList.toggle('off', n >= f.shown); c.classList.toggle('hot', !!f.hot?.includes(n)); });
+      this.querySelectorAll('[data-num]').forEach((c, n) => c.classList.toggle('hot', !!f.low?.includes(n)));
+      this.querySelectorAll<SVGElement>('[data-only]').forEach((g) => g.classList.toggle('gone', Number(g.dataset.only) !== i));
+    }
+  });
+</script>
