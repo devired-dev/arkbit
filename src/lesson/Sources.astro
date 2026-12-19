@@ -1,0 +1,13 @@
+---
+import { sourceOf } from './source';
+---
+<div class="sources"><p>No código do {sourceOf(Astro.url.pathname).name}</p><ul><slot /></ul></div>
+<style is:global>
+  .sources { padding-top: 14px; }
+  .sources > p { font-size: 16px; color: var(--muted); }
+  .sources ul { padding: 0; list-style: none; margin-top: 4px; border-top: 1px solid var(--line); }
+  .prose .sources li + li { margin-top: 0; }
+  .sources a { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0 20px; padding: 8px 0; border-bottom: 1px solid var(--line); font-size: 16px; text-decoration: none; overflow-wrap: anywhere; }
+  .sources small { color: var(--muted); font-size: 15px; }
+  .sources a:hover span { text-decoration: underline; }
+</style>

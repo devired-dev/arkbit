@@ -1,0 +1,64 @@
+.lesson-part { align-self: start; margin-bottom: 16px; color: var(--accent); font-size: 17px; text-decoration: none; }
+.lesson-part:hover { color: var(--accent); }
+.lesson-head h1 { max-width: 22ch; font-size: clamp(2.4rem, 5vw, 5.2rem); line-height: .98; overflow-wrap: break-word; }
+.lesson-head p { max-width: 62ch; margin-top: 22px; color: var(--head); font-size: clamp(19px, 1.45vw, 22px); line-height: 1.6; }
+.rail { position: fixed; right: 18px; top: 50%; z-index: 5; translate: 0 -50%; opacity: 0; visibility: hidden; transition: opacity .3s, visibility .3s; }
+.rail.show { opacity: 1; visibility: visible; }
+.rail ul { padding: 0; list-style: none; }
+.rail a { display: flex; align-items: center; justify-content: flex-end; gap: 12px; height: 26px; color: var(--head); font-size: 15px; text-decoration: none; }
+.rail a::after { content: ''; width: 18px; height: 2px; background: var(--line-2); transition: width .25s, background .25s; }
+.rail a.on::after { width: 34px; background: var(--accent); }
+.rail span { padding: 3px 12px; border-radius: 2px; background: var(--blue); opacity: 0; transition: opacity .15s; pointer-events: none; white-space: nowrap; }
+.rail a:is(:hover, :focus-visible) span { opacity: 1; }
+@media (max-width: 1180px) { .rail { display: none; } }
+.prose { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 780px) minmax(0, 1fr); padding: clamp(24px, 4vw, 56px) var(--gutter) 0; }
+.prose > * { grid-column: 2; }
+.prose > :is(.diagram, .sim, .layers, .lab) { grid-column: 1 / -1; width: 100%; max-width: 1120px; margin-inline: auto; }
+.prose > .code { grid-column: 1 / -1; width: 100%; max-width: 940px; margin-inline: auto; }
+.prose > * + * { margin-top: 24px; }
+.prose > :is(.code, .sim, .layers, .lab, .pair, .note) { margin-block: 14px; margin-top: 38px; }
+.prose h2 { font-size: clamp(1.9rem, 3.1vw, 2.75rem); line-height: 1.12; letter-spacing: 0; overflow-wrap: anywhere; }
+.prose > h2 + p, .prose > h2 + .where + p { color: var(--head); font-size: 20px; line-height: 1.65; }
+.prose > * + h2 { margin-top: clamp(96px, 11vw, 168px); }
+.prose > * + h3 { margin-top: 56px; }
+.prose h3 { font-size: 25px; line-height: 1.2; }
+.prose > ul, .prose > ol { padding-left: 1.3em; }
+.prose li + li { margin-top: 10px; }
+.prose li::marker { color: var(--accent); }
+.prose h2 code, .prose h3 code { font-weight: inherit; }
+.where { color: var(--muted); font-size: 16px; overflow-wrap: anywhere; }
+.prose h2::before { content: '## ' / ''; color: #4a69ad; }
+.prose h2 + .where { margin-top: 14px; }
+.prose .code { position: relative; }
+.prose pre { margin: 0; padding: 26px 0; overflow-x: auto; border: 1px solid var(--line); border-radius: 2px; font: 400 15px/1.75 var(--mono); tab-size: 2; }
+.prose pre code { display: block; width: max-content; min-width: 100%; font: inherit; }
+.prose pre code { counter-reset: n; }
+.prose pre .line::before { counter-increment: n; content: counter(n) / ''; display: inline-block; width: 2ch; margin-right: 22px; color: #6a7fae; text-align: right; user-select: none; }
+.prose .sourced pre .line::before { content: none; }
+.ln { display: inline-block; width: 6ch; margin-right: 22px; padding-right: 4px; color: #7f95c6; text-align: right; text-decoration: none; user-select: none; }
+.ln[data-n]::before { content: attr(data-n) / ''; }
+.ln[data-n]:hover, .line:hover > .ln[data-n] { color: var(--accent); text-decoration: underline; }
+.prose .sourced pre { border-top: 0; padding-top: 20px; }
+.prose .sourced pre .line { padding-left: 8px; }
+.code-src { display: flex; flex-wrap: wrap; gap: 2px 14px; padding: 9px 104px 10px 22px; border: 1px solid var(--line); background: var(--panel); color: var(--text); font-size: 15px; line-height: 1.5; text-decoration: none; overflow-wrap: anywhere; }
+.code-src span { color: var(--accent); }
+.code-src:hover, .code-src:hover span { background: var(--raise); color: var(--head); text-decoration: underline; }
+.sym { color: var(--name); text-decoration-color: #4a69ad; }
+.where a, .sim-where a { color: inherit; text-decoration-color: var(--line-2); }
+:is(.where, .sim-where) a:hover { color: var(--accent); }
+.prose pre .line { padding: 0 30px; display: inline-block; min-width: 100%; }
+.prose pre .line.highlighted { background: color-mix(in srgb, var(--call) 13%, transparent); box-shadow: inset 2px 0 var(--call); }
+.copy { position: absolute; top: 8px; right: 8px; padding: 4px 10px; border: 1px solid var(--line-2); border-radius: 6px; background: var(--raise); color: var(--head); font-size: 15px; opacity: 0; transition: opacity .15s; }
+.code:hover .copy, .copy:focus-visible { opacity: 1; }
+.prose table:not(.frame) { display: block; overflow-x: auto; border-collapse: collapse; font-size: 17px; line-height: 1.5; }
+.prose table:not(.frame) :is(th, td) { padding: 12px 20px 12px 0; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
+.prose table:not(.frame) th { color: var(--head); font-weight: 600; white-space: nowrap; }
+.prose table:not(.frame) td:first-child code { white-space: nowrap; }
+.prose table:not(.frame) td:first-child { color: var(--head); font-weight: 500; }
+.prose .legend li + li { margin-top: 0; }
+.lesson-end { max-width: 860px; margin: 40px auto 0; }
+.next { display: block; padding: clamp(40px, 6vw, 96px) var(--gutter); background: var(--blue); color: #fff; text-decoration: none; font-size: 20px; transition: background .3s; }
+.next .big { display: block; max-width: 18ch; margin-top: 14px; font-size: clamp(2.2rem, 5.6vw, 5.6rem); line-height: .98; letter-spacing: -.02em; overflow-wrap: break-word; }
+.next:hover { background: var(--ivory); color: var(--bg); }
+.prev { display: inline-block; margin: 36px var(--gutter) 0; }
+@media (hover: none) { .copy { display: none; } }

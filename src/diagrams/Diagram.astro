@@ -1,0 +1,19 @@
+---
+import Graph from './Graph.astro';
+import Legend from './Legend.astro';
+import { V8_DIAGRAMS } from '~/v8/diagrams';
+import { MAGLEV_DIAGRAMS } from '~/v8/maglev/diagrams';
+const DIAGRAMS = { ...V8_DIAGRAMS, ...MAGLEV_DIAGRAMS };
+const { id } = Astro.props;
+const spec = DIAGRAMS[id];
+if (!spec) throw new Error(`Diagrama desconhecido: ${id}`);
+---
+<figure class="diagram" data-reveal>
+  <Graph id={id} spec={spec} label={`Diagrama: ${spec.nodes.map((n) => n.t).join(', ')}`} />
+  {id === 'acessos' && <Legend />}
+  <figcaption><slot /></figcaption>
+</figure>
+<style is:global>
+  .diagram { margin-block: 36px !important; }
+  .diagram figcaption { margin-top: 12px; color: var(--muted); font-size: 15px; line-height: 1.55; }
+</style>

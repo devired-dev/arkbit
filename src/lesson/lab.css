@@ -1,0 +1,62 @@
+.prose .cell > code, .prose .bytecode code, .prose .lab-ops code { font-family: var(--mono) !important; }
+.sim, .lab { display: block; border: 1px solid var(--line-2); border-radius: 2px; background: var(--panel); }
+.sim h3 { margin-bottom: 10px; font-size: 16px; letter-spacing: 0; }
+.sim-bar { position: sticky; top: 56px; z-index: 2; display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 14px 18px; border-bottom: 1px solid var(--line); border-radius: 2px; background: var(--panel); }
+.sim-bar button, .lab-ops button { padding: 7px 14px; border: 1px solid var(--line-2); border-radius: 2px; background: var(--raise); color: var(--head); font-size: 15px; line-height: 1.5; transition: border-color .15s; }
+.sim-bar button:hover:not(:disabled), .lab-ops button:hover { border-color: var(--accent); }
+.sim-bar button:disabled { opacity: .45; cursor: default; }
+.sim-bar .primary { background: var(--accent); border-color: var(--accent); color: var(--ink); font-weight: 600; }
+.sim-bar [data-do=play] { min-width: 108px; }
+.sim-bar progress { flex: 1; min-width: 60px; height: 4px; appearance: none; border: 0; border-radius: 2px; overflow: hidden; background: var(--line); }
+.sim-bar progress::-webkit-progress-bar { background: var(--line); }
+.sim-bar progress::-webkit-progress-value { background: var(--accent); transition: width .3s; }
+.sim-bar progress::-moz-progress-bar { background: var(--accent); }
+.sim-bar span { color: var(--muted); font-size: 15px; font-variant-numeric: tabular-nums; }
+.sim-text { min-height: 9.6em; padding: 18px 20px; }
+.sim-where { display: block; margin-bottom: 4px; color: var(--muted); font-size: 15px; overflow-wrap: anywhere; }
+.sim-state { display: grid; grid-template-columns: minmax(0, 1.7fr) minmax(0, 1fr); border-block: 1px solid var(--line); }
+.sim-state > div { padding: 18px 20px; min-width: 0; }
+.sim-state > div + div { border-left: 1px solid var(--line); }
+.bytecode { padding: 0 !important; list-style: none; overflow-x: auto; }
+.prose .bytecode li + li { margin: 0; }
+.bytecode li { padding: 4px 10px; font-size: 14px; line-height: 1.5; color: var(--head); white-space: nowrap; }
+.bytecode code { font-size: 14px !important; color: inherit !important; font-weight: 400 !important; }
+.bytecode li.done { color: var(--muted); }
+.bytecode li.cur { background: color-mix(in srgb, var(--call) 16%, transparent); box-shadow: inset 2px 0 var(--call); }
+.frame { width: 100%; border-collapse: collapse; font-size: 15px; }
+.frame :is(th, td) { padding: 6px 8px; border-bottom: 1px solid var(--line); text-align: left; }
+.frame th { width: 56px; color: var(--muted); font-weight: 400; }
+.frame td { color: var(--head); font-weight: 500; transition: background .3s; }
+.frame td.empty { color: var(--muted); font-weight: 400; }
+.frame td.changed { background: color-mix(in srgb, var(--call) 18%, transparent); }
+.sim-graph { padding: 18px 20px 20px; }
+.sim-graph .graph-scroll { border: 0; padding: 0; background: none; }
+.sim-graph .graph { min-width: 520px; max-width: 620px; margin: 0 auto; }
+.sim .off { opacity: 0; }
+@media (min-width: 1241px) {
+  .sim-text { min-height: 6.8em; }
+  .sim-text { max-width: none; }
+  .sim-body { display: grid; grid-template-columns: 396px minmax(0, 1fr); border-top: 1px solid var(--line); }
+  .sim-state { display: block; border: 0; border-right: 1px solid var(--line); }
+  .sim-state > div + div { border-left: 0; border-top: 1px solid var(--line); }
+  .sim-state > div, .sim-graph { padding-block: 14px; }
+  .bytecode li { padding-block: 2px; font-size: 15px; }
+  .sim .bytecode code { font-size: 14px !important; }
+  .frame :is(th, td) { padding-block: 3px; }
+  .sim-graph .graph { max-width: 540px; }
+}
+@media (max-width: 640px) { .sim-state { grid-template-columns: minmax(0, 1fr); } .sim-state > div + div { border-left: 0; border-top: 1px solid var(--line); } .sim-bar progress { display: none; } .sim-text { min-height: 17em; } }
+.lab-ops { display: flex; flex-wrap: wrap; gap: 8px; padding: 18px 20px; border-bottom: 1px solid var(--line); }
+.lab-ops button code { font-size: 15px !important; font-weight: 400 !important; color: inherit !important; }
+.lab-ops button[aria-pressed='true'] { background: var(--accent); border-color: var(--accent); color: var(--ink); }
+.lab-run { padding: 18px 20px 22px; min-height: 22em; }
+.prose .lab-run ol { margin: 16px 0; padding: 0; list-style: none; }
+.prose .lab-run li { display: grid; grid-template-columns: 220px minmax(0, 1fr); gap: 0 20px; margin: 0; padding: 12px 14px; border-left: 2px solid var(--line-2); }
+.lab-run .pass:is(li) { border-color: var(--ok); }
+.lab-run .fail:is(li) { border-color: var(--check); background: color-mix(in srgb, var(--check) 10%, transparent); }
+.lab-run .missed-link { color: var(--muted); }
+.lab-run .missed > strong { color: var(--muted); }
+.lab-result.pass strong { color: var(--ok); }
+.lab-result.fail strong { color: var(--check); }
+.lab-result strong code { color: inherit !important; }
+@media (max-width: 640px) { .prose .lab-run li { grid-template-columns: minmax(0, 1fr); } }

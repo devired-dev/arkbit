@@ -3,7 +3,11 @@ import { glob } from 'astro/loaders';
 import { z } from 'astro/zod';
 
 const lessons = defineCollection({
-  loader: glob({ pattern: '**/*.mdx', base: './src/content/lessons' }),
+  loader: glob({
+    pattern: '**/lessons/*.mdx',
+    base: './src',
+    generateId: ({ entry }) => entry.replace('lessons/', '').replace(/^v8\/(?=.+\/)/, '').replace(/\.mdx$/, ''),
+  }),
   schema: z.object({
     title: z.string(),
     description: z.string(),

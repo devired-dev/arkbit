@@ -1,0 +1,6 @@
+---
+import { sourceOf } from './source';
+const { link, short } = sourceOf(Astro.url.pathname);
+const { p, note } = Astro.props;
+---
+<div class="where">{p.split(' ').map((x: string, i: number) => <>{i > 0 && ' → '}<a href={link(x)} target="_blank" rel="noopener">{short(x).replace('#L', ':')}</a></>)}{note && ` · ${note}`}</div>

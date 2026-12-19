@@ -1,0 +1,42 @@
+---
+import { inline } from './inline';
+const { quiz } = Astro.props;
+---
+<ark-quiz class="quiz">
+  <p class="ask">Antes de seguir</p>
+  <h2 set:html={inline(quiz.question)} />
+  <ul>
+    {quiz.options.map((o: any) => (
+      <li><button type="button" data-correct={String(o.correct)} aria-expanded="false"><span set:html={inline(o.text)} /></button><p hidden><strong>{o.correct ? 'Certo.' : 'Não é isso.'}</strong> <Fragment set:html={inline(o.why)} /></p></li>
+    ))}
+  </ul>
+</ark-quiz>
+<style is:global>
+  .quiz button { color: var(--head); }
+  .quiz-band { margin-top: clamp(88px, 10vw, 150px); padding: clamp(56px, 7vw, 104px) var(--gutter); border-top: 1px solid var(--line); background: var(--panel); }
+  .quiz { display: block; max-width: 860px; margin: 0 auto; }
+  .quiz .ask { color: var(--accent); font-size: 18.5px; }
+  .quiz h2 { margin: 12px 0 38px; font-size: clamp(1.3rem, 2.1vw, 1.8rem); line-height: 1.25; letter-spacing: 0; }
+  .quiz h2 code { font: inherit; color: var(--accent); overflow-wrap: anywhere; }
+  .quiz ul { padding: 0; list-style: none; display: grid; gap: 12px; }
+  .quiz button { width: 100%; padding: 18px 24px; border: 1px solid var(--line-2); border-radius: 2px; background: var(--bg); color: var(--head); font-size: 18.5px; text-align: left; line-height: 1.4; transition: border-color .2s, background .2s; }
+  .quiz button:hover { border-color: var(--accent); background: var(--raise); }
+  .quiz button.right { border-color: var(--ok); background: color-mix(in srgb, var(--ok) 14%, var(--bg)); }
+  .quiz button.wrong { border-color: var(--check); background: color-mix(in srgb, var(--check) 14%, var(--bg)); }
+  .quiz li p { padding: 14px 24px 10px; }
+  .quiz .right + p strong { color: var(--ok); }
+  .quiz .wrong + p strong { color: var(--check); }
+</style>
+<script>
+  customElements.define('ark-quiz', class extends HTMLElement {
+    connectedCallback() {
+      this.addEventListener('click', (e) => {
+        const b = (e.target as HTMLElement).closest('button');
+        if (!b) return;
+        b.classList.add(b.dataset.correct === 'true' ? 'right' : 'wrong');
+        b.setAttribute('aria-expanded', 'true');
+        (b.nextElementSibling as HTMLElement).hidden = false;
+      });
+    }
+  });
+</script>

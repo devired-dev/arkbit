@@ -1,0 +1,7 @@
+<dl class="terms"><slot /></dl>
+<style is:global>
+  .terms > div { display: grid; grid-template-columns: 190px minmax(0, 1fr); gap: 4px 28px; padding: 16px 0; border-top: 1px solid var(--line); }
+  .terms dt { color: var(--head); font-weight: 600; line-height: 1.5; }
+  .terms dd { margin: 0; }
+  @media (max-width: 640px) { .terms > div { grid-template-columns: minmax(0, 1fr); } }
+</style>

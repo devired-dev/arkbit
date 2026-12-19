@@ -1,0 +1,40 @@
+---
+import { v8Url } from '~/v8/source.mjs';
+const B = 'maglev/maglev-graph-builder.cc#L';
+const frames: [string, string?][] = [
+  ['MaglevGraphBuilder::BuildLoadField', B + '4205'],
+  ['MaglevGraphBuilder::TryBuildPropertyLoad', B + '4513'],
+  ['MaglevGraphBuilder::TryBuildPropertyAccess', B + '4659'],
+  ['MaglevGraphBuilder::TryBuildNamedAccess', B + '4682'],
+  ['MaglevGraphBuilder::TryBuildLoadNamedProperty', B + '6463'],
+  ['MaglevGraphBuilder::VisitGetNamedProperty', B + '6509'],
+  ['MaglevGraphBuilder::VisitSingleBytecode', B + '17560'],
+  ['MaglevGraphBuilder::BuildBody', B + '17100'],
+  ['MaglevGraphBuilder::Build', B + '16815'],
+  ['MaglevCompiler::Compile', 'maglev/maglev-compiler.cc#L90'],
+  ['MaglevCompilationJob::ExecuteJobImpl', 'maglev/maglev-concurrent-dispatcher.cc#L147'],
+  ['CompilationJob::ExecuteJob'],
+  ['CompileMaglev', 'codegen/compiler.cc#L1237'],
+  ['GetOrCompileOptimized', 'codegen/compiler.cc#L1317'],
+  ['Compiler::CompileOptimized', 'codegen/compiler.cc#L3491'],
+  ['CompileOptimized', 'runtime/runtime-compiler.cc#L319'],
+  ['Runtime_OptimizeMaglevEager', 'runtime/runtime-compiler.cc#L381'],
+  ['… builtin de tiering, chamada de norma2()'],
+];
+---
+<ol class="stack" start="0">
+  {frames.map(([name, p], i) => (
+    <li class:list={[i === 0 && 'new']}><span>#{i}</span>{p ? <a href={v8Url(p)} target="_blank" rel="noopener">{name}</a> : <b>{name}</b>}{i === 0 && <small>aqui p.x vira uma leitura</small>}</li>
+  ))}
+</ol>
+<style is:global>
+  .stack { padding: 0 !important; list-style: none; border-top: 1px solid var(--line); font-size: 15px; line-height: 1.5; }
+  .prose .stack li { display: flex; gap: 0 14px; margin: 0; padding: 7px 10px; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
+  .stack li > span { flex: none; width: 2.4em; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .stack a { min-width: 0; color: var(--text); text-decoration: none; }
+  .stack a:hover { color: var(--accent); text-decoration: underline; }
+  .stack b { min-width: 0; font-weight: 400; }
+  .stack small { margin-left: auto; flex: none; color: var(--call); font-size: 16px; }
+  .stack .new { background: color-mix(in srgb, var(--call) 12%, transparent); }
+  .stack .new b { color: var(--head); font-weight: 600; }
+</style>

@@ -1,0 +1,66 @@
+---
+import { url } from './url';
+import { GROUPS, getV8Parts } from '~/v8/track';
+import { PARTS, getLessons } from '~/v8/maglev/track';
+const path = Astro.url.pathname;
+const [parts, track] = [await getV8Parts(), await getLessons()];
+const areas = [
+  { name: 'V8', href: url('/v8/'), sections: GROUPS.map((g, i) => ({ title: g.title, items: parts.filter((p) => p.part === i + 1) })) },
+  { name: 'Maglev', href: url('/v8/maglev/'), sections: PARTS.map((g, i) => ({ title: g.title, items: track.filter((l) => l.part === i + 1) })) },
+];
+---
+<dialog class="menu" aria-label="Índice">
+  <div class="menu-bar"><input type="search" placeholder="Buscar lição" aria-label="Buscar lição" autocomplete="off" spellcheck="false" /><button type="button" data-menu-close>Fechar</button></div>
+  {areas.map((a) => (
+    <section class="area">
+      <h2><a href={a.href} aria-current={path === a.href ? 'page' : undefined}>{a.name}</a></h2>
+      <div class="lesson-nav">{a.sections.map((s) => (
+        <div class="group"><h3>{s.title}</h3><ol>
+          {s.items.map((l) => <li data-lesson={l.slug} data-find={`${l.title} ${l.description} ${s.title}`}><a href={l.href} aria-current={path === l.href ? 'page' : undefined}>{l.title}<span class="sr done-label" hidden> (concluída)</span></a></li>)}
+        </ol></div>
+      ))}</div>
+    </section>
+  ))}
+  <p class="menu-none" hidden>Nenhuma lição com esse nome.</p>
+</dialog>
+<style is:global>
+  .menu { width: 100%; max-width: none; height: 100%; max-height: none; margin: 0; padding: 0; border: 0; background: var(--blue); color: #fff; overflow: auto; }
+  .menu-bar { position: sticky; top: 0; display: flex; justify-content: space-between; align-items: center; gap: 20px; padding: 14px var(--gutter); background: var(--blue); }
+  .menu-bar input { flex: 1; min-width: 0; max-width: 720px; padding: 10px 0; border: 0; border-bottom: 2px solid #fff; border-radius: 0; outline: 0; background: none; color: #fff; caret-color: #fff; font: 400 clamp(21px, 2vw, 28px)/1.3 var(--sans); appearance: none; }
+  .menu-bar input::placeholder { color: #d4e0ff; opacity: 1; }
+  .menu-bar button { flex: none; padding: 9px 18px; border: 0; border-radius: 2px; background: #fff; color: #0f3fb8; font: 600 16px var(--sans); }
+  .menu :focus-visible { outline-color: #fff; }
+  .menu-none { padding: 40px var(--gutter); font-size: 20px; }
+  .area { padding: 28px var(--gutter) 24px; }
+  .area h2 { margin-bottom: 22px; font-size: 2.5rem; }
+  .area h2 a { color: #fff; text-decoration: none; }
+  .area h2 a:hover { text-decoration: underline; text-decoration-thickness: 2px; }
+  .lesson-nav { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr)); gap: 34px 40px; }
+  .lesson-nav h3 { margin-bottom: 10px; color: #dce6ff; font: 400 16px/1.4 var(--sans); letter-spacing: 0; }
+  .lesson-nav ol { padding: 0; list-style: none; border-top: 1px solid #ffffff59; }
+  .lesson-nav li a { display: block; padding: 10px 0; border-bottom: 1px solid #ffffff3d; color: #fff; font-size: 17.5px; line-height: 1.35; text-decoration: none; }
+  .lesson-nav li a:hover { text-decoration: underline; color: #fff; }
+  .lesson-nav li a[aria-current] { padding-inline: 14px; background: #fff; color: #0f3fb8; font-weight: 650; }
+  .lesson-nav li.done a::after { content: '✓'; float: right; }
+</style>
+<script>
+  const menu = document.querySelector<HTMLDialogElement>('.menu')!, input = menu.querySelector('input')!;
+  const items = [...menu.querySelectorAll<HTMLElement>('[data-find]')];
+  const flat = (s: string) => s.normalize('NFD').replace(/[\u0300-\u036f`]/g, '').toLowerCase();
+  const keys = items.map((li) => flat(li.dataset.find!));
+  const filter = () => {
+    const words = flat(input.value).split(/\s+/).filter(Boolean);
+    items.forEach((li, i) => { li.hidden = !words.every((w) => keys[i].includes(w)); });
+    menu.querySelectorAll<HTMLElement>('.group, .area').forEach((g) => { g.hidden = !g.querySelector('[data-find]:not([hidden])'); });
+    menu.querySelector<HTMLElement>('.menu-none')!.hidden = items.some((li) => !li.hidden);
+  };
+  const open = () => { input.value = ''; filter(); menu.showModal(); input.focus(); };
+  document.querySelector('[data-menu-open]')!.addEventListener('click', open);
+  menu.querySelector('[data-menu-close]')!.addEventListener('click', () => menu.close());
+  input.addEventListener('input', filter);
+  input.addEventListener('keydown', (e) => { if (e.key === 'Enter' && input.value.trim()) items.find((li) => !li.hidden)?.querySelector('a')?.click(); });
+  addEventListener('keydown', (e) => {
+    if (e.key !== '/' || e.ctrlKey || e.metaKey || e.altKey || menu.open || (e.target as HTMLElement).closest('input, textarea')) return;
+    e.preventDefault(); open();
+  });
+</script>

@@ -1,22 +1,22 @@
 ---
-import Base from '../../layouts/Base.astro';
-import Trace from '../../components/Trace.astro';
-import { GROUPS, getV8Parts } from '../../data/v8';
-import { inline } from '../../lib/inline';
+import Base from '~/site/Base.astro';
+import Trace from '~/v8/trace/Trace.astro';
+import { GROUPS, getV8Parts } from '~/v8/track';
+import { inline } from '~/lesson/inline';
 const parts = await getV8Parts();
 ---
 <Base title="V8 por dentro | arkbit" description="O motor JavaScript do Chrome e do Node por dentro: parser, interpretador, compiladores, objetos, coletor de lixo e WebAssembly." crumbs={[{ label: 'v8' }]}>
   <main id="conteudo" class="overview">
     <header class="overview-head">
       <h1>V8 por dentro</h1>
-      <p>É ele que executa JavaScript no Chrome e no Node. As lições são curtas e dá para começar por qualquer uma; só o Maglev ganhou uma trilha inteira.</p>
+      <p>É ele que executa JavaScript no Chrome e no Node. As lições são curtas e dá para começar por qualquer uma; o Maglev e o coletor de lixo ganharam trilhas inteiras.</p>
     </header>
     <div class="part-grid">{GROUPS.map((g, i) => (
       <section class="part">
         <div><h2>{g.title}</h2><p>{g.text}</p></div>
         <ol>
           {parts.filter((p) => p.part === i + 1).map((p) => (
-            <li data-lesson={p.slug}><a href={p.href} class:list={[p.lessons && 'track']}><strong>{p.title}{p.lessons && <em>{p.lessons} lições</em>}<span class="sr done-label" hidden> (concluída)</span></strong><span set:html={inline(p.description)} /></a></li>
+            <li data-lesson={p.slug}><a href={p.href} class:list={[p.track && 'track']}><strong>{p.title}{p.track && <em>{p.track.length} lições</em>}<span class="sr done-label" hidden> (concluída)</span></strong><span set:html={inline(p.description)} /></a></li>
           ))}
         </ol>
       </section>

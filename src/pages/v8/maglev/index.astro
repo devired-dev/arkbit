@@ -1,8 +1,9 @@
 ---
-import { url } from '../../../lib/url';
-import Base from '../../../layouts/Base.astro';
-import { PARTS, V8_COMMIT, getLessons } from '../../../data/maglev';
-import { inline } from '../../../lib/inline';
+import { url } from '~/site/url';
+import Base from '~/site/Base.astro';
+import { PARTS, getLessons } from '~/v8/maglev/track';
+import { V8_COMMIT } from '~/v8/source.mjs';
+import { inline } from '~/lesson/inline';
 const lessons = await getLessons();
 ---
 <Base title="Maglev por dentro | arkbit" description="Trilha sobre o Maglev, o compilador otimizador rápido do V8: de fundamentos de compiladores até uma otimização real." crumbs={[{ label: 'v8', href: url('/v8/') }, { label: 'maglev' }]}>

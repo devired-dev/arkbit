@@ -1,7 +1,8 @@
 ---
-import { url } from '../../../lib/url';
-import Lesson from '../../../layouts/Lesson.astro';
-import { PARTS, getLessons, type Lesson as LessonData } from '../../../data/maglev';
+import { url } from '~/site/url';
+import Lesson from '~/lesson/Lesson.astro';
+import { PARTS, getLessons } from '~/v8/maglev/track';
+import type { Lesson as LessonData } from '~/lesson/track';
 export async function getStaticPaths() {
   return (await getLessons()).map((lesson) => ({ params: { lesson: lesson.slug }, props: { lesson } }));
 }

@@ -1,0 +1,96 @@
+---
+import { url } from '~/site/url';
+import Link from '~/site/Link.astro';
+import { render } from 'astro:content';
+import Base, { type Crumb } from '~/site/Base.astro';
+import './lesson.css';
+import Quiz from './Quiz.astro';
+import type { Lesson } from './track';
+import { getNeighbors, type Step } from '~/v8/track';
+import { inline } from './inline';
+import Where from './Where.astro';
+import Note from './Note.astro';
+import Src from './Src.astro';
+import Sources from './Sources.astro';
+import Terms from './Terms.astro';
+import Term from './Term.astro';
+import Pair from './Pair.astro';
+import Side from './Side.astro';
+import Diagram from '~/diagrams/Diagram.astro';
+import Layers from '~/v8/maglev/Layers.astro';
+import Simulator from '~/v8/maglev/simulator/Simulator.astro';
+import DeoptLab from '~/v8/maglev/deopt-lab/DeoptLab.astro';
+import InlineCode from './InlineCode.astro';
+import CallStack from '~/v8/maglev/CallStack.astro';
+
+interface Props { lesson: Lesson; area: string; up: { label: string; href: string }; crumbs: Crumb[]; neighbors?: { prev?: Step; next?: Step }; end?: { label: string; title: string; href: string } }
+const { lesson, area, up, crumbs, neighbors, end = { label: 'Fim do V8, por enquanto', title: 'Rever as partes', href: url('/v8/') } } = Astro.props;
+const { prev, next } = neighbors ?? await getNeighbors(lesson.href);
+const { Content, headings } = await render(lesson.entry);
+const toc = [...headings.filter((h) => h.depth === 2), { slug: 'confira', text: 'Pergunta' }];
+const components = { a: Link, code: InlineCode, Where, Note, Src, Sources, Terms, Term, Pair, Side, Diagram, Layers, Simulator, DeoptLab, CallStack };
+---
+<Base title={`${lesson.title} | ${area} | arkbit`} description={lesson.description.replaceAll('`', '')} crumbs={crumbs}>
+  <div class="read" slot="progress" data-read></div>
+  <main id="conteudo">
+    <header class="lesson-head">
+      <a class="lesson-part" href={up.href}>{up.label}</a>
+      <h1>{lesson.title}</h1>
+      <p set:html={inline(lesson.description)} />
+    </header>
+    <article class="prose"><Content components={components} /></article>
+    <section class="quiz-band" id="confira" aria-label="Pergunta da lição">
+      <Quiz quiz={lesson.quiz} />
+      <div class="lesson-end"><button type="button" class="button quiet" data-toggle-done={lesson.slug} aria-pressed="false">Marcar como concluída</button></div>
+    </section>
+    {next
+      ? <a class="next" href={next.href} rel="next">Próxima lição<span class="big">{next.title}</span></a>
+      : <a class="next" href={end.href}>{end.label}<span class="big">{end.title}</span></a>}
+    {prev && <a class="prev" href={prev.href} rel="prev">Lição anterior: {prev.title}</a>}
+  </main>
+  <footer class="status">
+    {prev && <a href={prev.href}><kbd>p</kbd><span>{prev.title}</span></a>}
+    <output data-pct>0%</output>
+    {next && <a class="end" href={next.href}><span>{next.title}</span><kbd>n</kbd></a>}
+  </footer>
+  <nav class="rail" aria-label="Nesta lição">
+    <ul>{toc.map((h) => <li><a href={`#${h.slug}`}><span>{h.text}</span></a></li>)}</ul>
+  </nav>
+  <script>
+    addEventListener('keydown', (e) => {
+      if (e.ctrlKey || e.metaKey || e.altKey || document.querySelector('dialog[open]')) return;
+      if (e.key === 'n') document.querySelector<HTMLElement>('a[rel=next]')?.click();
+      else if (e.key === 'p') document.querySelector<HTMLElement>('a[rel=prev]')?.click();
+    });
+
+    const rail = document.querySelector('.rail')!, bar = document.querySelector<HTMLElement>('[data-read]')!, prose = document.querySelector('.prose')!;
+    const links = [...rail.querySelectorAll('a')];
+    const heads = links.map((a) => document.getElementById(decodeURIComponent(a.hash.slice(1)))!);
+    const pct = document.querySelector('[data-pct]')!;
+    const spy = () => {
+      const r = prose.getBoundingClientRect();
+      const done = Math.min(1, Math.max(0, (innerHeight * 0.6 - r.top) / r.height));
+      bar.style.transform = `scaleX(${done})`;
+      pct.textContent = `${Math.round(done * 100)}%`;
+      rail.classList.toggle('show', r.top < innerHeight * 0.5 && r.bottom > innerHeight * 0.4);
+      let k = 0;
+      heads.forEach((h, i) => { if (h.getBoundingClientRect().top < innerHeight * 0.4) k = i; });
+      links.forEach((a, i) => a.classList.toggle('on', i === k));
+    };
+    addEventListener('scroll', spy, { passive: true });
+    spy();
+
+    document.querySelectorAll<HTMLElement>('.prose pre').forEach((pre) => {
+      const b = Object.assign(document.createElement('button'), { type: 'button', className: 'copy', textContent: 'Copiar' });
+      b.onclick = async () => {
+        try { await navigator.clipboard.writeText(pre.querySelector('code')!.textContent!); b.textContent = 'Copiado'; }
+        catch { b.textContent = 'Não foi possível copiar'; }
+        setTimeout(() => { b.textContent = 'Copiar'; }, 1600);
+      };
+      const ready = pre.parentElement!.classList.contains('code');
+      const box = ready ? pre.parentElement! : Object.assign(document.createElement('div'), { className: 'code' });
+      if (!ready) pre.replaceWith(box);
+      box.append(pre, b);
+    });
+  </script>
+</Base>

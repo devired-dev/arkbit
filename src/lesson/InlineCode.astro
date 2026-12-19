@@ -1,0 +1,9 @@
+---
+import { sourceOf } from './source';
+const { symbols, link } = sourceOf(Astro.url.pathname);
+const props = Astro.props;
+const html = await Astro.slots.render('default');
+const name = html.trim().replace(/\(\)$/, '');
+const p = !props.class && Object.hasOwn(symbols, name) ? symbols[name] : undefined;
+---
+{p ? <a class="sym" href={link(p)} target="_blank" rel="noopener"><code><Fragment set:html={html} /></code></a> : <code {...props}><Fragment set:html={html} /></code>}

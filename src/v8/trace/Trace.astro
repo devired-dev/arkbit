@@ -1,0 +1,65 @@
+---
+import { Code } from 'astro:components';
+import { SOURCE, TRACE } from './trace';
+import { ir, tree, theme } from '~/lesson/code-theme.mjs';
+const langs: any = { ir, tree };
+---
+<ark-trace class="trace">
+  <p class="trace-src"><code>{SOURCE}</code></p>
+  <div class="trace-tabs" role="tablist" aria-label="Etapas do V8">
+    {TRACE.map((s, i) => <button type="button" role="tab" id={`t-${i}`} aria-controls={`p-${i}`} aria-selected={i === 0 ? 'true' : 'false'} tabindex={i ? -1 : 0}><strong>{s.name}</strong><span>{s.size}</span></button>)}
+  </div>
+  {TRACE.map((s, i) => (
+    <div class="trace-panel" role="tabpanel" id={`p-${i}`} aria-labelledby={`t-${i}`} hidden={i > 0}>
+      <Code code={s.code} lang={langs[s.lang]} theme={theme as any} />
+      <div><p>{s.text}</p><a class="button" href={s.href}>Abrir {s.name}</a></div>
+    </div>
+  ))}
+</ark-trace>
+<style is:global>
+  .trace-band { padding: clamp(40px, 5vw, 80px) var(--gutter) clamp(52px, 6vw, 96px); }
+  .trace-band h2 { font-size: clamp(1.9rem, 3.1vw, 2.75rem); }
+  .trace { display: block; margin-top: 26px; border: 1px solid var(--line-2); background: var(--code); }
+  .trace-src { padding: 16px 22px; border-bottom: 1px solid var(--line); overflow-x: auto; white-space: nowrap; color: var(--head); font-size: 18px; }
+  .trace-src code { font-size: 1em; }
+  .trace-tabs { display: grid; grid-template-columns: repeat(5, 1fr); border-bottom: 1px solid var(--line-2); }
+  .trace-tabs button { padding: 13px 22px 15px; border: 0; background: none; color: var(--muted); text-align: left; font-size: 15px; line-height: 1.3; }
+  .trace-tabs button + button { border-left: 1px solid var(--line); }
+  .trace-tabs strong { display: block; font: 400 26px/1.2 var(--display); }
+  .trace-tabs button:hover { background: var(--raise); }
+  .trace-tabs [aria-selected='true'] { background: var(--accent); color: var(--ink); }
+  .trace-tabs [aria-selected='true'] strong { color: var(--ink); }
+  .trace-tabs button:focus-visible { outline-offset: -5px; outline-color: #fff; }
+  .trace-panel { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr); min-height: 520px; }
+  .trace-panel pre { margin: 0; padding: 24px 22px; overflow-x: auto; font: 400 16px/1.7 var(--mono); background: none !important; }
+  .trace-panel pre code { font-size: 1em; }
+  .trace-panel > div { display: flex; flex-direction: column; align-items: flex-start; gap: 28px; padding: 24px 26px 26px; border-left: 1px solid var(--line); }
+  .trace-panel p { color: var(--head); font-size: 19px; line-height: 1.6; }
+  @media (max-width: 800px) {
+    .trace-tabs { display: flex; overflow-x: auto; }
+    .trace-tabs button { flex: none; padding: 11px 16px 13px; }
+    .trace-panel { grid-template-columns: minmax(0, 1fr); min-height: 0; }
+    .trace-panel pre code { font-size: 1em; }
+  .trace-panel > div { border-left: 0; border-top: 1px solid var(--line); }
+  }
+</style>
+<script>
+  customElements.define('ark-trace', class extends HTMLElement {
+    connectedCallback() {
+      const tabs = [...this.querySelectorAll<HTMLButtonElement>('[role=tab]')], panels = [...this.querySelectorAll<HTMLElement>('[role=tabpanel]')];
+      const show = (i: number) => {
+        tabs.forEach((t, k) => { t.setAttribute('aria-selected', String(k === i)); t.tabIndex = k === i ? 0 : -1; });
+        panels.forEach((p, k) => { p.hidden = k !== i; });
+      };
+      tabs.forEach((t, i) => {
+        t.addEventListener('click', () => show(i));
+        t.addEventListener('keydown', (e) => {
+          const d = { ArrowRight: 1, ArrowLeft: -1 }[e.key];
+          if (!d) return;
+          const k = (i + d + tabs.length) % tabs.length;
+          show(k); tabs[k].focus();
+        });
+      });
+    }
+  });
+</script>

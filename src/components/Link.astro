@@ -1,5 +1,0 @@
----
-import { url } from '../lib/url';
-const { href, ...rest } = Astro.props;
----
-<a href={href.startsWith('/') ? url(href) : href} {...rest}><slot /></a>
