@@ -6,6 +6,7 @@ export const PROJECTS: Project[] = [
   { name: 'v8', dir: 'v8/src', href: url('/v8/'), names: 'ParseFunctionLiteral GenerateBytecode VisitSingleBytecode BuildCheckMaps TryMonomorphicCase EvacuateObject CompileLazy ' },
   { name: 'react', dir: 'packages/react-reconciler', href: url('/react/'), names: 'performUnitOfWork beginWork completeWork reconcileChildFibers renderWithHooks dispatchSetState getNextLanes commitRoot flushPassiveEffects ' },
   { name: 'jvm', dir: 'openjdk/src/hotspot', href: url('/jvm/'), names: 'create_vm parse_stream initialize_impl dispatch_next CompiledIC uncommon_trap mem_allocate do_copy_to_survivor_space arm_safepoint lightweight_lock freeze_fast_copy ' },
+  { name: 'android', dir: 'frameworks/base', href: url('/android/'), names: 'SecondStageMain forkAndSpecialize binder_transaction startActivityAsUser loopOnce scheduleTraversals syncAndDrawFrame dispatchTouchEvent NterpHotMethod find_and_kill_process acquireWakeLockInternal ' },
   { name: 'ghc', dir: 'compiler/GHC', href: url('/ghc/'), names: 'tcRnModule solveDict simplExpr dmdAnal tryWW coreToStg cgExpr thunkCode evacuate stmCommitTransaction ' },
   { name: 'go', dir: 'src/runtime', names: 'newproc schedule findRunnable gopark goready mallocgc gcStart stealWork ' },
   { name: 'rust', dir: 'compiler', href: url('/rust/'), names: 'run_compiler advance_token parse_expr fully_expand_fragment lower_to_hir try_mark_green mir_borrowck elaborate_drops collect_items_rec compile_codegen_unit link_binary ' },
