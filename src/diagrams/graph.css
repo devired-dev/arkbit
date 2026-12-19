@@ -1,34 +1,42 @@
-.graph-scroll { overflow-x: auto; padding: 24px 16px; border: 1px solid var(--line); border-radius: 2px; background: var(--code); }
-.graph { display: block; width: 100%; min-width: 680px; height: auto; overflow: visible; }
-.node rect { fill: #0b1833; stroke: #3566d6; stroke-width: 1.3; }
-.node text { fill: var(--head); font: 500 13.5px var(--sans); letter-spacing: -.01em; }
-.node .sub { fill: #d3dbeb; font: 400 12px var(--sans); }
-.sim .node text { font-size: 13.5px; }
-.sim .node .sub { font-size: 12px; }
-.node.const rect { fill: transparent; stroke: #6d78a8; stroke-dasharray: 4 4; }
-.node.check rect, .node.bad rect { fill: #36101c; stroke: var(--check); }
-.node.hot rect { fill: #28164a; stroke: var(--call); }
-.node.ok rect { fill: #0a2c27; stroke: var(--ok); }
-.node.ctl rect { fill: #123072; stroke: var(--ctrl); }
-.node.dim rect { fill: #0a0d18; stroke: var(--line-2); }
-.node.dim text { fill: var(--muted); }
-.edge path, .arrow path { fill: none; stroke: #4a82ff; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
-.ctrl path { stroke: var(--ctrl); }
-.back path { stroke: var(--check); }
-.edge.back path { stroke-dasharray: 3 5; }
-.edge text { fill: var(--text); font: 500 14px var(--sans); paint-order: stroke; stroke: var(--code); stroke-width: 6px; stroke-linejoin: round; }
-.dot { fill: var(--head); }
-.dot.red { fill: var(--check); }
+.graph-scroll { overflow-x: auto; padding: 4px 0 18px; }
+.graph { display: block; width: 100%; min-width: 720px; height: auto; overflow: visible; --c: #14265a; --t: #fff; --s: #c3d2f4; }
+.node { --c: #14265a; --t: #fff; --s: #c3d2f4; }
+.node.hot { --c: var(--blue); --s: #e2ebff; }
+.node.ok { --c: var(--ivory); --t: var(--ink); --s: #24345c; }
+.node.ctl { --c: var(--accent); --t: var(--ink); --s: #0c1c40; }
+.node.bad { --c: var(--hit); --t: var(--ink); --s: #3d0716; }
+.node.dim { --c: #0b1430; --t: var(--muted); --s: #8b9bc2; }
+.node .body { fill: var(--c); shape-rendering: crispEdges; }
+.node .fall { color: var(--c); }
+.graph .dust path { fill: #1c3377; }
+.node .veil { fill: var(--bg); }
+.node.check .veil { fill: #1d0c1c; }
+.node .frame { fill: none; stroke: var(--accent); stroke-width: 3; shape-rendering: crispEdges; }
+.node.check .frame { stroke: var(--hit); }
+.graph text { font-variant-ligatures: none; }
+.node .ttl { fill: var(--t); font: 400 var(--size, 20px)/1 var(--display); }
+.node .ttl.small { font: 600 clamp(13.5px, var(--size), 16px)/1 var(--sans); letter-spacing: -.02em; }
+.node .sub { fill: var(--s); font: 450 13px var(--sans); letter-spacing: -.01em; }
+.edge path { fill: none; stroke: #4777e8; stroke-width: 3; shape-rendering: crispEdges; }
+.arrow path { fill: #4777e8; }
+.edge.ctrl path { stroke: var(--ivory); }
+.arrow.ctrl path { fill: var(--ivory); }
+.edge.back path { stroke: var(--hit); stroke-dasharray: 4 4; }
+.arrow.back path { fill: var(--hit); }
+.edge text { fill: var(--head); font: 500 14px var(--sans); paint-order: stroke; stroke: var(--bg); stroke-width: 9px; }
+.dot { fill: var(--ivory); }
+.dot rect + rect { opacity: .6; }
+.dot rect + rect + rect { opacity: .3; }
+.dot.red { fill: var(--hit); }
 .legend { display: flex; flex-wrap: wrap; gap: 6px 20px; margin-top: 12px; padding: 0 !important; list-style: none; color: var(--muted); font-size: 15px; }
-.prose .legend li + li { margin-top: 0; }
-.legend li::before { content: ''; display: inline-block; width: 16px; height: 11px; margin-right: 8px; border: 1.3px solid #3566d6; border-radius: 3px; background: #0b1833; }
-.legend .const::before { border: 1.3px dashed #6d78a8; background: none; }
-.legend .check::before { border-color: var(--check); background: #36101c; }
-.legend .hot::before { border-color: var(--call); background: #28164a; }
+.legend li::before { content: ''; display: inline-block; width: 12px; height: 12px; margin-right: 9px; background: #14265a; }
+.legend .const::before { border: 2px solid var(--accent); background: none; }
+.legend .check::before { border: 2px solid var(--hit); background: none; }
+.legend .hot::before { background: var(--blue); }
 @media (prefers-reduced-motion: no-preference) {
   .js [data-reveal] :is(.node, .edge, .dot) { opacity: 0; }
-  .js [data-reveal].in :is(.node, .edge) { opacity: 1; transition: opacity .35s calc(var(--i) * 70ms); }
-  .js [data-reveal].in .dot { opacity: 1; transition: opacity .4s calc(var(--steps) * 70ms + .3s); }
-  .sim :is(.node, .edge) { transition: opacity .35s; }
+  .js [data-reveal].in :is(.node, .edge) { opacity: 1; transition: opacity .12s steps(2) calc(var(--i) * 60ms); }
+  .js [data-reveal].in .dot { opacity: 1; transition: opacity .4s calc(var(--steps) * 60ms + .3s); }
+  .sim :is(.node, .edge) { transition: opacity .2s steps(3); }
 }
 @media (prefers-reduced-motion: reduce) { .dot { display: none; } }

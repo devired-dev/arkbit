@@ -9,7 +9,7 @@ export const MAGLEV_DIAGRAMS: Record<string, GraphSpec> = {
     {id: 'e', x: 658, y: 20, w: 140, t: 'Back end', s: 'regalloc, codegen'},
     {id: 'f', x: 820, y: 20, w: 130, t: 'Máquina', s: 'x64 / arm64'},
     {id: 'A', x: 10,  y: 160, w: 140, t: 'JavaScript', k: 'dim'},
-    {id: 'B', x: 172, y: 160, w: 140, t: 'Parser + Ignition', s: 'gera bytecode', k: 'dim'},
+    {id: 'B', x: 172, y: 160, w: 140, t: 'Ignition', s: 'parser, bytecode', k: 'dim'},
     {id: 'C', x: 334, y: 160, w: 140, t: 'Grafo Maglev', s: 'nós + blocos', k: 'hot'},
     {id: 'D', x: 496, y: 160, w: 140, t: 'Reduções', s: 'no graph builder', k: 'hot'},
     {id: 'E', x: 658, y: 160, w: 140, t: 'Regalloc', s: '+ GenerateCode', k: 'hot'},
@@ -33,8 +33,8 @@ export const MAGLEV_DIAGRAMS: Record<string, GraphSpec> = {
     {id: 't', x: 745, y: 30, w: 205, t: 'TurboFan', s: 'otimizador completo'},
   ], edges: [
     ['i','s',{side:'right'}],['s','m',{side:'right'}],['m','t',{side:'right'}],
-    ['m','i',{side:'back',cls:'back',dy:110,label:'deopt',ly:-8}],
-    ['t','i',{side:'back',cls:'back',dy:150,label:'deopt',ly:18}],
+    ['m','i',{side:'back',cls:'back',dy:110,label:'deopt'}],
+    ['t','i',{side:'back',cls:'back',dy:150,label:'deopt'}],
   ], flow: [0,1,2], back: [3,4]},
 
   deopt: {w: 960, h: 210, nodes: [
@@ -69,9 +69,9 @@ export const MAGLEV_DIAGRAMS: Record<string, GraphSpec> = {
     {id: 'b2', x: 500, y: 140, w: 280, h: 62, t: 'Block 2: n3 = Constant(2)', s: 'Jump → Block 3', k: 'ctl'},
     {id: 'b3', x: 230, y: 290, w: 360, h: 62, t: 'Block 3: n4 = Phi(n2, n3)', s: 'Return(n4)', k: 'hot'},
   ], edges: [
-    ['b0','b1',{cls:'ctrl',label:'verdadeiro',lx:-40}],['b0','b2',{cls:'ctrl',label:'falso',lx:30}],
+    ['b0','b1',{cls:'ctrl',label:'verdadeiro'}],['b0','b2',{cls:'ctrl',label:'falso'}],
     ['b1','b3',{cls:'ctrl',ix:-60}],['b2','b3',{cls:'ctrl',ix:60}],
-    ['b1','b3',{ox:90,ix:-120,label:'n2',lx:-14}],['b2','b3',{ox:-90,ix:120,label:'n3',lx:14}],
+    ['b1','b3',{ox:90,ix:-120,label:'n2'}],['b2','b3',{ox:-90,ix:120,label:'n3'}],
   ]},
 
   acessos: {w: 960, h: 440, nodes: [

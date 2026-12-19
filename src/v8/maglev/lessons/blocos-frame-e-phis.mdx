@@ -32,7 +32,7 @@ function f(x) { let y; if (x) y = 1; else y = 2; return y; }
 ```
 
 <Diagram id="cfg">
-CFG de `f`. Em azul, por onde a execução passa. Em roxo, de onde vêm os valores: o Phi do bloco 3 recebe uma constante de cada lado.
+CFG de `f`. As linhas claras mostram por onde a execução passa. As azuis, de onde vêm os valores: o Phi do bloco 3 recebe uma constante de cada lado.
 </Diagram>
 
 Seria natural achar que um `CheckMaps` também divide o bloco, já que ele pode desviar para o deopt. Não divide. Esse desvio fica anotado na deopt info do próprio nó e só vira um salto no código de máquina, sem aparecer no CFG, e assim um bloco pode ter vários checks. O ControlNode `Deopt` fica reservado para quando o deopt é certo (um `DoneWithAbort`), e aí sim o bloco termina.
