@@ -37,20 +37,20 @@ Guarde essa função. Ela volta em quase todas as lições, com outra cara.
 Cada caixa é uma linguagem de verdade dentro do compilador, com o próprio tipo de dados. A azul é onde quase toda a otimização acontece.
 </Diagram>
 
-Dá para ver o GHC passando por elas. Com `-O` e `-dshow-passes`, ele imprime o nome de cada etapa enquanto trabalha (tirei os tempos e encurtei o meio):
+Dá para ver o GHC passando por elas. Com `-O` e `-dshow-passes`, ele imprime o nome de cada etapa enquanto trabalha. Abaixo estão só os nomes, sem os tempos e sem uma parte do meio. O texto à direita é meu:
 
 ```text
-*** Parser [Soma]:
-*** Renamer/typechecker [Soma]:
-*** Desugar [Soma]:
-*** Simplifier [Soma]:
-*** Demand analysis (including Boxity) [Soma]:
-*** Worker Wrapper binds [Soma]:
+Parser                               lê o texto
+Renamer/typechecker                  resolve os nomes e confere os tipos
+Desugar                              traduz para Core
+Simplifier                           simplifica o Core
+Demand analysis (including Boxity)   descobre o que será usado
+Worker Wrapper binds                 separa funções em duas partes
 ...
-*** CoreTidy [Soma]:
-*** CorePrep [Soma]:
-*** CoreToStg [Soma]:
-*** CodeGen [Soma]:
+CoreTidy                             arruma os nomes finais
+CorePrep                             prepara o Core para virar STG
+CoreToStg                            traduz para STG
+CodeGen                              gera Cmm
 ```
 
 Quase todas essas paradas podem ser inspecionadas. `-ddump-simpl` mostra o Core otimizado, `-ddump-stg-final` o STG, e assim por diante. Todas as saídas desta trilha saíram do GHC 9.10.3, a mesma versão do código que os links abrem.
