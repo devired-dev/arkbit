@@ -1,0 +1,141 @@
+---
+title: "Copiar o que sobrou"
+part: 4
+order: 11
+description: "Haskell aloca sem parar e quase tudo morre logo. O coletor só paga pelo que continua vivo."
+quiz:
+  question: "Um programa aloca 300 MB, mas a cada coleta só 1 KB continua vivo. Quanto trabalho o coletor tem?"
+  options:
+    - text: "Pouco, proporcional ao que ele copia."
+      correct: true
+      why: "O lixo não é visitado. A área inteira volta a ficar livre depois que os sobreviventes saem dela."
+    - text: "Proporcional aos 300 MB, porque cada objeto morto é liberado."
+      correct: false
+      why: "Não existe liberação individual. Um coletor por cópia nem sabe quantos objetos morreram."
+    - text: "Nenhum, porque o GHC usa contagem de referências."
+      correct: false
+      why: "O GHC não conta referências. Ele parte das raízes e segue ponteiros."
+---
+
+## Muito lixo, e tudo bem
+
+Um programa Haskell cria objetos novos em vez de alterar os antigos, então aloca muito. A soma otimizada de cinco milhões de números passou por 320 MB e mesmo assim gastou três milissegundos no GC. Os números dela com `+RTS -s`, sem as colunas de tempo:
+
+```text
+     320,050,536 bytes allocated in the heap
+       2,622,544 bytes copied during GC
+          44,328 bytes maximum residency (2 sample(s))
+  Gen  0        75 colls
+  Gen  1         2 colls
+```
+
+De cada cem bytes alocados, menos de um foi copiado.
+
+<Diagram id="h-gc">
+O caminho de um objeto que sobrevive. As duas gerações são o padrão, e a nursery tem 4 MB por núcleo virtual.
+</Diagram>
+
+A **nursery** é onde tudo nasce, com aquele `Hp = Hp + 16` da lição anterior. Quando ela enche, uma coleta pequena leva os vivos para outro lugar e a área recomeça do zero.
+
+```c ghc="rts/RtsFlags.c:157,166,170"
+RtsFlags.GcFlags.minAllocAreaSize   = (4 * 1024 * 1024)       / BLOCK_SIZE;
+RtsFlags.GcFlags.oldGenFactor       = 2;
+RtsFlags.GcFlags.generations        = 2;
+```
+
+## Evacuar
+
+O trabalho se apoia em duas funções. `evacuate` recebe um ponteiro, copia o objeto e corrige o ponteiro. A cópia em si não tem surpresa:
+
+```c ghc="rts/sm/Evac.c:238,0,240,241,242,243,244,0,253" {1,9}
+to = alloc_for_copy(size,gen_no);
+// ...
+from = (StgPtr)src;
+to[0] = (W_)info;
+for (i = 1; i < size; i++) { // unroll for small i
+    to[i] = from[i];
+}
+// ...
+    new_info = (const StgInfoTable *)cas((StgPtr)&src->header.info, (W_)info, MK_FORWARDING_PTR(to));
+```
+
+O detalhe está no fim. No cabeçalho do objeto antigo fica anotado o endereço novo. Se outro ponteiro levar ao mesmo objeto, o coletor lê essa anotação e aproveita a cópia:
+
+```c ghc="rts/sm/Evac.c:815,816,0,833,834,0,844,845" {4,5}
+if (IS_FORWARDING_PTR(info))
+{
+    // ...
+    StgClosure *e = (StgClosure*)UN_FORWARDING_PTR(info);
+    RELAXED_STORE(p, TAG_CLOSURE(tag,e));
+    // ...
+    return;
+}
+```
+
+Sem ela, um objeto compartilhado viraria dois, e o compartilhamento que o thunk se esforçou para criar iria embora.
+
+## Varrer
+
+Os objetos copiados ainda têm ponteiros para o lugar antigo. `scavenge_block` caminha pelas cópias e evacua o que cada uma referencia. Para um construtor, a info table diz quantos ponteiros existem e onde:
+
+```c ghc="rts/sm/Scav.c:617,618,619,620,621" {1,3}
+end = (P_)((StgClosure *)p)->payload + info->layout.payload.ptrs;
+for (p = (P_)((StgClosure *)p)->payload; p < end; p++) {
+    evacuate((StgClosure **)p);
+}
+p += info->layout.payload.nptrs;
+```
+
+Isso pode trazer mais objetos, que entram no fim da fila e serão varridos também. Termina quando a varredura alcança o fim. Não precisa de pilha nem de lista à parte, porque a área copiada é a própria fila.
+
+## Indireções somem
+
+Lembra do thunk que virou `BLACKHOLE` com um ponteiro para o valor? O coletor não copia esse objeto. Ele segue o ponteiro:
+
+```c ghc="rts/sm/Evac.c:925,0,929,0,958,959,960" {5,6}
+case BLACKHOLE:
+    // ...
+    r = ((StgInd*)q)->indirectee;
+    // ...
+    q = r;
+    RELEASE_STORE(p, r);
+    goto loop;
+```
+
+Quem apontava para o thunk passa a apontar para o resultado, e o intermediário fica para trás com o resto do lixo.
+
+<Sources>
+<Src p="rts/sm/Evac.c#L232-L253">copy_tag</Src>
+<Src p="rts/sm/Evac.c#L685-L960">evacuate</Src>
+<Src p="rts/sm/Scav.c#L443-L623">scavenge_block</Src>
+</Sources>
+
+## Velhos apontando para novos
+
+Uma coleta da geração 0 ignora a geração 1. Mas e se um objeto velho for o único a apontar para um novo? Numa linguagem sem atribuição isso parece impossível, já que um valor só pode referenciar o que existia antes dele.
+
+Os thunks quebram essa regra. Um thunk velho pode ser calculado agora, e o resultado é novo. Então `updateWithIndirection` confere a geração antes de escrever:
+
+```c ghc="rts/Updates.h:485,0,489,0,493" {3}
+if (bd->gen_no != 0) {
+    // ...
+    recordMutableCap(p1, cap, bd->gen_no);
+    // ...
+}
+```
+
+`recordMutableCap` põe o objeto numa lista de mutáveis, e a próxima coleta pequena trata essa lista como raiz. O mesmo vale para `IORef`, `MVar` e companhia.
+
+Um objeto também não vai para a geração 1 na primeira coleta. Da nursery ele segue para a geração 0, e só muda de geração se continuar vivo na vez seguinte. Muita coisa está em uso apenas por azar no momento em que a nursery enche, e esse prazo filtra esses casos.
+
+## O custo de ter muita coisa viva
+
+A versão lenta da soma passou 0,9 segundo no coletor, e a culpa foi da corrente de thunks. Estava tudo vivo, então tudo foi copiado, mais de um gigabyte somando as rodadas. Coletor por cópia é barato com lixo e caro com memória ocupada.
+
+Com heaps grandes as pausas da geração velha incomodam. Para isso existe `--nonmoving-gc`, que deixa a maior parte da coleta dessa geração acontecer enquanto o programa roda.
+
+<Sources>
+<Src p="rts/sm/GC.c#L282-L560">GarbageCollect, das raízes ao laço de varredura</Src>
+<Src p="rts/Updates.h#L476-L498">A lista de mutáveis, na versão em C</Src>
+<Src p="rts/sm/Scav.c#L1735-L1758">As listas de mutáveis como raízes</Src>
+</Sources>

@@ -1,0 +1,132 @@
+---
+title: "Cmm e o assembly"
+part: 3
+order: 10
+description: "Blocos, saltos, uma pilha que não é a do C. A função de três linhas chega ao processador."
+quiz:
+  question: "Por que `soma` pode percorrer uma lista de milhões de elementos sem estourar a pilha?"
+  options:
+    - text: "Porque o GHC aumenta a pilha sempre que ela enche."
+      correct: false
+      why: "Ele faz isso quando precisa, mas aqui nem chega a precisar: a pilha não cresce de uma volta para a outra."
+    - text: "Porque a chamada no fim da função virou um salto."
+      correct: true
+      why: "Não há nada a fazer depois dela, então não se guarda endereço de retorno. No Cmm aparece como `goto` para o começo do laço."
+    - text: "Porque a lista inteira é carregada em registradores."
+      correct: false
+      why: "Só cabem ali o total e o ponteiro para o resto da lista. Os elementos vêm da memória, um de cada vez."
+---
+
+## C menos menos
+
+Cmm é uma linguagem de montagem portátil. Tem variáveis, leituras de memória e blocos ligados por saltos. Um nó dela é uma destas coisas:
+
+```haskell ghc="compiler/GHC/Cmm/Node.hs:71,0,74,0,93,0,96,0,108" {1,3,7}
+CmmAssign :: !CmmReg -> !CmmExpr -> CmmNode O O
+-- ...
+CmmStore :: !CmmExpr -> !CmmExpr -> !AlignmentSpec -> CmmNode O O
+-- ...
+CmmBranch :: ULabel -> CmmNode O C
+-- ...
+CmmCondBranch :: {                 -- conditional branch
+-- ...
+CmmCall :: {                -- A native call or tail call
+```
+
+`CmmAssign` escreve num registrador e `CmmStore` na memória. `CmmCondBranch` é um `if` que escolhe entre dois blocos. Os `O` e `C` nos tipos dizem se o nó deixa o bloco aberto ou fechado, e impedem que alguém coloque uma instrução depois de um salto.
+
+O runtime também é escrito em parte nessa linguagem. Aquele `stg_upd_frame` da lição passada é um arquivo `.cmm`, compilado pelo próprio GHC.
+
+## O laço de soma
+
+<Diagram id="h-cmm">
+Os blocos de `$wsoma`. O caminho azul com a volta tracejada é o de uma lista já calculada, sem entrar em nenhum thunk.
+</Diagram>
+
+Trechos da saída de `-ddump-cmm`, com os nomes dos blocos trocados para dar para ler:
+
+```c
+inicio:
+    if ((Sp + -24) >= SpLim) (likely: True) goto laco; else goto gc;
+laco:
+    if (__locVar_::P64 & 7 != 1) goto cons; else goto nil;
+cons:
+    R1 = P64[__locVar_::P64 + 6];
+    // ...
+    if (R1 & 7 != 0) goto tem_x; else goto entra_x;
+entra_x:
+    call (I64![R1])(R1) returns to tem_x, args: 8, res: 8, upd: 8;
+tem_x:
+    __locVar_::I64 = I64[Sp + 8] + I64[R1 + 7];
+```
+
+Há um teste na entrada para saber se cabe mais na pilha. Depois vem o `case` da lista, feito pela etiqueta. Em seguida `x`, que pode ser um thunk: se os bits vierem zerados, o código entra nele e pede para voltar em `tem_x`. No fim, uma soma comum. O resto da lista passa pelo mesmo teste que `x`, e o controle volta para `laco`. O `+ 7` é o mesmo truque da etiqueta, já que `I#` é o construtor 1 e o número está a 8 bytes do começo.
+
+Cada `case` do STG virou um teste de três bits seguido, às vezes, de um salto.
+
+## Registradores com outro emprego
+
+O assembly de `$wsoma` em x86-64, na chegada ao `laco`:
+
+```asm
+	movq %rsi,%rax
+	andl $7,%eax
+	cmpq $1,%rax
+	je .LcCT
+	movq 6(%rsi),%rbx
+	testb $7,%bl
+	jne .LcD8
+	movq (%rbx),%rax
+	jmp *%rax
+```
+
+Tirei cinco instruções que guardam coisas na pilha. O que sobra é quase uma tradução palavra por palavra. Quem conhece assembly de C vai estranhar duas coisas. Não existe `call`: o endereço de volta é escrito na pilha à mão, e todo mundo usa `jmp`. E a pilha nem é a do sistema, pois `%rbp` aponta para uma região do heap que pertence à thread Haskell.
+
+<Terms>
+<Term name="%rbp, o Sp">Topo da pilha Haskell. Cada thread tem a sua, e ela começa pequena.</Term>
+<Term name="%r12, o Hp">Até onde o heap já foi usado. Alocar é somar a ele.</Term>
+<Term name="%rbx, o R1">O objeto que está sendo visitado, ou o valor devolvido.</Term>
+<Term name="%r13, o BaseReg">Onde ficam os dados do núcleo virtual que está rodando o código.</Term>
+</Terms>
+
+## Alocar é somar
+
+`$wsoma` não aloca, mas o thunk `x` aloca a caixa do resultado, e o código é curto:
+
+```c
+Hp = Hp + 16;
+if (Hp > HpLim) (likely: False) goto c1iN; else goto c1iM;
+// ...
+I64[Hp - 8] = I#_con_info;
+I64[Hp] = R1;
+R1 = Hp - 7;
+```
+
+Avança o ponteiro em 16 bytes, confere se passou do limite, escreve cabeçalho e conteúdo. A última linha devolve o endereço já com a etiqueta 1. Se passou do limite, o controle vai para o runtime.
+
+Esse teste parece servir só para o coletor de lixo. Ele também é o ponto onde o [escalonador](/ghc/threads/) interrompe uma thread.
+
+## Do Cmm às instruções
+
+`stmtToInstrs` pega um nó e escolhe instruções para ele:
+
+```haskell ghc="compiler/GHC/CmmToAsm/X86/CodeGen.hs:338,0,345,0,352,0,356,0,358,359"
+CmmAssign reg src
+-- ...
+CmmStore addr src _alignment
+-- ...
+CmmBranch id          -> return $ genBranch id
+-- ...
+CmmCondBranch arg true false _ -> genCondBranch bid true false arg
+-- ...
+CmmCall { cml_target = arg
+        , cml_args_regs = gregs } -> genJump arg (jumpRegs platform gregs)
+```
+
+Nessa hora os registradores ainda são virtuais e infinitos. Um alocador distribui os de verdade depois. Quem precisa de código numérico mais apertado pode trocar essa etapa pelo LLVM com `-fllvm`, mantendo todo o caminho até aqui.
+
+<Sources>
+<Src p="compiler/GHC/Cmm/Node.hs#L52-L120">CmmNode</Src>
+<Src p="compiler/GHC/CmmToAsm/X86/CodeGen.hs#L313-L360">stmtToInstrs para x86</Src>
+<Src p="compiler/GHC/CmmToAsm.hs#L132-L155">nativeCodeGen e as arquiteturas</Src>
+</Sources>

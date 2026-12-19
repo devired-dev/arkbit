@@ -1,0 +1,131 @@
+---
+title: "Tipos que você não escreveu"
+part: 1
+order: 2
+description: "O GHC descobre o tipo de uma função sem anotação nenhuma. Ele deixa lacunas, anota o que precisa ser igual e preenche."
+quiz:
+  question: "Em `f x = not x`, sem assinatura, por que o GHC conclui que `x` é `Bool`?"
+  options:
+    - text: "Porque ele testa os tipos conhecidos até achar um que funcione."
+      correct: false
+      why: "Não existe tentativa. Cada uso gera uma igualdade que precisa valer, e a resposta sai dela."
+    - text: "Porque `not` pede um `Bool`, então a lacuna de `x` é preenchida com `Bool`."
+      correct: true
+      why: "A chamada obriga o tipo do argumento a ser igual ao tipo do parâmetro. Unificar os dois escreve `Bool` na variável de tipo de `x`."
+    - text: "Porque variáveis sem anotação são `Bool` por padrão."
+      correct: false
+      why: "Sem nenhuma restrição, o tipo de `x` ficaria genérico, como acontece com `par x = (x, x)`."
+---
+
+## Antes, os nomes
+
+O renamer percorre a árvore e troca cada palavra por uma referência. Pense no que acontece com `let y = x + 1 in y * 2` quando existem três coisas chamadas `x` no arquivo: só uma delas vale naquele ponto, e daqui em diante ninguém mais quer discutir isso. Com `-ddump-rn` dá para ver a decisão tomada:
+
+```haskell
+Esc.f x_ah4 = let y_ah5 = x_ah4 + 1 in y_ah5 * 2
+```
+
+Os sufixos são números únicos. Dois `x` diferentes teriam sufixos diferentes, mesmo com o nome igual no texto.
+
+```haskell ghc="compiler/GHC/Rename/Expr.hs:323,324,325,326,327,328" {3,5}
+rnExpr (HsVar _ (L l v))
+  = do { dflags <- getDynFlags
+       ; mb_gre <- lookupExprOccRn v
+       ; case mb_gre of {
+           Nothing -> rnUnboundVar v ;
+           Just gre ->
+```
+
+`lookupExprOccRn` procura o nome no escopo e devolve um `Maybe`, que é o jeito do Haskell de dizer "talvez não tenha". Com `Just`, veio uma definição. `Nothing` leva a `rnUnboundVar`, que deixa uma marca na árvore em vez de abortar. Graças a isso o GHC consegue listar vários erros de uma vez, e ainda oferece um palpite:
+
+```text
+Nome.hs:2:7: error: [GHC-88464]
+    Variable not in scope: sua :: t1 -> t2
+    Suggested fix: Perhaps use ‘sum’ (imported from Prelude)
+```
+
+<Sources>
+<Src p="compiler/GHC/Rename/Expr.hs#L305-L351">rnExpr para variáveis</Src>
+<Src p="compiler/GHC/Driver/Main.hs#L689-L706">tcRnModule, que faz as duas coisas em sequência</Src>
+</Sources>
+
+## Lacunas
+
+Com os nomes no lugar, começam os tipos. Veja esta função sem assinatura:
+
+```haskell
+par x = (x, x)
+```
+
+O GHC ainda não sabe nada sobre `x`, então cria uma variável de tipo provisória, uma lacuna que alguém vai preencher depois. Por dentro ela é uma célula mutável com dois estados:
+
+```haskell ghc="compiler/GHC/Tc/Utils/TcType.hs:624,625,626" {2,3}
+data MetaDetails
+  = Flexi  -- Flexi type variables unify to become Indirects
+  | Indirect TcType
+```
+
+`Flexi` quer dizer vazia. `Indirect` guarda o tipo que foi descoberto. E como se descobre? Usando a variável. Cada aplicação de função diz que o tipo do argumento e o tipo do parâmetro têm de ser o mesmo, e a função `uType` recebe os dois e tenta torná-los iguais.
+
+```haskell ghc="compiler/GHC/Tc/Utils/Unify.hs:2080,2081,2082,2083,2084,2085" {5,6}
+go (TyVarTy tv1) ty2
+  = do { lookup_res <- isFilledMetaTyVar_maybe tv1
+       ; case lookup_res of
+           Just ty1 -> do { traceTc "found filled tyvar" (ppr tv1 <+> text ":->" <+> ppr ty1)
+                          ; uType env ty1 orig_ty2 }
+           Nothing -> uUnfilledVar env NotSwapped tv1 ty2 }
+```
+
+Se um dos lados é uma variável já preenchida, a comparação continua com o conteúdo dela. Se está vazia, `uUnfilledVar` verifica se pode preenchê-la e, no caso comum, escreve o outro tipo lá dentro:
+
+```haskell ghc="compiler/GHC/Tc/Utils/Unify.hs:2380,0,2384"
+then do { liftZonkM $ writeMetaTyVar tv1 ty2
+-- ...
+        ; return (mkNomReflCo ty2) }  -- Unification is always Nominal
+```
+
+Esse processo se chama unificação. Ele não faz busca nem volta atrás.
+
+<Diagram id="h-unifica">
+`f 'a'` com `f x = not x`. A primeira igualdade preenche a lacuna; a segunda encontra dois tipos concretos diferentes e vira erro.
+</Diagram>
+
+```text
+Erro.hs:3:7: error: [GHC-83865]
+    • Couldn't match expected type ‘Bool’ with actual type ‘Char’
+```
+
+## O que sobra vira genérico
+
+No fim de `par`, a lacuna de `x` continua vazia. Ninguém exigiu nada dela. Nesse caso o GHC a transforma em parâmetro, e a função passa a valer para qualquer tipo:
+
+```haskell
+par   :: forall {b}. b -> (b, b)
+pares :: forall {a} {b}. (a -> b) -> [a] -> [(a, b)]
+```
+
+Essa é a saída de `-ddump-types`. O `forall` introduz os parâmetros de tipo, e as chaves marcam os que foram inventados pelo compilador. A segunda função é `pares f xs = zip xs (map f xs)`: o tipo dela saiu inteiro do encaixe entre `zip` e `map`.
+
+## Quando não dá para resolver na hora
+
+Algumas igualdades chegam cedo demais. Pode haver um `GADT` ou uma família de tipos no caminho, e a resposta depende de algo que ainda não foi visto. Em vez de falhar, `uType_defer` embrulha a igualdade numa **constraint** e a guarda para depois:
+
+```haskell ghc="compiler/GHC/Tc/Utils/Unify.hs:2019,2020,2021,2022,2023,2024,2025" {2,7}
+; let ct = mkNonCanonical $
+           CtWanted { ctev_pred      = pred_ty
+                    , ctev_dest      = HoleDest hole
+                    , ctev_loc       = loc
+                    , ctev_rewriters = rewriters }
+      co = HoleCo hole
+; updTcRef ref (`snocBag` ct)
+```
+
+A caixa `HoleDest` é curiosa. O GHC deixa um buraco na árvore para a prova de que os dois tipos são iguais, e quem resolver a constraint terá de preenchê-lo. Guarde a ideia de prova, porque ela volta no [Core](/ghc/core/).
+
+Há então duas etapas: gerar constraints passeando pela árvore, e resolvê-las juntas no fim. As mais interessantes nem são igualdades. São as que pedem algo como "existe soma para esse tipo?".
+
+<Sources>
+<Src p="compiler/GHC/Tc/Utils/Unify.hs#L2044-L2085">uType e o caso das variáveis</Src>
+<Src p="compiler/GHC/Tc/Utils/Unify.hs#L2351-L2384">uUnfilledVar2, onde a lacuna é escrita</Src>
+<Src p="compiler/GHC/Tc/Solver.hs#L1307-L1330">simplifyInfer, que decide o que fica genérico</Src>
+</Sources>

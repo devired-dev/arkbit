@@ -1,0 +1,14 @@
+---
+import Overview from '~/lesson/Overview.astro';
+import { GHC_COMMIT, GHC_PARTS, GHC_VERSION, getGhcLessons } from '~/ghc/track';
+---
+<Overview
+  title="GHC por dentro"
+  description="Trilha sobre o interior do GHC, o compilador de Haskell, lida no código-fonte: tipos, Core, STG, thunks, Cmm, coletor de lixo, escalonador e STM."
+  intro="Você não precisa saber Haskell para começar, só programar em alguma coisa. A sintaxe é explicada conforme aparece. A trilha segue uma função de três linhas do texto até o assembly e depois entra no runtime que a executa."
+  crumbs={[{ label: 'ghc' }]}
+  parts={GHC_PARTS}
+  lessons={await getGhcLessons()}
+  source={`Código do GHC ${GHC_VERSION},`}
+  commit={`https://github.com/ghc/ghc/commit/${GHC_COMMIT}`}
+/>

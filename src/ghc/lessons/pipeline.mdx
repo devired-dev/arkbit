@@ -1,0 +1,116 @@
+---
+title: "Uma função em seis línguas"
+part: 1
+order: 1
+description: "Três linhas de Haskell são traduzidas várias vezes antes de virar assembly. Este é o mapa, com a função que vai nos acompanhar até o fim."
+quiz:
+  question: "O parser lê `acc + x` num arquivo em que ninguém definiu `x`. O que ele faz?"
+  options:
+    - text: "Monta a árvore normalmente, com um `x` que ainda é só texto."
+      correct: true
+      why: "Nessa altura o nome é um `RdrName`, ou seja, o que foi lido. Quem procura a definição é o renamer, logo depois."
+    - text: "Para com o erro `Variable not in scope`."
+      correct: false
+      why: "Esse erro existe, mas vem do passo seguinte. O parser só conhece a gramática da linguagem."
+    - text: "Cria uma variável de tipo para `x` e segue em frente."
+      correct: false
+      why: "Variáveis de tipo aparecem quando o type checker entra em cena, e ele recebe a árvore já com os nomes resolvidos."
+---
+
+## A função que vamos seguir
+
+```haskell
+soma :: Int -> [Int] -> Int
+soma acc []     = acc
+soma acc (x:xs) = soma (acc + x) xs
+```
+
+Se você nunca leu Haskell, dá para decifrar em um minuto. A primeira linha é a assinatura: `soma` recebe um `Int` e uma lista de `Int`, e devolve um `Int`. As setas separam os parâmetros, e o último tipo é o do resultado.
+
+As outras duas linhas são a mesma função escrita por casos. Com a lista vazia (`[]`), a resposta é o que já foi acumulado. Se a lista tem um primeiro elemento `x` seguido de um resto `xs`, a função chama a si mesma com o total atualizado. Não há parênteses em volta dos argumentos nem vírgula entre eles: `soma 0 lista` é uma chamada.
+
+Guarde essa função. Ela volta em quase todas as lições, com outra cara.
+
+## O caminho
+
+<Diagram id="h-pipeline">
+Cada caixa é uma linguagem de verdade dentro do compilador, com o próprio tipo de dados. A azul é onde quase toda a otimização acontece.
+</Diagram>
+
+Dá para ver o GHC passando por elas. Com `-O` e `-dshow-passes`, ele imprime o nome de cada etapa enquanto trabalha (tirei os tempos e encurtei o meio):
+
+```text
+*** Parser [Soma]:
+*** Renamer/typechecker [Soma]:
+*** Desugar [Soma]:
+*** Simplifier [Soma]:
+*** Demand analysis (including Boxity) [Soma]:
+*** Worker Wrapper binds [Soma]:
+...
+*** CoreTidy [Soma]:
+*** CorePrep [Soma]:
+*** CoreToStg [Soma]:
+*** CodeGen [Soma]:
+```
+
+Quase todas essas paradas podem ser inspecionadas. `-ddump-simpl` mostra o Core otimizado, `-ddump-stg-final` o STG, e assim por diante. Todas as saídas desta trilha saíram do GHC 9.10.3, a mesma versão do código que os links abrem.
+
+## A primeira árvore
+
+O parser transforma o texto numa árvore chamada HsSyn. Ela é grande, porque precisa representar tudo que a linguagem permite escrever. Um pedaço do tipo das expressões:
+
+```haskell ghc="compiler/Language/Haskell/Syntax/Expr.hs:264,265,266,0,308,309,310,0,320,0,337,338,339,340" {1}
+data HsExpr p
+  = HsVar     (XVar p)
+              (LIdP p) -- ^ Variable
+  -- ...
+  | HsLam     (XLam p)
+              HsLamVariant -- ^ Tells whether this is for lambda, \case, or \cases
+              (MatchGroup p (LHsExpr p))
+  -- ...
+  | HsApp     (XApp p) (LHsExpr p) (LHsExpr p) -- ^ Application
+  -- ...
+  | OpApp       (XOpApp p)
+                (LHsExpr p)       -- left operand
+                (LHsExpr p)       -- operator
+                (LHsExpr p)       -- right operand
+```
+
+`data` declara um tipo, e cada `|` separa uma das formas que o valor pode ter. Uma expressão é uma variável, ou uma lambda, ou uma função aplicada a um argumento, ou um operador com os dois lados, e a lista continua por mais algumas centenas de linhas.
+
+O trecho `acc + x` cai em `OpApp`, com `acc` à esquerda, `+` no meio e `x` à direita. Para o GHC o `+` também é uma expressão: um nome que alguém definiu em algum lugar.
+
+<Sources>
+<Src p="compiler/Language/Haskell/Syntax/Expr.hs#L264-L340">HsExpr, a árvore das expressões</Src>
+<Src p="compiler/GHC/Driver/Main.hs#L475-L530">Onde o parser é chamado</Src>
+</Sources>
+
+## A letra p
+
+Repare no `p` de `HsExpr p`. É um parâmetro de tipo, como o `T` de uma classe genérica, e ele diz em que fase a árvore está:
+
+```haskell ghc="compiler/GHC/Hs/Extension.hs:169,170,171,0,197,198,199,200"
+type GhcPs   = GhcPass 'Parsed      -- Output of parser
+type GhcRn   = GhcPass 'Renamed     -- Output of renamer
+type GhcTc   = GhcPass 'Typechecked -- Output of typechecker
+-- ...
+type family IdGhcP pass where
+  IdGhcP 'Parsed      = RdrName
+  IdGhcP 'Renamed     = Name
+  IdGhcP 'Typechecked = Id
+```
+
+A mesma definição serve para três momentos. Recém-saída do parser, a árvore guarda nomes como `RdrName`, que é pouco mais que o texto lido. O renamer devolve uma árvore com `Name`, e cada um aponta para uma definição só. Depois do type checker, as variáveis são do tipo `Id`, que carrega o tipo junto.
+
+Isso protege quem mexe no compilador. Uma função que espera `HsExpr GhcRn` não compila se alguém passar uma árvore que ainda não teve os nomes resolvidos. O GHC é escrito em Haskell, e usa o próprio sistema de tipos para não se confundir.
+
+## Por que tantas línguas
+
+Cada tradução joga fora uma preocupação. Em HsSyn há várias maneiras de escrever uma mesma escolha: `if`, `case`, guardas, equações. No Core sobram dez construções ao todo. O STG já esqueceu quase todos os tipos e deixa explícito onde se aloca memória. Em Cmm já não há funções como valores, só blocos, saltos e endereços.
+
+A próxima parada usa a árvore que acabou de nascer, e começa com uma pergunta boba: de qual `x` você está falando?
+
+<Sources>
+<Src p="compiler/GHC/Hs/Extension.hs#L151-L200">As três fases da árvore</Src>
+<Src p="compiler/GHC/Driver/Main.hs#L1778-L1907">hscGenHardCode, da reta final até o assembly</Src>
+</Sources>

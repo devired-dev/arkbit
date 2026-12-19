@@ -1,0 +1,135 @@
+---
+title: "STG: onde a memória aparece"
+part: 3
+order: 7
+description: "A última língua antes do código de baixo nível tem uma regra simples: `let` aloca, `case` calcula."
+quiz:
+  question: "Em STG, o que significa um `let` com `\\u []` na frente?"
+  options:
+    - text: "Uma função sem argumentos que é chamada na hora."
+      correct: false
+      why: "Não há chamada nenhuma ali. O `let` só cria o objeto e continua com o corpo."
+    - text: "Um thunk: um objeto no heap que guarda a conta e será sobrescrito com o resultado."
+      correct: true
+      why: "A lista de argumentos vazia diz que não é função, e o `u` de updatable diz que o valor substitui a conta depois do primeiro uso."
+    - text: "Uma constante calculada pelo compilador."
+      correct: false
+      why: "Uma constante pronta apareceria como construtor aplicado, com `StgRhsCon`, sem código para rodar."
+---
+
+## Uma linguagem para custos
+
+Core é ótimo para reescrever programas e ruim para saber quanto eles custam. Na expressão `f (g x)` há uma alocação escondida: alguém precisa criar um objeto que represente `g x` adiado. Antes de gerar código, o GHC torna isso visível.
+
+O passo CorePrep dá nome a todo argumento que não seja simples. `f (g x)` passa a ser `let a = g x in f a`. Daí sai o STG, sigla de *Spineless Tagless G-machine*, uma máquina abstrata descrita em artigo nos anos 90 que até hoje define como Haskell roda no GHC.
+
+```haskell ghc="compiler/GHC/Stg/Syntax.hs:251,252,253,254,0,317,0,338,339,340,0,421,0,423,424" {3,4}
+data GenStgExpr pass
+  = StgApp
+        Id       -- function
+        [StgArg] -- arguments; may be empty
+  -- ...
+  | StgConApp   DataCon
+  -- ...
+  | StgCase
+        (GenStgExpr pass) -- the thing to examine
+        (BinderP pass) -- binds the result of evaluating the scrutinee
+  -- ...
+  | StgLet
+  -- ...
+        (GenStgBinding pass)    -- right hand sides (see below)
+        (GenStgExpr pass)       -- body
+```
+
+Os argumentos de `StgApp` são `StgArg`, e um `StgArg` só pode ser um nome ou um literal. Não cabe uma conta ali.
+
+## Duas regras
+
+A leitura do STG é quase mecânica, porque cada construção vira um tipo de trabalho:
+
+```haskell ghc="compiler/GHC/StgToCmm/Expr.hs:68,0,129,0,138,139" {1,3,5}
+cgExpr (StgApp fun args)     = cgIdApp fun args
+-- ...
+cgExpr (StgLet _ binds expr) = do { cgBind binds;     cgExpr expr }
+-- ...
+cgExpr (StgCase expr bndr alt_type alts) =
+  cgCase expr bndr alt_type alts
+```
+
+<Diagram id="h-stg">
+O que cada peça faz quando o programa roda. Se você quer saber onde um programa Haskell gasta memória, procure os `let`.
+</Diagram>
+
+Veja a nossa `soma` sem otimização, tirada de `-ddump-stg-final`:
+
+```haskell
+soma =
+    \r [acc ds]
+        case ds of {
+          [] -> acc;
+          : x xs -> let { sat = \u [] + $fNumInt acc x; } in  soma sat xs;
+        };
+```
+
+O `let` está lá, um por volta. É ele que cria a corrente de cinco milhões de objetos da lição anterior. Na versão otimizada a soma vira um `case`, que calcula agora, e não sobra nenhum `let`:
+
+```haskell
+case +# [ww y] of sat {
+__DEFAULT -> case xs of xs { __DEFAULT -> $wsoma sat xs; };
+};
+```
+
+## r, u e s
+
+Aquela letrinha depois da barra resume o que acontece com o objeto criado:
+
+```haskell ghc="compiler/GHC/Stg/Syntax.hs:730,0,733,734,735,736"
+data UpdateFlag = ReEntrant | Updatable | SingleEntry
+-- ...
+    ppr u = char $ case u of
+                       ReEntrant   -> 'r'
+                       Updatable   -> 'u'
+                       SingleEntry -> 's'
+```
+
+<Terms>
+<Term name="\r, reentrante">Uma função. Pode ser chamada quantas vezes for preciso, e cada chamada roda o corpo de novo.</Term>
+<Term name="\u, atualizável">Um thunk. Roda uma vez, e o resultado toma o lugar da conta.</Term>
+<Term name="\s, entrada única">Também é uma conta adiada, mas a análise mostrou que ninguém vai lê-la duas vezes. Guardar o resultado seria trabalho à toa.</Term>
+</Terms>
+
+A escolha entre `u` e `s` usa a mesma análise de demanda da parte anterior:
+
+```haskell ghc="compiler/GHC/CoreToStg.hs:749,750"
+upd_flag | isAtMostOnceDmd (idDemandInfo bndr) = SingleEntry
+         | otherwise                           = Updatable
+```
+
+## Compartilhar
+
+A diferença entre função e thunk aparece bem aqui:
+
+```haskell
+duasVezes :: Int -> (Int, Int)
+duasVezes n = let x = caro n in (x, x)
+```
+
+```haskell
+duasVezes =
+    \r [n]
+        let {
+          x = \u []
+                  case n of wild {
+                  I# ww -> case $wcaro ww of ww1 { __DEFAULT -> I# [ww1]; };
+                  };
+        } in  (,) [x x];
+```
+
+Um objeto `x`, e um par com dois ponteiros para ele. `caro` ainda não rodou. Quando a primeira metade do par for lida, a conta acontece, e a segunda metade já encontra o número pronto. Falta saber como um objeto consegue "virar" o próprio resultado, e para isso é preciso olhar os bytes.
+
+<Sources>
+<Src p="compiler/GHC/Stg/Syntax.hs#L251-L424">GenStgExpr</Src>
+<Src p="compiler/GHC/Stg/Syntax.hs#L458-L467">StgRhsClosure, o lado direito de um let</Src>
+<Src p="compiler/GHC/CoreToStg/Prep.hs#L242-L270">corePrepPgm, que dá nome aos argumentos</Src>
+<Src p="compiler/GHC/StgToCmm/Expr.hs#L66-L139">cgExpr</Src>
+</Sources>

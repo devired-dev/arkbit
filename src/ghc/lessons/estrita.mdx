@@ -1,0 +1,114 @@
+---
+title: "Quando a preguiça pode sair"
+part: 2
+order: 6
+description: "Guardar uma conta para depois custa memória. Se o GHC prova que ela vai ser feita de qualquer jeito, faz logo."
+quiz:
+  question: "Por que o GHC pode calcular `acc + x` antes da chamada recursiva em `soma`?"
+  options:
+    - text: "Porque soma de inteiros é uma operação barata."
+      correct: false
+      why: "Barata ou cara, adiantar uma conta que talvez não fosse feita poderia travar ou falhar num programa que funcionava. É preciso prova."
+    - text: "Porque todo caminho de `soma` acaba precisando do valor de `acc`."
+      correct: true
+      why: "Na lista vazia ele é o resultado, e na outra linha alimenta a próxima soma. Adiantar não muda o que o programa responde."
+    - text: "Porque `acc` foi declarado como `Int` na assinatura."
+      correct: false
+      why: "Um `Int` pode muito bem ser uma conta adiada. O tipo permite tirar a caixa, mas quem libera é a análise."
+---
+
+## O preço de adiar
+
+Some cinco milhões de números com a nossa função, primeiro com `-O0` e depois com `-O`. O `+RTS -s` faz o programa contar o que gastou:
+
+```text
+                          -O0             -O
+alocado              766 MB           320 MB
+pico de memória      305 MB            44 KB
+tempo no GC         0,908 s          0,003 s
+tempo total         1,069 s          0,026 s
+```
+
+Os 320 MB da direita são a própria lista, que nasce e morre aos pedaços. Já o pico da esquerda assusta: trezentos megabytes para guardar um número. Cada volta, sem otimização, faz `acc + x` sem fazer: aloca um objeto que lembra da conta e o passa adiante. O seguinte guarda uma referência para ele. No fim existe uma corrente de cinco milhões de somas penduradas, e só então alguém pede o resultado.
+
+<Diagram id="h-soma">
+As duas versões rodando com a mesma lista. Em cima, cada volta deixa um objeto no heap; embaixo, o total fica num registrador.
+</Diagram>
+
+## Provando que é seguro
+
+Dá para evitar a corrente somando na hora. Mas isso muda o programa? Se `acc` fosse um valor que nunca termina de calcular e ninguém o usasse, adiantar a conta travaria algo que antes funcionava.
+
+A **demand analysis** responde a essa dúvida. Ela percorre a função de trás para a frente perguntando o que cada pedaço exige de suas variáveis:
+
+```haskell ghc="compiler/GHC/Core/Opt/DmdAnal.hs:463,0,468,469,470,471"
+dmdAnal' env dmd (App fun arg)
+-- ...
+        call_dmd          = mkCalledOnceDmd dmd
+        WithDmdType fun_ty fun' = dmdAnal env call_dmd fun
+        (arg_dmd, res_ty) = splitDmdTy fun_ty
+        (arg_ty, arg')    = dmdAnalStar env arg_dmd arg
+```
+
+Para analisar `f x`, primeiro se descobre o que `f` exige do argumento. Essa exigência é então empurrada para dentro de `x`. O resultado para a nossa função, com `-ddump-dmd-signatures`:
+
+```text
+soma: <1!P(L)><1L>
+```
+
+Há um par de colchetes por argumento. O `1` quer dizer "usado com certeza, e uma vez só". `!P(L)` acrescenta que o valor é um produto, isto é, um tipo de um construtor, e que a caixa pode ser aberta antes da chamada. O segundo argumento, a lista, também é sempre examinado.
+
+<Sources>
+<Src p="compiler/GHC/Core/Opt/DmdAnal.hs#L463-L481">A regra da aplicação</Src>
+<Src p="compiler/GHC/Types/Demand.hs#L113-L150">Nota sobre strictness e unboxing</Src>
+</Sources>
+
+## Dividir em dois
+
+Saber que a caixa é inútil não basta, porque quem chama `soma` espera passar um `Int`. A saída é ficar com duas funções. Uma mantém o tipo original e só converte. A outra faz o trabalho com números crus:
+
+```haskell
+soma
+  = \ (acc :: Int) (ds :: [Int]) ->
+      case acc of { I# ww ->
+      case $wsoma ww ds of ww1 { __DEFAULT -> I# ww1 }
+      }
+
+$wsoma :: Int# -> [Int] -> Int#
+$wsoma
+  = \ (ww :: Int#) (ds :: [Int]) ->
+      case ds of {
+        [] -> ww;
+        : x xs -> case x of { I# y -> $wsoma (+# ww y) xs }
+      }
+```
+
+Essa é a saída de `-ddump-simpl`, só com a ordem trocada. O `$w` marca o *worker*; `soma` virou o *wrapper*. O laço acontece todo dentro de `$wsoma`, e ali `ww` é um `Int#`: 64 bits num registrador, sem caixa e sem nada pendente.
+
+<Diagram id="h-ww">
+O wrapper é pequeno e acaba copiado para dentro de quem chama. Aí a caixa montada do lado de fora se cancela com a que ele abre.
+</Diagram>
+
+A divisão é decidida em `splitFun`. Se nenhum argumento dá lucro, a função fica como estava:
+
+```haskell ghc="compiler/GHC/Core/Opt/WorkWrap.hs:765,766,767,768,0,781,782,783" {1,3}
+do { mb_stuff <- mkWwBodies ww_opts fn_id arg_vars (exprType body) wrap_dmds cpr
+   ; case mb_stuff of
+        Nothing -> -- No useful wrapper; leave the binding alone
+                   return [(fn_id, rhs)]
+          -- ...
+          -> do { work_uniq <- getUniqueM
+                ; return (mkWWBindPair ww_opts fn_id fn_info arg_vars body
+                                       work_uniq div stuff) } }
+```
+
+O resultado também perdeu a caixa, e isso vem de uma análise vizinha, chamada CPR, que percebe quando uma função sempre devolve um construtor recém-montado.
+
+## Uma ajuda sua
+
+A análise é conservadora. Se ela não enxerga a prova, a preguiça fica. Para esses casos existe o ponto de exclamação: escrever `!acc` no lugar de `acc`, nas duas linhas da definição, manda calcular o total ao entrar, inclusive com `-O0`. Na mesma soma de cinco milhões, isso derrubou o pico de 305 MB para 44 KB sem ligar nenhuma otimização.
+
+<Sources>
+<Src p="compiler/GHC/Core/Opt/WorkWrap.hs#L538-L600">tryWW, quem é candidato</Src>
+<Src p="compiler/GHC/Core/Opt/WorkWrap/Utils.hs#L915-L945">mkWWstr_one: descartar, abrir ou deixar cada argumento</Src>
+</Sources>

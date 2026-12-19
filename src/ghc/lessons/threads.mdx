@@ -1,0 +1,149 @@
+---
+title: "Cem mil threads"
+part: 4
+order: 12
+description: "Uma thread Haskell é um objeto no heap com uma pilha pequena. Trocar de uma para outra nem passa pelo sistema operacional."
+quiz:
+  question: "Uma thread roda um laço apertado que não aloca memória. O que pode acontecer com as outras do mesmo capability?"
+  options:
+    - text: "Nada, porque o timer interrompe qualquer laço."
+      correct: false
+      why: "O timer só deixa um aviso. Quem lê o aviso é o teste de heap, e esse laço nunca chega a um."
+    - text: "Elas podem ficar esperando, porque a troca acontece nos testes de alocação."
+      correct: true
+      why: "Sem alocar, a thread nunca confere o limite do heap. Compilar com `-fno-omit-yields` acrescenta os testes que faltam."
+    - text: "O programa é encerrado com `<<loop>>`."
+      correct: false
+      why: "Essa mensagem aparece quando um valor depende dele mesmo. Um laço que trabalha de verdade não é detectado."
+---
+
+## Baratas a esse ponto
+
+```haskell
+main = do
+  fim <- newEmptyMVar
+  forM_ [1 .. 100000 :: Int] $ \i -> forkIO (putMVar fim i)
+  xs <- replicateM 100000 (takeMVar fim)
+  print (sum xs)
+```
+
+`do` escreve ações em sequência, e `<-` guarda o resultado de uma delas. `forkIO` cria uma thread. Uma `MVar` é uma caixa que está cheia ou vazia: `takeMVar` espera encher, `putMVar` espera esvaziar.
+
+São cem mil threads, e quase todas param esperando a vez de colocar o seu número. Aqui o programa terminou em 0,28 segundo, com 88 MB de pico. Menos de um kilobyte para cada uma.
+
+## Dois objetos
+
+Criar uma thread é alocar duas closures:
+
+```c ghc="rts/Threads.c:84,0,86,0,92,0,94,0,97,0,110" {1,5}
+stack = (StgStack *)allocate(cap, stack_size);
+// ...
+SET_HDR(stack, &stg_STACK_info, cap->r.rCCCS);
+// ...
+tso = (StgTSO *)allocate(cap, sizeofW(StgTSO));
+// ...
+SET_HDR(tso, &stg_TSO_info, CCS_SYSTEM);
+// ...
+tso->what_next = ThreadRunGHC;
+// ...
+tso->stackobj       = stack;
+```
+
+`stack` é a pilha, que nasce com cerca de 1 KB e cresce se precisar. `tso`, de *thread state object*, guarda o resto: se está esperando algo, a quem pertence, qual é a próxima da fila. Como são objetos do heap, o coletor também cuida delas.
+
+`forkIO` monta isso, põe a thread numa fila e continua. Ninguém avisou o kernel.
+
+<Sources>
+<Src p="rts/Threads.c#L59-L135">createThread</Src>
+<Src p="rts/PrimOps.cmm#L1072-L1094">stg_forkzh, a operação por trás do forkIO</Src>
+</Sources>
+
+## Um capability, uma fila
+
+Quem roda as threads é um **capability**. Pense num núcleo virtual: ele tem uma fila de threads prontas, uma nursery só dele e uma thread do sistema operacional trabalhando. Sem opções existe apenas um. Compilando com `-threaded` e rodando com `+RTS -N4`, passam a ser quatro.
+
+<Diagram id="h-agenda">
+Dois capabilities. Cada troca acontece dentro do mesmo processo, sem ajuda do sistema operacional.
+</Diagram>
+
+O laço principal se chama `schedule`. Ele tira uma thread da fila, roda e olha por que ela parou:
+
+```c ghc="rts/Schedule.c:335,0,481,0,547,548,549,0,552,0,555,556,0,559,0,566,567" {1,3,5}
+t = popRunQueue(cap);
+// ...
+    r = StgRun((StgFunPtr) stg_returnToStackTop, &cap->r);
+// ...
+switch (ret) {
+case HeapOverflow:
+    ready_to_gc = scheduleHandleHeapOverflow(cap,t);
+// ...
+case StackOverflow:
+    // ...
+    threadStackOverflow(cap, t);
+    pushOnRunQueue(cap,t);
+// ...
+case ThreadYielding:
+// ...
+case ThreadBlocked:
+    scheduleHandleThreadBlocked(t);
+```
+
+`StgRun` é a porta de entrada para o código gerado. De lá o controle volta por alguns motivos: acabou a nursery, acabou a pilha, o tempo venceu, a thread travou esperando algo ou terminou.
+
+Quando há capabilities ociosos, `schedulePushWork` reparte a fila com eles. Pela conta do código, quem tem quatro threads e acha dois parados fica com duas e dá uma para cada.
+
+## Como interromper
+
+Um timer do runtime vence a cada 20 ms. Ele não consegue parar a thread à força num ponto qualquer, porque os registradores podem estar no meio de uma alocação. Em vez disso, mente sobre o heap:
+
+```c ghc="rts/Capability.h:481,482,0,488,489" {4}
+stopCapability (Capability *cap)
+{
+    // ...
+    RELAXED_STORE_ALWAYS(&cap->r.rHpLim, NULL);
+}
+```
+
+O limite do heap vai para zero. Na próxima alocação, o teste `Hp > HpLim` falha, a thread acha que a memória acabou e entra no runtime por conta própria. Lá se descobre que foi só o fim da vez dela, e ela volta para o fim da fila:
+
+```c ghc="rts/Schedule.c:1252,1253,1254,1255,1256,1257" {3}
+if (RELAXED_LOAD_ALWAYS(&cap->context_switch) != 0) {
+    RELAXED_STORE_ALWAYS(&cap->context_switch, 0);
+    appendToRunQueue(cap,t);
+} else {
+    pushOnRunQueue(cap,t);
+}
+```
+
+Nenhuma instrução nova foi acrescentada ao código comum. O teste já estava lá por causa do coletor.
+
+## Esperar
+
+`takeMVar` numa caixa vazia não gira em falso. A thread cria um nó com o próprio endereço, pendura na fila da `MVar` e se declara bloqueada:
+
+```c ghc="rts/PrimOps.cmm:1702,0,1718,0,1730,0,1733,1734" {3,5}
+if (StgMVar_value(mvar) == stg_END_TSO_QUEUE_closure) {
+    // ...
+    StgMVarTSOQueue_tso(q)  = CurrentTSO;
+    // ...
+    %release StgTSO_why_blocked(CurrentTSO) = BlockedOnMVar::I32;
+    // ...
+    jump stg_block_takemvar(mvar);
+}
+```
+
+Ela some da fila do capability, e o custo de estar parada passa a ser só a memória. Quando alguém chama `putMVar`, o valor é entregue à primeira da fila e `tryWakeupThread` a devolve para o escalonador.
+
+E se ninguém mais puder chamar `putMVar`? Aí nem a `MVar` nem a thread são alcançáveis a partir do resto do programa. Para o coletor, uma thread assim é lixo. Antes de descartá-la ele a acorda com uma exceção:
+
+```text
+Cons: thread blocked indefinitely in an MVar operation
+```
+
+<Sources>
+<Src p="rts/Schedule.c#L188-L583">schedule</Src>
+<Src p="rts/Timer.c#L109-L120">handle_tick, o relógio</Src>
+<Src p="rts/Schedule.c#L782-L845">A divisão da fila em schedulePushWork</Src>
+<Src p="rts/PrimOps.cmm#L1693-L1788">stg_takeMVarzh</Src>
+<Src p="rts/Schedule.c#L3281-L3332">resurrectThreads, que acorda as esquecidas</Src>
+</Sources>

@@ -1,0 +1,129 @@
+---
+title: "O simplifier"
+part: 2
+order: 5
+description: "Copiar o corpo de uma função para dentro de outra parece desperdício. É o que faz todo o resto funcionar."
+quiz:
+  question: "Uma variável criada com `let` é usada uma única vez, fora de qualquer lambda. O que o simplifier costuma fazer?"
+  options:
+    - text: "Deixa como está, porque a expressão pode ser cara."
+      correct: false
+      why: "O custo não importa aqui. Movida para o único lugar de uso, ela roda no máximo a mesma quantidade de vezes."
+    - text: "Compara o tamanho da expressão com o limite de 90."
+      correct: false
+      why: "Esse limite vale para funções com vários lugares de chamada. Com um uso só, nada é duplicado."
+    - text: "Coloca a expressão no lugar do nome e apaga o `let`."
+      correct: true
+      why: "É o `preInlineUnconditionally`. Não há cópia de código nem de trabalho, então nem precisa fazer conta."
+---
+
+## Substituir, depois olhar de novo
+
+Duas funções pequenas:
+
+```haskell
+quadrado x = x * x
+hipo a b   = quadrado a + quadrado b
+```
+
+Com tipos `Int`, é isto que `hipo` vira com `-O`:
+
+```haskell
+hipo
+  = \ a b ->
+      case a of { I# x ->
+      case b of { I# x1 -> I# (+# (*# x x) (*# x1 x1)) }
+      }
+```
+
+Nenhuma chamada. As duas caixas são abertas uma vez, sobram três instruções aritméticas e uma caixa nova é montada para o resultado. Pedindo para o GHC narrar, com `-ddump-inlinings` e `-ddump-rule-firings`, aparecem os passos (tirei os repetidos):
+
+```text
+Rule fired: Class op * (BUILTIN)
+Rule fired: Class op + (BUILTIN)
+Inlining done: $fNumInt_$c+
+Inlining done: quadrado
+Inlining done: $fNumInt_$c*
+```
+
+`Class op +` quer dizer: "pediram a soma do dicionário `$fNumInt`, e eu sei qual é". O dicionário some e fica a função concreta. Ela é pequena, então o corpo é copiado. O corpo abre e fecha caixas, e as caixas que se encontram se cancelam.
+
+Repare na dependência. A cópia de `quadrado` não melhora quase nada sozinha. Ela coloca duas coisas lado a lado, e aí outra regra consegue agir. Por isso o simplifier anda em voltas, repetindo enquanto houver mudança, com um limite de rodadas.
+
+## Uma função, dez casos
+
+O passeio pela árvore segue a forma do Core. Um ramo para cada construção:
+
+```haskell ghc="compiler/GHC/Core/Opt/Simplify/Iteration.hs:1185,1186,0,1188,0,1248,0,1255,0,1258,1259" {1,8}
+simplExprF1 env (Var v)        cont = {-#SCC "simplIdF" #-} simplIdF env v cont
+simplExprF1 env (Lit lit)      cont = {-#SCC "rebuild" #-} rebuild env (Lit lit) cont
+-- ...
+simplExprF1 env (Cast body co) cont = {-#SCC "simplCast" #-} simplCast env body co cont
+-- ...
+simplExprF1 env (Let (NonRec bndr rhs) body) cont
+-- ...
+  | Just env' <- preInlineUnconditionally env NotTopLevel bndr rhs env
+  -- ...
+  = do { tick (PreInlineUnconditionally bndr)
+       ; simplExprF env' body cont }
+```
+
+Cada chamada leva dois companheiros. `env` guarda as substituições em curso. `cont`, de continuação, descreve o que está em volta da expressão: "isto aqui está sendo aplicado a 3", "isto aqui é o alvo de um `case`". Com esse contexto, ao chegar numa lambda o simplifier já sabe com qual argumento ela será chamada.
+
+<Sources>
+<Src p="compiler/GHC/Core/Opt/Simplify/Iteration.hs#L1175-L1271">simplExprF1</Src>
+<Src p="compiler/GHC/Core/Opt/Simplify/Iteration.hs#L1517-L1560">rebuild, que encaixa o resultado no contexto</Src>
+</Sources>
+
+## Vale a pena copiar?
+
+<Diagram id="h-inline">
+Três perguntas, em versão simplificada. Só a última depende da estimativa de tamanho.
+</Diagram>
+
+O caso fácil é o uso único. Antes de cada volta o GHC conta quantas vezes cada nome aparece, e o resultado decide:
+
+```haskell ghc="compiler/GHC/Core/Opt/Simplify/Utils.hs:1421,1422,1423,1424,1425,1426,1427" {1,2,3}
+one_occ IAmDead = True -- Happens in ((\x.1) v)
+one_occ OneOcc{ occ_n_br   = 1
+              , occ_in_lam = NotInsideLam }   = isNotTopLevel top_lvl || early_phase
+one_occ OneOcc{ occ_n_br   = 1
+              , occ_in_lam = IsInsideLam
+              , occ_int_cxt = IsInteresting } = canInlineInLam rhs
+one_occ _                                     = False
+```
+
+`IAmDead` é um nome que ninguém usa, então basta apagar. `OneOcc` com `NotInsideLam` é um uso só, fora de uma lambda. Dentro de uma lambda a conversa muda, porque ela pode rodar mil vezes e a expressão seria recalculada em todas.
+
+Quando há vários usos, entra uma estimativa. Cada função candidata recebe um tamanho aproximado em unidades arbitrárias. Na chamada, o GHC desconta o que espera ganhar, como um argumento que já é um construtor conhecido:
+
+```haskell ghc="compiler/GHC/Core/Opt/Simplify/Inline.hs:261,262,263"
+adjusted_size = size + depth_penalty - discount
+small_enough = adjusted_size <= unfoldingUseThreshold opts
+discount = computeDiscount arg_discounts res_discount arg_infos cont_info
+```
+
+```haskell ghc="compiler/GHC/Core/Unfold.hs:94,95"
+, unfoldingUseThreshold   = 90
+   -- Last adjusted upwards in #18282, when I reduced
+```
+
+E a decisão final é esta linha:
+
+```haskell ghc="compiler/GHC/Core/Opt/Simplify/Inline.hs:250"
+| is_wf && some_benefit && small_enough
+```
+
+Copiar não pode repetir trabalho (`is_wf`), tem de trazer algum ganho e precisa caber no limite. O 90 é empírico: foi ajustado medindo programas, e o comentário ao lado aponta para o ticket da última mudança. Se quiser mexer, existe `-funfolding-use-threshold`.
+
+## O laço que não se copia
+
+`soma` chama a si mesma. Copiar o corpo para dentro dele mesmo não terminaria nunca, então o GHC escolhe uma função de cada ciclo como *loop breaker* e nunca a expande.
+
+Isso deixa um problema em aberto. O simplifier consegue abrir e fechar caixas que se encontram, mas em `soma` a caixa atravessa a chamada recursiva: é montada numa volta e desmontada na outra. Para tirá-la dali é preciso mudar a assinatura da função.
+
+<Sources>
+<Src p="compiler/GHC/Core/Opt/Simplify/Utils.hs#L1395-L1432">preInlineUnconditionally</Src>
+<Src p="compiler/GHC/Core/Opt/Simplify/Inline.hs#L229-L267">tryUnfolding, a conta do inlining</Src>
+<Src p="compiler/GHC/Core/Unfold.hs#L85-L96">Os limites padrão</Src>
+</Sources>

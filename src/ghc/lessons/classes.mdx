@@ -1,0 +1,132 @@
+---
+title: "Type class é um argumento escondido"
+part: 1
+order: 3
+description: "`Num a =>` parece uma regra sobre tipos. Para o programa compilado, é um parâmetro a mais: um registro cheio de funções."
+quiz:
+  question: "Quantos argumentos a função `dobro :: Num a => a -> a` recebe em tempo de execução, sem otimização?"
+  options:
+    - text: "Um, o valor a ser dobrado."
+      correct: false
+      why: "Faltaria um jeito de saber qual soma usar. O código de `dobro` é o mesmo para `Int` e para `Double`."
+    - text: "Três: o tipo, o dicionário e o valor."
+      correct: false
+      why: "Em Core os três aparecem, mas o tipo é apagado antes de o código ser gerado."
+    - text: "Dois: o dicionário de `Num` e o valor."
+      correct: true
+      why: "Quem chama passa `$fNumInt` ou outro dicionário, e `dobro` tira o `+` de lá de dentro."
+---
+
+## O problema do mais
+
+O sinal `+` soma `Int`, `Double`, números complexos e o que mais alguém inventar. Cada um desses tipos precisa de instruções diferentes. Como uma única função pode usar todos?
+
+```haskell
+dobro :: Num a => a -> a
+dobro x = x + x
+```
+
+A parte antes de `=>` é uma exigência: `a` pode ser qualquer tipo, desde que exista uma instância de `Num` para ele. Uma *class* em Haskell se parece mais com uma interface do que com uma classe de Java. Ela lista operações:
+
+```haskell ghc="libraries/ghc-internal/src/GHC/Internal/Num.hs:67,0,70,0,72,0,74"
+class  Num a  where
+-- ...
+    (+), (-), (*)       :: a -> a -> a
+    -- ...
+    negate              :: a -> a
+    -- ...
+    abs                 :: a -> a
+```
+
+E uma instância diz como um tipo as cumpre:
+
+```haskell ghc="libraries/ghc-internal/src/GHC/Internal/Num.hs:104,105,106,0,108" {2}
+instance Num Int where
+    I# x + I# y = I# (x +# y)
+    I# x - I# y = I# (x -# y)
+    -- ...
+    I# x * I# y = I# (x *# y)
+```
+
+`I#` é o construtor de `Int`. Um `Int` comum é uma caixa com um número cru dentro, e `+#` soma números crus. O `#` não tem nada de mágico: é só parte do nome, usada por convenção para coisas próximas da máquina. Vamos esbarrar nessa caixa muitas vezes.
+
+## Cadê o dicionário
+
+Compile `dobro` e peça o Core logo depois da tradução, com `-ddump-ds`:
+
+```haskell
+dobro = \ (@a) ($dNum :: Num a) (x :: a) -> + @a $dNum x x
+
+quatro = dobro @Int GHC.Internal.Num.$fNumInt (GHC.Types.I# 2#)
+```
+
+A barra invertida é uma lambda. `dobro` agora tem três parâmetros. O primeiro, `@a`, é o próprio tipo. O segundo apareceu do nada: `$dNum` é um **dicionário**, um valor com todas as operações de `Num` para aquele tipo. O `+` pega o dicionário e extrai dele a função de somar.
+
+Do lado de quem chama, o GHC preencheu o argumento que você não escreveu. Como `2` está sendo usado como `Int`, ele passou `$fNumInt`, que é o dicionário criado pela instância acima.
+
+<Diagram id="h-dicionario">
+O dicionário viaja como um argumento qualquer. Trocar de tipo é passar outro registro.
+</Diagram>
+
+## Quem escolhe
+
+Para o type checker, usar `dobro` com um `Int` gera uma constraint `Num Int`. Ela vai para uma lista de trabalho, e um laço curto cuida de uma por vez:
+
+```haskell ghc="compiler/GHC/Tc/Solver/Solve.hs:162,163,164,165,166,167,168" {3,6}
+solve_loop
+  = {-# SCC "solve_loop" #-}
+    do { sel <- selectNextWorkItem
+       ; case sel of
+          Nothing -> return ()
+          Just ct -> do { solveOne ct
+                        ; solve_loop } }
+```
+
+No caso de uma type class, `solveDict` tem duas fontes. Primeiro tenta o que já está à mão, depois as instâncias:
+
+```haskell ghc="compiler/GHC/Tc/Solver/Dict.hs:90,91"
+; tryInertDicts dict_ct
+; tryInstances dict_ct
+```
+
+"À mão" inclui os dicionários que a função recebeu. É o que acontece dentro de `dobro`: a constraint `Num a` é resolvida com o próprio parâmetro `$dNum`, sem procurar instância nenhuma.
+
+Quando uma instância serve, `chooseInstance` guarda a resposta:
+
+```haskell ghc="compiler/GHC/Tc/Solver/Dict.hs:903,904,905,906" {2,3}
+; evc_vars <- mapM (newWanted deeper_loc (ctEvRewriters work_item)) theta
+; setEvBindIfWanted work_item canonical (mk_ev (map getEvExpr evc_vars))
+; emitWorkNC (freshGoals evc_vars)
+; stopWith work_item "Dict/Top (solved wanted)" }
+```
+
+A lista `theta` são as exigências da própria instância. Para comparar listas, por exemplo, é preciso saber comparar os elementos, então `Eq [Int]` gera um pedido novo de `Eq Int`. Os pedidos voltam para a fila, e `mk_ev` monta o dicionário grande a partir dos pequenos. Na prática o compilador está escrevendo uma expressão, a partir dos tipos, e encaixando-a no seu programa.
+
+Se a busca termina sem resposta, o erro conta qual pedido ficou sem dono. Aqui `soma x y = x + y` foi escrita sem assinatura e chamada com `True`:
+
+```text
+T.hs:3:5: error: [GHC-39999]
+    • No instance for ‘Num Bool’ arising from a use of ‘soma’
+    • In the expression: soma True False
+```
+
+<Sources>
+<Src p="compiler/GHC/Tc/Solver/Dict.hs#L80-L97">solveDict</Src>
+<Src p="compiler/GHC/Tc/Solver/Dict.hs#L892-L906">chooseInstance, que cria os pedidos novos</Src>
+<Src p="compiler/GHC/Tc/Solver/Dict.hs#L935-L973">matchClassInst: primeiro o local, depois o global</Src>
+</Sources>
+
+## Isso custa caro?
+
+Passar um registro e buscar uma função nele custa pouco, mas impede outras coisas. Enquanto `+` for desconhecido, o compilador não consegue trocá-lo por uma instrução de soma. Por isso, quando ele conhece o dicionário, corre para se livrar dele. Com `-O`, aquele `quatro` inteiro virou isto:
+
+```haskell
+quatro = I# 4#
+```
+
+A chamada, o dicionário e a soma sumiram durante a compilação. Quem fez isso foi o [simplifier](/ghc/simplifier/), e ele trabalha numa linguagem que merece uma lição só dela.
+
+<Sources>
+<Src p="libraries/ghc-internal/src/GHC/Internal/Num.hs#L67-L115">A classe Num e a instância de Int</Src>
+<Src p="compiler/GHC/Tc/Solver/Solve.hs#L153-L168">O laço do solver</Src>
+</Sources>

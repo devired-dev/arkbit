@@ -1,0 +1,140 @@
+---
+title: "Vida e morte de um thunk"
+part: 3
+order: 9
+description: "A conta roda uma vez e o objeto é sobrescrito com o resultado. Quem já apontava para ele nem percebe."
+quiz:
+  question: "Dois campos apontam para o mesmo thunk, e o primeiro acabou de ser lido. O que há no endereço do thunk agora?"
+  options:
+    - text: "Um cabeçalho de `BLACKHOLE` e, na segunda palavra, um ponteiro para o valor."
+      correct: true
+      why: "O objeto virou uma indireção. Quem chegar por qualquer ponteiro antigo é levado ao resultado."
+    - text: "O próprio valor, copiado por cima da conta."
+      correct: false
+      why: "O valor pode ser maior que o thunk e não caber. Um ponteiro sempre cabe na palavra reservada."
+    - text: "O mesmo de antes; só o primeiro campo foi corrigido."
+      correct: false
+      why: "Se fosse assim, ler o segundo campo repetiria a conta. O programa nem sabe quantos campos apontam para o thunk."
+---
+
+## Uma conta, duas leituras
+
+Para ver quando um valor é calculado dá para usar `trace`, que imprime uma mensagem no instante em que a expressão roda:
+
+```haskell
+caro n = trace "calculando" (sum [1..n])
+
+main = do
+  let x = caro 10
+  print "antes"
+  print (x + x)
+```
+
+```text
+"antes"
+calculando
+110
+```
+
+A linha do `let` não calculou nada, e `x + x` calculou uma vez só. As duas metades dessa frase dependem do mesmo objeto, e é ele que você vai ver mudar aqui:
+
+<Diagram id="h-thunk">
+O par `(x, x)` da função `duasVezes`, com `n = 10`. Use os botões para andar no tempo.
+</Diagram>
+
+## O bilhete na pilha
+
+Ao entrar no thunk, o código não vai direto para a conta. Antes ele empilha um **update frame**, que é um lembrete com dois campos:
+
+```c ghc="rts/include/rts/storage/Closures.h:260,261,262,263" {3}
+typedef struct _StgUpdateFrame {
+    StgHeader  header;
+    StgClosure *updatee;
+} StgUpdateFrame;
+```
+
+`updatee` é o endereço do thunk. Aqui está o gerador de código montando essa ordem:
+
+```haskell ghc="compiler/GHC/StgToCmm/Bind.hs:668,0,676,0,681,0,685"
+; entryHeapCheck cl_info node' 0 [] $ do
+-- ...
+; setupUpdate cl_info node $
+-- ...
+    do { enterCostCentreThunk (CmmReg $ nodeReg platform)
+    -- ...
+       ; void $ cgExpr body }}}
+```
+
+E o resultado, no Cmm de `x`:
+
+```c
+I64[Sp - 16] = stg_upd_frame_info;
+P64[Sp - 8] = R1;
+// ...
+call $wcaro_info(R2) returns to c1iD, args: 8, res: 8, upd: 24;
+```
+
+`R1` é o próprio thunk. A conta roda por cima desse lembrete sem saber que ele existe. Quando ela termina, devolve o valor para quem estiver no topo da pilha, e quem está lá é o update frame.
+
+## Sobrescrever
+
+O trabalho do frame cabe em uma linha:
+
+```c ghc="rts/Updates.cmm:35,36,37,38,0,44,45" {6}
+INFO_TABLE_RET ( stg_upd_frame, UPDATE_FRAME,
+                 UPDATE_FRAME_FIELDS(W_,P_,info_ptr,_ccs,_unused,updatee) )
+    return (P_ ret) /* the closure being returned */
+{
+    // ...
+    updateWithIndirection(updatee, ret, return (ret));
+}
+```
+
+E a troca, em duas escritas:
+
+```c ghc="rts/Updates.h:495,496"
+RELEASE_STORE(&((StgInd *)p1)->indirectee, p2);
+SET_INFO_RELEASE(p1, &stg_BLACKHOLE_info);
+```
+
+Primeiro o ponteiro para o valor, na palavra que estava reservada. Depois o cabeçalho, que passa a ser o de `BLACKHOLE`. A ordem importa: outra thread que veja o cabeçalho novo precisa encontrar o ponteiro no lugar.
+
+Quem chegar depois entra no objeto, como sempre fez, e cai num código diferente:
+
+```c ghc="rts/StgMiscClosures.cmm:577,578,579,580" {2,3}
+p = %acquire StgInd_indirectee(node);
+if (GETTAG(p) != 0) {
+    return (p);
+}
+```
+
+A etiqueta diferente de zero diz que ali há um valor pronto, e ele é devolvido na hora. Esse desvio também tem vida curta. Na próxima passagem do [coletor](/ghc/gc/), os ponteiros são corrigidos para o valor e a indireção some.
+
+<Sources>
+<Src p="compiler/GHC/StgToCmm/Bind.hs#L658-L685">thunkCode</Src>
+<Src p="rts/Updates.cmm#L35-L45">stg_upd_frame</Src>
+<Src p="rts/Updates.h#L476-L498">updateWithIndirection</Src>
+</Sources>
+
+## Por que buraco negro
+
+O nome vem de outro uso. Um thunk que está sendo calculado pode receber a mesma marca, com a segunda palavra apontando para a thread que está trabalhando nele. Uma segunda thread que chegue ali vê que o ponteiro leva a uma thread, entra numa fila e dorme até o valor sair. Sem isso as duas fariam a mesma conta.
+
+Marcar todo thunk logo na entrada custaria uma escrita a mais, quase sempre inútil. O GHC prefere fazer isso tarde: quando uma thread vai ser pausada, `threadPaused` percorre a pilha dela e marca os thunks dos update frames que encontrar. Contas curtas terminam antes e não pagam nada.
+
+A marca pega ainda um erro de programação. Se a própria thread chega num buraco negro dela, o valor depende de si mesmo:
+
+```haskell
+main = let x = x + 1 :: Int in print x
+```
+
+```text
+Loop: <<loop>>
+```
+
+O programa percebeu que não ia terminar. Não é uma garantia, já que só funciona quando o ciclo passa pelo mesmo objeto, mas ajuda bastante.
+
+<Sources>
+<Src p="rts/StgMiscClosures.cmm#L564-L622">O código de entrada do BLACKHOLE</Src>
+<Src p="rts/ThreadPaused.c#L193-L345">threadPaused</Src>
+</Sources>

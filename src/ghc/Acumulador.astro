@@ -1,0 +1,79 @@
+---
+import '~/diagrams/graph.css';
+import '~/diagrams/scene.css';
+import { block, corners } from '~/diagrams/pixel';
+const list = [3, 5, 7];
+const FRAMES = [
+  { tab: 'início', note: 'A lista tem três números e o total começa em 0. As duas versões vão percorrê-la do mesmo jeito.' },
+  { tab: 'x = 3', note: 'Em cima, a volta criou um objeto que lembra de somar 3 e aponta para o total anterior. Embaixo, o registrador passou a valer 3.' },
+  { tab: 'x = 5', note: 'Mais uma volta, mais um objeto, agora apontando para o outro. Embaixo, 8 tomou o lugar do 3.' },
+  { tab: 'x = 7', note: 'A lista acabou. Em cima ninguém somou nada até agora, e três objetos esperam no heap. Embaixo o resultado já está pronto.' },
+  { tab: 'resultado', note: 'Alguém pediu o número. A versão de cima entra no último objeto, que entra no anterior, até chegar ao 0, e só então soma na volta. As duas respondem 15.' },
+];
+---
+<ark-acumulador class="scene acc">
+  <div class="graph-scroll" tabindex="0" role="group" aria-label="A soma preguiçosa e a soma estrita, volta a volta">
+    <svg viewBox="0 0 958 264" role="img" aria-label={FRAMES.map((f) => f.note).join(' ')}>
+      <defs><pattern id="acc-dust" width="12" height="12" patternUnits="userSpaceOnUse"><path class="grain" d="M0,0h4v4h-4zM8,4h4v4h-4zM4,8h4v4h-4z" /></pattern></defs>
+      <text class="px lane" x="0" y="24">sem otimização</text><text class="small" x="0" y="48">o total no heap</text>
+      <g class="box base"><path class="body" d={block(230, 0, 110, 72)} /><text class="px" x="285" y="43" text-anchor="middle">0</text></g>
+      {list.map((n, i) => (
+        <g class="box late" data-late={i + 1}>
+          <path class="ghost" d={corners(391.5 + i * 190, 1.5, 147, 69)} />
+          <path class="arm" d={`M${390 + i * 190},36H${(i ? 360 : 350) + i * 190}`} /><path class="tip" d={`M${(i ? 352 : 342) + i * 190},34h4v-4h4v-4h4v20h-4v-4h-4v-4h-4z`} />
+          <path class="body" d={block(390 + i * 190, 0, 150, 72)} />
+          <text class="px" x={465 + i * 190} y="33" text-anchor="middle">{`... + ${n}`}</text><text class="small" x={465 + i * 190} y="56" text-anchor="middle" data-val={i}>adiada</text>
+        </g>
+      ))}
+
+      <text class="px lane" x="0" y="130">a lista</text>
+      {list.map((n, i) => (<g class="item" data-item={i + 1}><path class="body" d={block(390 + i * 190, 102, 150, 44)} /><text class="px" x={465 + i * 190} y="131" text-anchor="middle">{n}</text></g>))}
+
+      <text class="px lane" x="0" y="212">com -O</text><text class="small" x="0" y="236">o total num registrador</text>
+      <g class="reg"><path class="body" d={block(230, 178, 110, 82)} /><text class="px big" x="285" y="229" text-anchor="middle" data-reg>0</text></g>
+      <path class="track" d="M340,219H910" />
+      {list.map((n, i) => (<g class="op" data-op={i + 1}><path class="body" d={block(415 + i * 190, 200, 100, 38)} /><text class="px" x={465 + i * 190} y="226" text-anchor="middle">{`+ ${n}`}</text></g>))}
+    </svg>
+  </div>
+  <div class="scene-bar" role="group" aria-label="Voltas">{FRAMES.map((f, i) => <button type="button" data-frame={i} aria-pressed={i === 0 ? 'true' : 'false'}>{f.tab}</button>)}</div>
+  <div class="scene-notes" aria-live="off">{FRAMES.map((f, i) => <p class="scene-note" data-note={i} hidden={i !== 0}>{f.note}</p>)}</div>
+</ark-acumulador>
+<style is:global>
+  .acc .small { font-size: 14px; }
+  .acc .ghost { fill: none; stroke: var(--line-2); stroke-width: 3; }
+  .acc .base .body { fill: #1b2f66; }
+  .acc .late :is(.body, .arm, .tip, .px, .small) { opacity: 0; }
+  .acc .late.on :is(.body, .arm, .tip, .px, .small) { opacity: 1; }
+  .acc .late.on .ghost { opacity: 0; }
+  .acc .late .body { fill: var(--hit); }
+  .acc .late :is(.px, .small) { fill: var(--ink); }
+  .acc .late.done .body { fill: var(--ivory); }
+  .acc .arm { fill: none; stroke: #6f8fd6; stroke-width: 4; }
+  .acc .tip { fill: #6f8fd6; }
+  .acc .item .body { fill: #0e1936; }
+  .acc .item .px { fill: var(--muted); }
+  .acc .item.on .body { fill: var(--accent); }
+  .acc .item.on .px { fill: var(--ink); }
+  .acc .reg .body { fill: var(--blue); }
+  .acc .reg .px { font-size: 32px; fill: #fff; }
+  .acc .track { fill: none; stroke: var(--line-2); stroke-width: 3; stroke-dasharray: 4 6; }
+  .acc .op .body { fill: #0e1936; }
+  .acc .op .px { fill: #7185b8; }
+  .acc .op.on .body { fill: var(--blue); }
+  .acc .op.on .px { fill: #fff; }
+</style>
+<script>
+  import { Frames } from '~/diagrams/frames';
+  const TOTALS = [0, 3, 8, 15, 15];
+  customElements.define('ark-acumulador', class extends Frames {
+    total = TOTALS.length;
+    show(i: number) {
+      const n = Math.min(i, 3), end = i === 4;
+      this.querySelectorAll<SVGGElement>('[data-late]').forEach((g) => { const k = Number(g.dataset.late); g.classList.toggle('on', k <= n); g.classList.toggle('done', end); });
+      this.querySelectorAll<SVGTextElement>('[data-val]').forEach((t) => { t.textContent = end ? `vale ${TOTALS[Number(t.dataset.val) + 1]}` : 'adiada'; });
+      this.querySelectorAll<SVGGElement>('[data-item]').forEach((g) => g.classList.toggle('on', Number(g.dataset.item) === i));
+      this.querySelectorAll<SVGGElement>('[data-op]').forEach((g) => g.classList.toggle('on', Number(g.dataset.op) === i));
+      this.querySelector('[data-reg]')!.textContent = String(TOTALS[i]);
+    }
+  });
+</script>

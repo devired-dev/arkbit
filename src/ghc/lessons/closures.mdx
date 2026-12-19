@@ -1,0 +1,129 @@
+---
+title: "Tudo no heap tem a mesma cara"
+part: 3
+order: 8
+description: "Números, listas, funções e contas adiadas começam com um ponteiro para código. O resto sai daí."
+quiz:
+  question: "Um ponteiro para uma lista termina em `010` nos três bits mais baixos. O que o programa já sabe sem ler a memória?"
+  options:
+    - text: "Que a lista tem dois elementos."
+      correct: false
+      why: "O número nos bits identifica o construtor, e nada diz sobre o tamanho."
+    - text: "Que o objeto ainda é um thunk."
+      correct: false
+      why: "Thunk é justamente o caso em que os bits são zero: ninguém garante nada sobre o valor."
+    - text: "Que ela já foi calculada e é um `:`, o segundo construtor do tipo."
+      correct: true
+      why: "Listas têm dois construtores: `[]` leva a etiqueta 1 e `:` leva a 2. O salto para descobrir isso foi poupado."
+---
+
+## Um cabeçalho de uma palavra
+
+O GHC chama de **closure** qualquer objeto do heap. Todas têm o mesmo formato:
+
+```c ghc="rts/include/rts/storage/Closures.h:64,0,70,0,75" {3}
+typedef struct {
+    // ...
+    const StgInfoTable* info;
+    // ...
+} StgHeader;
+```
+
+```c ghc="rts/include/rts/storage/Closures.h:97,98,99,100"
+typedef struct StgClosure_ {
+    StgHeader   header;
+    struct StgClosure_ *payload[];
+} *StgClosurePtr; // StgClosure defined in rts/Types.h
+```
+
+Uma palavra de cabeçalho, e depois o conteúdo. Um `Int` ocupa duas palavras: o cabeçalho e o número. Um `:` ocupa três, pois guarda ponteiros para o elemento e para o resto da lista.
+
+O thunk tem um detalhe a mais:
+
+```c ghc="rts/include/rts/storage/Closures.h:77,78,0,82,83" {4}
+typedef struct {
+    const StgInfoTable* info;
+    // ...
+    StgSMPThunkHeader     smp;
+} StgThunkHeader;
+```
+
+Essa palavra extra nasce vazia, reservada. É onde o resultado vai ser anotado, e o espaço separado evita que uma thread escreva por cima de um dado que outra ainda está lendo.
+
+<Sources>
+<Src p="rts/include/rts/storage/Closures.h#L64-L109">StgHeader, StgThunkHeader e StgClosure</Src>
+</Sources>
+
+## Para onde o cabeçalho aponta
+
+<Diagram id="h-closure">
+O ponteiro cai no fim da info table, exatamente onde o código começa. O mesmo endereço serve para saltar e para descobrir o formato do objeto.
+</Diagram>
+
+O cabeçalho aponta para a **info table**, uma ficha que existe uma vez por trecho de código, e não por objeto:
+
+```c ghc="rts/include/rts/storage/InfoTables.h:189,0,199,0,201,202,0,213,0,215" {3,5,8}
+typedef struct StgInfoTable_ {
+    // ...
+    StgClosureInfo  layout;     /* closure layout info (one word) */
+    // ...
+    StgHalfWord     type;       /* closure type */
+    StgSRTField     srt;
+    // ...
+    StgCode         code[];
+    // ...
+} *StgInfoTablePtr; // StgInfoTable defined in rts/Types.h
+```
+
+`layout` diz quantos campos são ponteiros e quantos são dados crus. `type` é um número pequeno que classifica o objeto: construtor, função, thunk e por aí vai. O coletor de lixo depende dessas duas informações para andar pelo heap.
+
+E `code` é o código de máquina, colado logo depois. Esta é a ficha de `$wsoma` no assembly gerado:
+
+```asm
+	.quad	8589934605
+	.quad	0
+	.long	14
+	.long	0
+$wsoma_info:
+	leaq -24(%rbp),%rax
+```
+
+O `14` é o tipo, e dá para conferir na lista: `FUN_STATIC`. O número grande junta dois valores, a aridade 2 e o formato dos argumentos. O label vem depois da tabela, então quem tem o ponteiro salta direto, e quem quer os metadados olha alguns bytes para trás.
+
+## Entrar
+
+Com isso, calcular um valor se resume a um gesto: pegar a primeira palavra do objeto e saltar para lá. No jargão, *entrar* na closure. Um thunk roda a conta. O programa que entra não precisa perguntar o que encontrou, porque cada objeto traz a resposta junto.
+
+Elegante, mas um salto indireto para cada leitura sairia caro. A maior parte dos valores já está calculada quando alguém os lê.
+
+## Três bits de graça
+
+Objetos são alinhados em 8 bytes, então os três bits baixos de um endereço seriam sempre zero. O GHC escreve neles:
+
+```haskell ghc="compiler/GHC/StgToCmm/Closure.hs:362,363,364,365,366" {3,4,5}
+lfDynTag :: Platform -> LambdaFormInfo -> DynTag
+lfDynTag platform lf = case lf of
+   LFCon con               -> tagForCon   platform con
+   LFReEntrant _ arity _ _ -> tagForArity platform arity
+   _other                  -> 0
+```
+
+Se o objeto é um construtor, os bits dizem qual. Para funções, guardam a aridade. No resto, que inclui todo thunk, ficam em zero e significam "não sei, entre e descubra".
+
+No Cmm de `$wsoma` a lista chega em `R3`, e a primeira coisa é olhar a etiqueta:
+
+```c
+if (__locVar_::P64 & 7 != 1) goto cCU; else goto cCT;
+// ...
+R1 = P64[__locVar_::P64 + 6];
+```
+
+Etiqueta 1 é `[]`, o primeiro construtor. Se for 2, é `:`, e o elemento está na segunda palavra, a 8 bytes do começo. O código soma 6 porque o ponteiro já vem com 2 a mais. Nenhuma instrução foi gasta limpando os bits.
+
+Tipos com mais construtores do que cabem em três bits usam o 7 para "é um dos últimos, confira na info table".
+
+<Sources>
+<Src p="rts/include/rts/storage/InfoTables.h#L189-L215">StgInfoTable</Src>
+<Src p="rts/include/rts/storage/ClosureTypes.h#L26-L60">Os tipos de closure</Src>
+<Src p="compiler/GHC/StgToCmm/Closure.hs#L330-L366">A regra das etiquetas</Src>
+</Sources>

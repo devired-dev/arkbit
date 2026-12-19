@@ -1,0 +1,125 @@
+---
+title: "Core: dez construções e nada mais"
+part: 2
+order: 4
+description: "Todo programa Haskell cabe numa linguagem minúscula e tipada. É nela que o GHC pensa."
+quiz:
+  question: "No Core, qual construção força um valor a ser calculado?"
+  options:
+    - text: "`case`, que precisa olhar o valor para escolher um ramo."
+      correct: true
+      why: "Em Core, `case` sempre avalia o que está sendo examinado até aparecer o construtor de fora."
+    - text: "`let`, porque dá nome ao valor."
+      correct: false
+      why: "`let` só registra como obter o valor. Se ninguém pedir, a conta nunca acontece."
+    - text: "`App`, porque chamar a função calcula os argumentos antes."
+      correct: false
+      why: "Isso vale em JavaScript ou C. Aqui o argumento é passado sem ser calculado, a não ser que o compilador prove que pode adiantar."
+---
+
+## A árvore inteira
+
+`HsExpr` tem dezenas de formas. A árvore de Core cabe numa tela:
+
+```haskell ghc="compiler/GHC/Core.hs:248,249,250,251,252,253,254,255,256,257,258,259,260" {2,5,6,7}
+data Expr b
+  = Var   Id
+  | Lit   Literal
+  | App   (Expr b) (Arg b)
+  | Lam   b (Expr b)
+  | Let   (Bind b) (Expr b)
+  | Case  (Expr b) b Type [Alt b]   -- See Note [Case expression invariants]
+                                    -- and Note [Why does Case have a 'Type' field?]
+  | Cast  (Expr b) CoercionR        -- The Coercion has Representational role
+  | Tick  CoreTickish (Expr b)
+  | Type  Type
+  | Coercion Coercion
+  deriving Data
+```
+
+Só isso. Funções, listas por compreensão, `if`, `where`, guardas, a notação `do` e as type classes: tudo é reescrito com essas dez peças. O passo que faz a tradução se chama *desugar*, tirar o açúcar.
+
+O benefício aparece depois. Uma otimização escrita para Core só precisa tratar dez casos, e vale para qualquer recurso da linguagem, inclusive os que ainda não existiam quando ela foi escrita.
+
+## Lendo um pouco
+
+Esta é a nossa `soma` logo após a tradução, com os tipos escondidos para caber:
+
+```haskell
+soma
+  = \ acc ds ->
+      case ds of {
+        [] -> acc;
+        : x xs -> soma (+ $fNumInt acc x) xs
+      }
+```
+
+As duas equações viraram uma lambda com um `case`. O construtor `:` aparece na frente dos campos, e o `+` também veio para a frente, com o dicionário da [lição passada](/ghc/classes/) do lado.
+
+`case` e `let` fazem trabalhos opostos, e essa diferença organiza o resto da trilha:
+
+<Pair>
+<Side title="case">
+Calcula. Para escolher entre `[]` e `:`, o programa precisa saber o que `ds` é, então vai lá e descobre. Se já estava calculado, só olha.
+</Side>
+<Side title="let">
+Adia. Dá um nome a uma expressão e segue. O valor é obtido na primeira vez que alguém precisar dele, ou nunca.
+</Side>
+</Pair>
+
+Haskell é preguiçosa, e em Core dá para apontar com o dedo onde a preguiça acaba: em cada `case`.
+
+## Tipos que sobrevivem
+
+A maioria dos compiladores confere os tipos no começo e esquece. O GHC os carrega. Em Core um tipo é argumento, escrito com `@`, e toda variável sabe o seu. Essa linguagem tem nome na literatura: System F, aqui numa versão estendida chamada System FC.
+
+Serve para quê? Para pegar erro do próprio compilador. Com `-dcore-lint`, o GHC refaz a checagem de tipos depois de cada otimização. Uma reescrita que produza código sem sentido quase sempre produz também código que não fecha, e o passo culpado aparece na hora.
+
+O "C" de System FC vem de *coercion*. Veja um `newtype`, que é um tipo novo com a mesma representação de outro:
+
+```haskell
+newtype Idade = Idade Int
+
+anos :: Idade -> Int
+anos (Idade n) = n
+```
+
+```haskell
+anos = \ (ds :: Idade) -> ds `cast` (Cast.N:Idade[0] :: Idade ~R# Int)
+```
+
+Nada é desempacotado. O `cast` carrega uma prova de que `Idade` e `Int` têm a mesma representação, e a função devolve o que recebeu. É o mesmo tipo de prova que o type checker deixou para preencher quando adiou uma igualdade. Na hora de gerar código, tipos e provas são apagados, e de `anos` sobra apenas devolver o argumento.
+
+<Sources>
+<Src p="compiler/GHC/Core.hs#L248-L289">Expr, Alt e AltCon</Src>
+<Src p="compiler/GHC/Core.hs#L310-L312">Bind, a diferença entre let comum e recursivo</Src>
+<Src p="compiler/GHC/Driver/Main.hs#L744-L749">hscDesugar', a entrada do desugar</Src>
+</Sources>
+
+## A fila de passes
+
+Com o Core na mão, começa uma sequência de transformações em que cada uma lê Core e devolve Core.
+
+<Diagram id="h-passes">
+A ordem com `-O`, resumida. O simplifier é chamado de novo depois de quase todo passo, para limpar a bagunça que o anterior deixou.
+</Diagram>
+
+A lista está escrita como uma lista mesmo, na função que monta o plano. Este é o miolo dela:
+
+```haskell ghc="compiler/GHC/Core/Opt/Pipeline.hs:246,247,248,249,0,273,274,0,299" {7}
+runWhen do_simpl3
+    (CoreDoPasses $ [ simpl_phase (Phase phase) "main" max_iter
+                    | phase <- [phases, phases-1 .. 1] ] ++
+                    [ simpl_phase (Phase 0) "main" (max max_iter 3) ]),
+-- ...
+-- Strictness analysis
+runWhen strictness demand_analyser,
+-- ...
+simplify "final",  -- Final tidy-up
+```
+
+Os comentários desse arquivo valem a leitura. Num deles, alguém admite que não faz ideia do motivo, mas que deixar certas constantes onde estão é muito ruim em alguns casos, e anota o programa em que mediu.
+
+<Sources>
+<Src p="compiler/GHC/Core/Opt/Pipeline.hs#L201-L330">core_todo, a ordem dos passes</Src>
+</Sources>

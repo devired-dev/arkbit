@@ -5,6 +5,7 @@ export const PROJECTS: Project[] = [
   { name: 'linux', dir: 'kernel/sched', names: 'start_kernel schedule context_switch copy_process do_sys_openat2 handle_mm_fault wake_up_process ' },
   { name: 'v8', dir: 'v8/src', href: url('/v8/'), names: 'ParseFunctionLiteral GenerateBytecode VisitSingleBytecode BuildCheckMaps TryMonomorphicCase EvacuateObject CompileLazy ' },
   { name: 'react', dir: 'packages/react-reconciler', href: url('/react/'), names: 'performUnitOfWork beginWork completeWork reconcileChildFibers renderWithHooks dispatchSetState getNextLanes commitRoot flushPassiveEffects ' },
+  { name: 'ghc', dir: 'compiler/GHC', href: url('/ghc/'), names: 'tcRnModule solveDict simplExpr dmdAnal tryWW coreToStg cgExpr thunkCode evacuate stmCommitTransaction ' },
   { name: 'go', dir: 'src/runtime', names: 'newproc schedule findRunnable gopark goready mallocgc gcStart stealWork ' },
   { name: 'rust', dir: 'compiler', href: url('/rust/'), names: 'fully_expand_fragment try_mark_green demand_coerce mir_borrowck elaborate_drops collect_items_rec compile_codegen_unit ' },
   { name: 'kubernetes', dir: 'pkg/kubelet', names: 'syncLoop syncLoopIteration SyncPod HandlePodAdditions HandlePodCleanups scheduleOne ' },

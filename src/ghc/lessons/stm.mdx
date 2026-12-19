@@ -1,0 +1,147 @@
+---
+title: "STM: rascunho, conferência, publicação"
+part: 4
+order: 13
+description: "Uma transação escreve tudo num caderno particular. No fim ela confere se o mundo continua igual e publica de uma vez."
+quiz:
+  question: "Uma transação chamou `retry`. Quando ela roda de novo?"
+  options:
+    - text: "Imediatamente, num laço, até a condição valer."
+      correct: false
+      why: "Isso queimaria o processador à toa. A thread dorme, a não ser que o rascunho já esteja desatualizado."
+    - text: "Quando outra transação altera uma das `TVar` que ela leu."
+      correct: true
+      why: "O rascunho tem a lista do que foi lido. A thread se pendura na fila de cada uma delas e acorda com a primeira mudança."
+    - text: "Quando o próximo tique de 20 ms vencer."
+      correct: false
+      why: "O relógio só alterna threads prontas para rodar. Essa está bloqueada, fora da fila."
+---
+
+## O problema das travas
+
+Transferir dinheiro entre duas contas com travas é um exercício clássico porque dá errado de várias maneiras. Trave na ordem errada e duas transferências cruzadas param uma à outra. Esqueça uma trava e alguém vê o dinheiro sumido no meio do caminho.
+
+Em Haskell dá para escrever assim:
+
+```haskell
+transferir :: TVar Int -> TVar Int -> Int -> STM ()
+transferir de para n = do
+  saldo <- readTVar de
+  when (saldo < n) retry
+  writeTVar de (saldo - n)
+  modifyTVar' para (+ n)
+```
+
+`TVar` é uma variável que pode mudar, e `STM` é o tipo das ações que só podem rodar dentro de uma transação. Quem executa é `atomically (transferir a b 30)`, e para o resto do programa as duas escritas aparecem juntas.
+
+O `retry` é a parte curiosa. Ele quer dizer "não dá para continuar com esses valores, espere algo mudar". Pus uma thread tentando tirar 30 de uma conta vazia e depositei 50 um pouco depois:
+
+```text
+depositando
+transferiu
+(20,30)
+```
+
+Ninguém escreveu código para acordar a primeira.
+
+## O rascunho
+
+`atomically` cria um registro de transação, o TRec, e o prende à thread. Cada `TVar` tocada ganha uma linha nele:
+
+```c ghc="rts/include/rts/storage/Closures.h:516,517,518,519" {3,4}
+typedef struct {
+  StgTVar                   *tvar;
+  StgClosure                *expected_value;
+  StgClosure                *new_value;
+```
+
+Dois valores: o que estava lá quando olhei e o que quero deixar. Na primeira leitura eles são iguais:
+
+```c ghc="rts/STM.c:1335,1336,1337,1338,1339,1340" {4,5}
+StgClosure *current_value = read_current_value(trec, tvar);
+TRecEntry *new_entry = get_new_entry(cap, trec);
+new_entry -> tvar = tvar;
+new_entry -> expected_value = current_value;
+new_entry -> new_value = current_value;
+result = current_value;
+```
+
+Uma escrita muda só `new_value`, e a `TVar` de verdade fica como estava. Se a transação ler de novo algo que escreveu, o valor sai do rascunho.
+
+<Sources>
+<Src p="rts/STM.c#L1308-L1345">stmReadTVar</Src>
+<Src p="rts/STM.c#L1349-L1387">stmWriteTVar</Src>
+<Src p="rts/include/rts/storage/Closures.h#L507-L551">StgTVar, TRecEntry e o cabeçalho do TRec</Src>
+</Sources>
+
+## Conferir e publicar
+
+No fim vem a pergunta que sustenta o esquema: os valores que eu li ainda são os atuais? `validate_and_acquire_ownership` passa por todas as linhas do rascunho:
+
+```c ghc="rts/STM.c:792,793,794,795,0,797,0,799,800,801,802,0,809,0,811,812,813" {4,6,13}
+FOR_EACH_ENTRY(trec, e, {
+  StgTVar *s;
+  s = e -> tvar;
+  if (acquire_all || entry_is_update(e)) {
+    // ...
+    if (!cond_lock_tvar(cap, trec, s, e -> expected_value)) {
+      // ...
+      result = false;
+      BREAK_FOR_EACH;
+    }
+  } else {
+      // ...
+      if (ACQUIRE_LOAD(&s->current_value) != e -> expected_value) {
+        // ...
+        result = false;
+        BREAK_FOR_EACH;
+      }
+```
+
+Nas `TVar` que vão mudar, ela tenta trocar o valor esperado por uma marca com o seu próprio endereço, numa única operação atômica. Se o valor for outro, a troca falha. A marca serve de trava, e quem tentar ler essa `TVar` espera alguns instantes. As que só foram lidas não são travadas, apenas conferidas, aqui e mais uma vez antes de publicar.
+
+Se tudo bateu, os valores novos são escritos e as marcas saem:
+
+```c ghc="rts/STM.c:1134,0,1137,0,1139" {1,5}
+unpark_waiters_on(cap,s);
+// ...
+  NONATOMIC_ADD(&s->num_updates, 1);
+// ...
+unlock_tvar(cap, trec, s, e -> new_value, true);
+```
+
+Se algo mudou no caminho, o rascunho vai para o lixo e a transação recomeça do zero.
+
+<Diagram id="h-stm">
+Duas transações que mexem na mesma `TVar`. B terminou depois, encontrou outro valor e refez a conta.
+</Diagram>
+
+Recomeçar só é seguro porque o rascunho foi tudo que ela fez. E aí o sistema de tipos ajuda: uma ação `STM` não consegue imprimir nem mandar um pacote pela rede, porque essas coisas têm tipo `IO`. O compilador recusa a transação que não dá para desfazer.
+
+## Dormir até mudar
+
+Com `retry`, o TRec ganha outra utilidade. Ele contém exatamente as variáveis que influenciaram a decisão de desistir. `stmWait` aproveita isso:
+
+```c ghc="rts/STM.c:1218,1219,0,1227,1228,1229" {4,5}
+bool result = validate_and_acquire_ownership(cap, trec, true, true);
+if (result) {
+  // ...
+  build_watch_queue_entries_for_trec(cap, tso, trec);
+  park_tso(tso);
+  trec -> state = TREC_WAITING;
+```
+
+A thread entra na fila de cada `TVar` que leu e é estacionada. Quando outra transação publica um valor, `unpark_waiters_on` acorda quem estava na fila, como na linha destacada do trecho anterior. A transação roda de novo do começo, e desta vez o saldo dá.
+
+Há ainda o `orElse`, que tenta uma segunda transação se a primeira pedir `retry`. A alternativa roda num TRec filho, para que o rascunho da primeira possa ser jogado fora sem perder o que veio antes.
+
+## De volta ao começo
+
+O TRec é uma closure, e a fila da `TVar` também é feita delas. Até a thread que dorme é uma. O coletor passa por todas com as mesmas info tables que usaria para a lista da nossa `soma`, que a essa altura já virou assembly, rodou e deixou os seus cinco milhões de elementos para trás.
+
+<Sources>
+<Src p="rts/STM.c#L776-L832">validate_and_acquire_ownership</Src>
+<Src p="rts/STM.c#L1084-L1155">stmCommitTransaction</Src>
+<Src p="rts/STM.c#L1210-L1246">stmWait</Src>
+<Src p="rts/PrimOps.cmm#L1476-L1537">stg_retryzh</Src>
+</Sources>

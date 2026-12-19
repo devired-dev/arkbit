@@ -6,10 +6,12 @@ import { V8_COMMIT } from '~/v8/source.mjs';
 import { getV8Parts } from '~/v8/track';
 import { REACT_COMMIT, getReactLessons } from '~/react/track';
 import { RUST_COMMIT, getRustLessons } from '~/rust/track';
+import { GHC_COMMIT, getGhcLessons } from '~/ghc/track';
 const mapped: Record<string, { total: number; commit: string }> = {
   v8: { total: (await getV8Parts()).reduce((n, p) => n + (p.track?.length ?? 1), 0), commit: V8_COMMIT },
   react: { total: (await getReactLessons()).length, commit: REACT_COMMIT },
   rust: { total: (await getRustLessons()).length, commit: RUST_COMMIT },
+  ghc: { total: (await getGhcLessons()).length, commit: GHC_COMMIT },
 };
 const ref = (name: string) => mapped[name] && `${name} @ ${mapped[name].commit.slice(0, 12)}`;
 const start = PROJECTS.findIndex((p) => p.href);

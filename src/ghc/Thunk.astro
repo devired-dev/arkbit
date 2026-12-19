@@ -1,0 +1,114 @@
+---
+import '~/diagrams/graph.css';
+import '~/diagrams/scene.css';
+import { block, corners } from '~/diagrams/pixel';
+import { FRAMES } from './thunk';
+const PAIR = { x: 300, y: 30, w: 170 }, THUNK = { x: 590, y: 30, w: 368 }, VALUE = { x: 720, y: 236, w: 238 };
+const tip = (x: number, y: number) => `M${x - 12},${y - 10}h4v4h4v4h4v4h-4v4h-4v4h-4z`;
+---
+<ark-thunk class="scene thunk">
+  <div class="graph-scroll" tabindex="0" role="group" aria-label="Pilha e heap enquanto o thunk é calculado">
+    <svg viewBox="0 0 958 330" role="img" aria-label={FRAMES.map((f) => f.note).join(' ')}>
+      <defs><pattern id="thunk-dust" width="12" height="12" patternUnits="userSpaceOnUse"><path class="grain" d="M0,0h4v4h-4zM8,4h4v4h-4zM4,8h4v4h-4z" /></pattern></defs>
+      <text class="px head" x="0" y="16">pilha</text><text class="px head" x="958" y="16" text-anchor="end">heap</text>
+      {[0, 1, 2].map((i) => (
+        <g class="frame" data-slot={i}>
+          <path class="ghost" d={corners(1.5, 239.5 - i * 74, 223, 63)} /><path class="body" d={block(0, 238 - i * 74, 226, 66)} />
+          <text class="px" x="14" y={266 - i * 74} data-name></text><text class="small" x="14" y={290 - i * 74} data-sub></text>
+        </g>
+      ))}
+      <path class="floor" d="M0,312H226" />
+
+      <path class="wire" data-wire="upd" d="M226,198H260V14H574V44H580" /><path class="tip" data-wire="upd" d={tip(590, 44)} />
+
+      <g class="words">
+        <path class="body" d={block(PAIR.x, PAIR.y, PAIR.w, 56)} /><text class="px" x={PAIR.x + 14} y={PAIR.y + 36}>(,)</text>
+        {[0, 1].map((i) => (<><path class="body cell" d={block(PAIR.x, PAIR.y + 60 + i * 60, PAIR.w, 56)} /><text class="px" x={PAIR.x + 14} y={PAIR.y + 96 + i * 60} >{i ? 'segundo' : 'primeiro'}</text></>))}
+      </g>
+      <path class="wire" data-wire="p0" d="M470,118H520V68H580" /><path class="wire" data-wire="p1" d="M470,178H532V76H580" /><path class="tip" data-wire="p" d={tip(590, 72)} />
+      <path class="wire to" data-wire="g0" d="M470,118H520V270H710" /><path class="wire to" data-wire="g1" d="M470,178H532V278H710" /><path class="tip to" data-wire="g" d={tip(720, 274)} />
+
+      <g class="obj" data-thunk>
+        {['cabeçalho', 'reservada', 'n'].map((s, i) => (
+          <g data-word={i}>
+            <path class="body" d={block(THUNK.x, THUNK.y + i * 60, THUNK.w, 56)} /><path class="grainy" d={block(THUNK.x, THUNK.y + i * 60, THUNK.w, 56)} />
+            <text class="px" x={THUNK.x + 18} y={THUNK.y + 36 + i * 60} data-text></text><text class="small" x={THUNK.x + THUNK.w - 14} y={THUNK.y + 34 + i * 60} text-anchor="end">{s}</text>
+          </g>
+        ))}
+      </g>
+      <path class="wire hot" data-wire="ind" d="M590,118H570V222H839V226" /><path class="tip hot" data-wire="ind" d="M829,224h20v4h-4v4h-4v4h-4v-4h-4v-4h-4z" />
+
+      <g class="value" data-value>
+        <path class="ghost" d={corners(VALUE.x + 1.5, VALUE.y + 1.5, VALUE.w - 3, 73)} /><path class="body" d={block(VALUE.x, VALUE.y, VALUE.w, 76)} />
+        <text class="px" x={VALUE.x + 18} y={VALUE.y + 46}>I#</text><text class="px" x={VALUE.x + VALUE.w - 18} y={VALUE.y + 46} text-anchor="end">55</text>
+      </g>
+    </svg>
+  </div>
+  <div class="scene-bar" role="group" aria-label="Momentos">{FRAMES.map((f, i) => <button type="button" data-frame={i} aria-pressed={i === 0 ? 'true' : 'false'}>{f.tab}</button>)}</div>
+  <div class="scene-notes" aria-live="off">{FRAMES.map((f, i) => <p class="scene-note" data-note={i} hidden={i !== 0}>{f.note}</p>)}</div>
+</ark-thunk>
+<style is:global>
+  .thunk .head { fill: var(--muted); }
+  .thunk .grain { fill: #04070f; }
+  .thunk .small { font-size: 14px; }
+  .thunk .floor { fill: none; stroke: var(--line-2); stroke-width: 4; }
+  .thunk .ghost { fill: none; stroke: var(--line-2); stroke-width: 3; }
+  .thunk .frame .body, .thunk .value .body { opacity: 0; }
+  .thunk .frame.on .body { opacity: 1; fill: #14265a; }
+  .thunk .frame.on .ghost, .thunk .value.on .ghost { opacity: 0; }
+  .thunk .frame.on .small { fill: #c3d2f5; }
+  .thunk .frame.upd .body { fill: var(--accent); }
+  .thunk .frame.upd :is(.px, .small) { fill: var(--ink); }
+  .thunk .frame.run .body { fill: var(--blue); }
+  .thunk .frame.run .small { fill: #e2ebff; }
+  .thunk .words .body { fill: #1b2f66; }
+  .thunk .words .cell { fill: #14265a; }
+  .thunk .obj .body { fill: var(--blue); }
+  .thunk .obj .px { fill: #fff; }
+  .thunk .obj .small { fill: #e2ebff; }
+  .thunk .obj .grainy { opacity: 0; fill: url(#thunk-dust); }
+  .thunk .obj .void .body { fill: #14265a; }
+  .thunk .obj .void .small { fill: #b9c8ee; }
+  .thunk .obj .void .grainy { opacity: .4; }
+  .thunk .obj .fresh .body { fill: var(--hit); }
+  .thunk .obj .fresh :is(.px, .small) { fill: var(--ink); }
+  .thunk .obj.gone .body { fill: #0b1430; }
+  .thunk .obj.gone .grainy { opacity: .6; }
+  .thunk .obj.gone :is(.px, .small) { fill: #7185b8; paint-order: stroke; stroke: #0b1430; stroke-width: 5px; }
+  .thunk .value .px { opacity: 0; }
+  .thunk .value.on .body { opacity: 1; fill: var(--ivory); }
+  .thunk .value.on .px { opacity: 1; fill: var(--ink); }
+  .thunk .wire { fill: none; stroke: #6f8fd6; stroke-width: 4; }
+  .thunk .tip { fill: #6f8fd6; }
+  .thunk [data-wire='upd'] { stroke: var(--accent); }
+  .thunk .tip[data-wire='upd'] { fill: var(--accent); stroke: none; }
+  .thunk .wire.hot { stroke: var(--hit); }
+  .thunk .tip.hot { fill: var(--hit); }
+  .thunk .wire.to { stroke: var(--ivory); }
+  .thunk .tip.to { fill: var(--ivory); }
+  .thunk [data-wire] { display: none; }
+  .thunk [data-wire].on { display: block; }
+</style>
+<script>
+  import { FRAMES } from './thunk';
+  import { Frames } from '~/diagrams/frames';
+  customElements.define('ark-thunk', class extends Frames {
+    total = FRAMES.length;
+    show(i: number) {
+      const f = FRAMES[i];
+      this.querySelectorAll<SVGGElement>('[data-slot]').forEach((g, k) => {
+        const s = f.stack[k];
+        g.setAttribute('class', `frame ${s ? `on ${s[2] ?? ''}` : ''}`);
+        g.querySelector('[data-name]')!.textContent = s?.[0] ?? '';
+        g.querySelector('[data-sub]')!.textContent = s?.[1] ?? '';
+      });
+      this.querySelectorAll<SVGGElement>('[data-word]').forEach((g, k) => {
+        g.setAttribute('class', f.kinds[k]);
+        g.querySelector('[data-text]')!.textContent = f.words[k];
+      });
+      this.querySelector('[data-thunk]')!.classList.toggle('gone', !!f.gone);
+      this.querySelector('[data-value]')!.classList.toggle('on', f.value);
+      this.querySelectorAll<SVGElement>('[data-wire]').forEach((w) => w.classList.toggle('on', f.wires.includes(w.dataset.wire!)));
+    }
+  });
+</script>
