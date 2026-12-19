@@ -1,26 +1,14 @@
 ---
-import Base from '~/site/Base.astro';
+import Overview from '~/lesson/Overview.astro';
 import { REACT_COMMIT, REACT_PARTS, REACT_VERSION, getReactLessons } from '~/react/track';
-import { inline } from '~/lesson/inline';
-const lessons = await getReactLessons();
 ---
-<Base title="React por dentro | arkbit" description="Trilha sobre o interior do React, lida no código-fonte: elementos, fibers, hooks, lanes, commit, effects e Suspense." crumbs={[{ label: 'react' }]}>
-  <main id="conteudo" class="overview">
-    <header class="overview-head">
-      <h1>React por dentro</h1>
-      <p>Se você já escreveu um componente com useState, dá para acompanhar. A trilha sai de uma linha de JSX e vai até o Suspense, sempre com o código do React do lado.</p>
-      <p><a class="button" href={lessons[0].href} data-continue>Começar a trilha</a></p>
-      <p class="fine"><span data-done-count={lessons.length}>{lessons.length} lições</span>, cerca de {Math.round(lessons.reduce((s, l) => s + l.minutes, 0) / 5) * 5} minutos de leitura. Código do React {REACT_VERSION}, no commit <a href={`https://github.com/facebook/react/commit/${REACT_COMMIT}`} target="_blank" rel="noopener">{REACT_COMMIT.slice(0, 12)}</a>.</p>
-    </header>
-    <div class="part-grid">{REACT_PARTS.map((part, i) => (
-      <section class="part">
-        <div><h2>{part.title}</h2><p>{part.text}</p></div>
-        <ol>
-          {lessons.filter((l) => l.part === i + 1).map((l) => (
-            <li data-lesson={l.slug}><a href={l.href}><strong>{l.title}<span class="sr done-label" hidden> (concluída)</span></strong><span set:html={inline(l.description)} /><small>{l.minutes} min</small></a></li>
-          ))}
-        </ol>
-      </section>
-    ))}</div>
-  </main>
-</Base>
+<Overview
+  title="React por dentro"
+  description="Trilha sobre o interior do React, lida no código-fonte: elementos, fibers, hooks, lanes, commit, effects e Suspense."
+  intro="Se você já escreveu um componente com useState, dá para acompanhar. A trilha sai de uma linha de JSX e vai até o Suspense, sempre com o código do React do lado."
+  crumbs={[{ label: 'react' }]}
+  parts={REACT_PARTS}
+  lessons={await getReactLessons()}
+  source={`Código do React ${REACT_VERSION},`}
+  commit={`https://github.com/facebook/react/commit/${REACT_COMMIT}`}
+/>

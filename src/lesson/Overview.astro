@@ -1,0 +1,27 @@
+---
+import Base, { type Crumb } from '~/site/Base.astro';
+import { inline } from './inline';
+import type { Lesson, Part } from './track';
+interface Props { title: string; description: string; intro: string; crumbs: Crumb[]; parts: Part[]; lessons: Lesson[]; source: string; commit: string }
+const { title, description, intro, crumbs, parts, lessons, source, commit } = Astro.props;
+---
+<Base title={`${title} | arkbit`} description={description} crumbs={crumbs}>
+  <main id="conteudo" class="overview">
+    <header class="overview-head">
+      <h1>{title}</h1>
+      <p>{intro}</p>
+      <p><a class="button" href={lessons[0].href} data-continue>Começar a trilha</a></p>
+      <p class="fine"><span data-done-count={lessons.length}>{lessons.length} lições</span>, cerca de {Math.round(lessons.reduce((s, l) => s + l.minutes, 0) / 5) * 5} minutos de leitura. {source} no commit <a href={commit} target="_blank" rel="noopener">{commit.split('/').pop()!.slice(0, 12)}</a>.</p>
+    </header>
+    <div class="part-grid">{parts.map((part, i) => (
+      <section class="part">
+        <div><h2>{part.title}</h2><p>{part.text}</p></div>
+        <ol>
+          {lessons.filter((l) => l.part === i + 1).map((l) => (
+            <li data-lesson={l.slug}><a href={l.href}><strong>{l.title}<span class="sr done-label" hidden> (concluída)</span></strong><span set:html={inline(l.description)} /><small>{l.minutes} min</small></a></li>
+          ))}
+        </ol>
+      </section>
+    ))}</div>
+  </main>
+</Base>
