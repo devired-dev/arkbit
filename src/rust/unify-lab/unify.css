@@ -1,0 +1,27 @@
+.unify-body { display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr); border-bottom: 1px solid var(--line); }
+.prose .unify-code { margin: 0; padding: 18px 0; list-style: none; overflow-x: auto; border-right: 1px solid var(--line); }
+.prose .unify-code li { margin: 0; padding: 5px 20px; color: var(--head); font: 400 16px/1.6 var(--mono); white-space: pre; }
+.prose .unify-code li.cur { background: var(--blue); color: #fff; }
+.prose .unify-code li.ahead { color: var(--muted); }
+.unify-side { min-height: 13em; padding: 18px 20px; }
+.prose .unify-side p { margin: 0 0 10px; color: var(--muted); font-size: 16px; }
+.unify-side dl { margin: 0; }
+.unify-side dt { color: var(--muted); font: 400 15px/1.6 var(--mono); white-space: pre; }
+.unify-side dd { margin: 0 0 10px; padding: 5px 10px; background: #14265a; color: #c3d2f4; font: 400 16px/1.6 var(--mono); }
+.unify-side dd.known { background: var(--blue); color: #fff; }
+.unify-side dd.changed { box-shadow: inset 4px 0 var(--ivory); }
+.unify-foot { min-height: 13em; padding: 18px 20px 20px; }
+.unify-nav { display: flex; gap: 8px; margin-bottom: 14px; }
+.unify-nav button { padding: 7px 14px; border: 1px solid var(--line-2); border-radius: 2px; background: var(--raise); color: var(--head); font-size: 15px; line-height: 1.5; }
+.unify-nav button:hover:not(:disabled) { border-color: var(--accent); }
+.unify-nav button:disabled { opacity: .45; cursor: default; }
+.unify-nav .primary { border-color: var(--accent); background: var(--accent); color: var(--ink); font-weight: 600; }
+.prose .unify-foot p { max-width: none; margin: 0; color: var(--head); font-size: 17px; line-height: 1.55; }
+.prose .unify-foot .unify-error { margin-top: 8px; color: var(--check); font: 400 15px/1.6 var(--mono); overflow-wrap: anywhere; }
+@media (max-width: 640px) {
+  .unify-body { grid-template-columns: minmax(0, 1fr); }
+  .prose .unify-code { border-right: 0; border-bottom: 1px solid var(--line); }
+  .prose .unify-code li { padding-inline: 14px; font-size: 15px; }
+  .unify-side, .unify-foot { padding-inline: 14px; }
+  .unify-foot { min-height: 17em; }
+}

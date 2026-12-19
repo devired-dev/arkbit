@@ -1,0 +1,63 @@
+---
+import '~/lesson/lab.css';
+import { CHANGES, FUNCTIONS, QUERIES } from './changes';
+---
+<ark-incr-lab class="lab">
+  <div class="lab-ops" role="group" aria-label="Mudança no programa">
+    {CHANGES.map((c, i) => <button type="button" data-change={i} aria-pressed={i === 0 ? 'true' : 'false'}>{c.tab}</button>)}
+  </div>
+  <div class="incr-body">
+    <pre class="incr-code" tabindex="0" aria-label="Programa depois da mudança" data-source></pre>
+    <div class="incr-side">
+      <table class="frame">
+        <thead><tr><td></td>{QUERIES.map(([q, t]) => <th scope="col" title={q}>{t}</th>)}</tr></thead>
+        <tbody>{FUNCTIONS.map((f) => <tr><th scope="row">{f}</th>{QUERIES.map(([q]) => <td data-cell={`${f} ${q}`}></td>)}</tr>)}</tbody>
+      </table>
+      <p data-note aria-live="polite"></p>
+    </div>
+  </div>
+</ark-incr-lab>
+<style is:global>
+  .incr-body { display: grid; grid-template-columns: minmax(0, .8fr) minmax(0, 1fr); }
+  .prose .incr-code { margin: 0; padding: 18px 0; border: 0; border-right: 1px solid var(--line); border-radius: 0; background: none; overflow-x: auto; color: var(--head); font: 400 15px/1.65 var(--mono); }
+  .incr-code span { display: block; min-width: max-content; min-height: 1.65em; padding-inline: 20px; }
+  .incr-code .changed { background: var(--ivory); color: var(--ink); }
+  .incr-side { min-height: 24em; padding: 18px 20px; }
+  .prose .incr-side table { display: table; width: 100%; margin: 0 0 18px; border-collapse: separate; border-spacing: 4px; table-layout: fixed; }
+  .prose .incr-side :is(th, td) { padding: 7px 2px; border: 0; background: none; color: var(--muted); font: 400 14px/1.4 var(--mono); text-align: center; }
+  .prose .incr-side tbody th { color: var(--head); text-align: left; }
+  .prose .incr-side table.frame tr > :first-child { width: 6em; }
+  .prose .incr-side td[data-cell] { background: #0f5a4c; color: #d6fff1; }
+  .prose .incr-side td[data-cell].red { background: var(--check); color: var(--ink); }
+  .prose .incr-side p { max-width: none; margin: 0; color: var(--head); font-size: 17px; line-height: 1.55; }
+  @media (max-width: 900px) { .incr-body { grid-template-columns: minmax(0, 1fr); } .prose .incr-code { border-right: 0; border-bottom: 1px solid var(--line); } }
+  @media (max-width: 640px) { .incr-side { min-height: 27em; padding: 16px 12px; } .prose .incr-side table { border-spacing: 3px; } .prose .incr-side tbody th { font-size: 11.5px; } .prose .incr-side table.frame tr > :first-child { width: 5.2em; } .prose .incr-side :is(th, td) { padding-inline: 0; font-size: 11.5px; } .incr-code span { padding-inline: 12px; } }
+</style>
+<script>
+  import { CHANGES, source } from './changes';
+  customElements.define('ark-incr-lab', class extends HTMLElement {
+    connectedCallback() {
+      this.addEventListener('click', (e) => {
+        const b = (e.target as HTMLElement).closest<HTMLElement>('[data-change]');
+        if (b) this.open(Number(b.dataset.change));
+      });
+      this.open(0);
+    }
+    open(n: number) {
+      const change = CHANGES[n];
+      this.querySelectorAll<HTMLElement>('[data-change]').forEach((b) => b.setAttribute('aria-pressed', String(Number(b.dataset.change) === n)));
+      this.querySelector('[data-source]')!.replaceChildren(...source(change).map((l) => {
+        const line = document.createElement('span');
+        line.textContent = l.text;
+        line.classList.toggle('changed', l.changed);
+        return line;
+      }));
+      this.querySelectorAll<HTMLElement>('[data-cell]').forEach((c) => {
+        const [f, q] = c.dataset.cell!.split(' '), red = !!change.red[f]?.includes(q);
+        c.classList.toggle('red', red);
+        c.textContent = red ? 'mudou' : 'igual';
+      });
+      this.querySelector('[data-note]')!.textContent = change.note;
+    }
+  });
+</script>

@@ -28,6 +28,9 @@ import CallStack from '~/v8/maglev/CallStack.astro';
 import WorkLoop from '~/react/work-loop/WorkLoop.astro';
 import KeysLab from '~/react/keys-lab/KeysLab.astro';
 import BorrowLab from '~/rust/borrow-lab/BorrowLab.astro';
+import IncrLab from '~/rust/incr-lab/IncrLab.astro';
+import UnifyLab from '~/rust/unify-lab/UnifyLab.astro';
+import RegionLab from '~/rust/region-lab/RegionLab.astro';
 
 interface Props { lesson: Lesson; area: string; parts: Part[]; crumbs: Crumb[]; neighbors: Neighbors }
 const { lesson, area, parts, crumbs, neighbors: { prev, next } } = Astro.props;
@@ -35,7 +38,7 @@ const top = crumbs[0].href!, up = { label: parts[lesson.part - 1].title, href: c
 const end = top.endsWith('/v8/') ? { label: 'Fim do V8, por enquanto', title: 'Rever as partes' } : { label: 'Fim da trilha', title: 'Rever as lições' };
 const { Content, headings } = await render(lesson.entry);
 const toc = [...headings.filter((h) => h.depth === 2), { slug: 'confira', text: 'Pergunta' }];
-const components = { a: Link, code: InlineCode, Where, Note, Src, Sources, Terms, Term, Pair, Side, Diagram, Layers, Simulator, DeoptLab, HeapLab, CopyLab, StackLab, PoolLab, OrderLab, CallStack, WorkLoop, KeysLab, BorrowLab };
+const components = { a: Link, code: InlineCode, Where, Note, Src, Sources, Terms, Term, Pair, Side, Diagram, Layers, Simulator, DeoptLab, HeapLab, CopyLab, StackLab, PoolLab, OrderLab, CallStack, WorkLoop, KeysLab, BorrowLab, IncrLab, UnifyLab, RegionLab };
 ---
 <Base title={`${lesson.title} | ${area} | arkbit`} description={lesson.description.replaceAll('`', '')} crumbs={[...crumbs, { label: lesson.title }]}>
   <div class="read" slot="progress" data-read></div>
@@ -87,7 +90,7 @@ const components = { a: Link, code: InlineCode, Where, Note, Src, Sources, Terms
     addEventListener('scroll', spy, { passive: true });
     spy();
 
-    document.querySelectorAll<HTMLElement>('.prose pre').forEach((pre) => {
+    document.querySelectorAll<HTMLElement>('.prose pre:has(code)').forEach((pre) => {
       const b = Object.assign(document.createElement('button'), { type: 'button', className: 'copy', textContent: 'Copiar' });
       b.onclick = async () => {
         try { await navigator.clipboard.writeText(pre.querySelector('code')!.textContent!); b.textContent = 'Copiado'; }

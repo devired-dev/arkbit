@@ -1,0 +1,60 @@
+---
+import '~/lesson/lab.css';
+import './unify.css';
+import { PROGRAMS } from './unify';
+---
+<ark-unify-lab class="lab">
+  <div class="lab-ops" role="group" aria-label="Programa">
+    {PROGRAMS.map((p, i) => <button type="button" data-program={i} aria-pressed={i === 0 ? 'true' : 'false'}>{p.tab}</button>)}
+  </div>
+  <div class="unify-body">
+    <ol class="unify-code" data-code></ol>
+    <div class="unify-side">
+      <p>O que o rustc sabe</p>
+      <dl data-rows></dl>
+    </div>
+  </div>
+  <div class="unify-foot">
+    <div class="unify-nav"><button type="button" data-move="-1">Voltar</button><button type="button" class="primary" data-move="1">Próxima linha</button></div>
+    <div aria-live="polite"><p data-note></p><p class="unify-error" data-error></p></div>
+  </div>
+</ark-unify-lab>
+<script>
+  import { PROGRAMS, run } from './unify';
+  customElements.define('ark-unify-lab', class extends HTMLElement {
+    program = 0;
+    step = 0;
+    connectedCallback() {
+      this.addEventListener('click', (e) => {
+        const b = (e.target as HTMLElement).closest<HTMLButtonElement>('button');
+        if (b?.dataset.program) { this.program = Number(b.dataset.program); this.step = 0; }
+        else if (b?.dataset.move) this.step += Number(b.dataset.move);
+        else return;
+        this.draw();
+      });
+      this.draw();
+    }
+    draw() {
+      const program = PROGRAMS[this.program], before = run(program, this.step - 1), { rows, error } = run(program, this.step);
+      this.querySelectorAll<HTMLElement>('[data-program]').forEach((b) => b.setAttribute('aria-pressed', String(Number(b.dataset.program) === this.program)));
+      this.querySelector('[data-code]')!.replaceChildren(...program.lines.map((l, i) => {
+        const li = document.createElement('li');
+        li.textContent = l.code;
+        li.className = i === this.step ? 'cur' : i > this.step ? 'ahead' : '';
+        return li;
+      }));
+      this.querySelector('[data-rows]')!.replaceChildren(...rows.flatMap((r, i) => {
+        const dt = document.createElement('dt'), dd = document.createElement('dd');
+        dt.textContent = r.name;
+        dd.textContent = r.value;
+        dd.classList.toggle('known', r.known);
+        dd.classList.toggle('changed', before.rows[i]?.value !== r.value);
+        return [dt, dd];
+      }));
+      this.querySelector('[data-note]')!.textContent = program.lines[this.step].note;
+      this.querySelector('[data-error]')!.textContent = error ?? '';
+      this.querySelector<HTMLButtonElement>('[data-move="-1"]')!.disabled = this.step === 0;
+      this.querySelector<HTMLButtonElement>('[data-move="1"]')!.disabled = this.step === program.lines.length - 1;
+    }
+  });
+</script>
