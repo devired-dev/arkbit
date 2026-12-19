@@ -1,0 +1,79 @@
+---
+title: "O que é lixo"
+part: 1
+order: 1
+description: "Um objeto vira lixo quando o programa perde todos os caminhos até ele."
+quiz:
+  question: "Dois objetos apontam um para o outro e nada mais no programa aponta para eles. O que o V8 faz?"
+  options:
+    - text: "Guarda os dois, porque cada um ainda tem uma referência."
+      correct: false
+      why: "Isso aconteceria num coletor que só conta referências. O do V8 parte das raízes, e de nenhuma raiz se chega a esse par."
+    - text: "Libera os dois na próxima coleta que olhar para aquela região."
+      correct: true
+      why: "Sem caminho a partir de uma raiz, o par inteiro é lixo, por mais que um aponte para o outro."
+    - text: "Dá erro de referência circular."
+      correct: false
+      why: "Ciclos são normais em JavaScript. Todo elemento do DOM aponta para o pai, que aponta de volta."
+---
+
+## Você cria, alguém apaga
+
+Toda vez que você escreve `{}`, `[]` ou uma função, o motor reserva um pedaço de memória. Em C, quem pediu tem que devolver, chamando `free`. Em JavaScript essa chamada nem existe. Você para de usar o objeto e segue a vida.
+
+Só que a memória acaba. Alguém precisa descobrir quais objetos não servem mais, e esse alguém é o **coletor de lixo**, o GC (de *garbage collector*). Chamamos de **heap** a região onde os objetos ficam, e é nela que ele trabalha.
+
+O difícil é a palavra "servem". Saber se o programa ainda vai usar um objeto exigiria prever o futuro. O V8 troca essa pergunta por uma que dá para responder: existe algum caminho até ele?
+
+## Seguindo os ponteiros
+
+Todo caminho começa numa **raiz**, um lugar de onde o programa consegue partir direto. Variáveis das funções que estão executando ficam na pilha, e a pilha é raiz. O objeto global também é alcançável assim, e o mesmo vale para os callbacks de promises à espera na fila de microtasks.
+
+<Diagram id="alcance">
+De uma raiz se chega a `usuario` e, por ele, a `endereco`. Os dois de baixo se seguram um no outro, sem ninguém por fora.
+</Diagram>
+
+Se dá para sair de uma raiz, pular de ponteiro em ponteiro e chegar ao objeto, ele está **vivo**. Caso contrário é lixo, porque nenhuma linha do seu programa conseguiria pôr as mãos nele de novo.
+
+No V8, a visita às raízes é uma função só, bem comprida. Três trechos dela:
+
+```cpp v8="heap/heap.cc:4134,4135,4136,0,4203,0,4233" {5,7}
+v->VisitRootPointers(Root::kStrongRootList, nullptr,
+                     roots_table().strong_roots_begin(),
+                     roots_table().strong_roots_end());
+// ...
+IterateStackRoots(&left_trim_visitor);
+// ...
+weak_ptr->IterateMicrotasks(v);
+```
+
+`v` é o visitante: quem chama decide o que fazer com cada raiz encontrada. O trecho do meio percorre a pilha e o último, as microtasks. A lista completa de tipos de raiz está em `ROOT_ID_LIST`, e tem coisa ali que você não imaginaria, como o depurador.
+
+<Sources>
+<Src p="heap/heap.cc#L4132-L4275">Heap::IterateRoots</Src>
+<Src p="objects/visitors.h#L20-L47">ROOT_ID_LIST: os tipos de raiz</Src>
+</Sources>
+
+## E se a gente só contasse?
+
+Há um jeito mais simples à primeira vista. Cada objeto guarda quantas referências existem para ele, e ao chegar em zero é apagado na hora. Algumas linguagens fazem assim, mas o ciclo do diagrama quebra o esquema: `a` e `b` ficam com contagem 1 para sempre.
+
+Dá para ver o V8 lidando com isso no Node:
+
+```js
+function ciclo() {
+  const a = { dados: new Array(1e6).fill(1.5) };
+  const b = { a };
+  a.b = b;
+}
+```
+
+```ir
+antes            3.9 MB
+depois de ciclo  20.2 MB
+depois de gc()   4.1 MB
+```
+
+A função terminou, a pilha dela sumiu, e com ela o único caminho até `a`. O array de um milhão de números foi embora junto, apesar do ciclo.
+
+Para repetir em casa, rode com `node --expose-gc`. A flag cria a função global `gc()`, que força uma coleta.

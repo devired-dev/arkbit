@@ -1,0 +1,96 @@
+---
+title: "A escrita que avisa"
+part: 2
+order: 6
+description: "Cada `a.b = c` pode vir com um aviso ao coletor. É o que permite ignorar a geração velha."
+quiz:
+  question: "Em qual destas escritas a write barrier precisa anotar alguma coisa, com a marcação desligada?"
+  options:
+    - text: "Um objeto novo passa a apontar para um velho."
+      correct: false
+      why: "O Scavenger vai visitar o novo de qualquer jeito se ele estiver vivo, e o velho não sai do lugar."
+    - text: "Um objeto velho recebe o número 42 num campo."
+      correct: false
+      why: "Um inteiro pequeno cabe no próprio campo. Não há ponteiro para anotar."
+    - text: "Um objeto velho passa a apontar para um novo."
+      correct: true
+      why: "Esse é o ponteiro que o Scavenger não acharia sozinho, porque não percorre a geração velha."
+---
+
+## O ponteiro escondido
+
+O Scavenger é rápido porque não visita a geração velha. Mas veja este caso:
+
+```js
+const cache = { ultimo: null };   // existe há horas, é velho
+
+function atende(req) {
+  cache.ultimo = { id: req.id };  // objeto novo
+}
+```
+
+O `{ id }` está vivo, e o único caminho até ele passa por um objeto velho. Seguindo só as raízes e a geração jovem, o coletor não o encontra e entrega a memória dele para outro. O próximo `cache.ultimo.id` leria lixo.
+
+Percorrer todos os velhos à procura desses ponteiros resolveria, ao preço de transformar cada coleta curta numa longa. O V8 prefere anotar no momento em que o ponteiro nasce.
+
+## O que roda junto com o `=`
+
+Depois de cada escrita de ponteiro num objeto, executa um trechinho chamado **write barrier**. Ele faz duas perguntas, e as duas são respondidas pelo cabeçalho da página, aquele que se acha zerando bits do endereço:
+
+<Diagram id="barreira">
+Quase toda escrita sai por um dos dois "não". Só a que liga velho a novo chega ao fim.
+</Diagram>
+
+```cpp v8="heap/heap-write-barrier-inl.h:71,0,74,75,76,0,81,0,83,84,85,86,87" {3,9,13}
+MemoryChunk* host_chunk = MemoryChunk::FromHeapObject(host);
+// ...
+if (!host_chunk->PointersFromHereAreInteresting()) [[likely]] {
+  return;
+}
+// ...
+MemoryChunk* value_chunk = MemoryChunk::FromHeapObject(value);
+// ...
+if (!value_chunk->PointersToHereAreInteresting()) {
+  return;
+}
+
+CombinedWriteBarrierInternalSlow(host, host_chunk, slot, value, value_chunk);
+```
+
+`host` é o objeto que recebe a escrita e `value` é o que está sendo guardado. Se `host` é jovem, sai na primeira pergunta. Se é velho mas `value` também é, sai na segunda.
+
+Números pequenos nem chegam até aqui. Eles ficam gravados no próprio campo, sem ponteiro nenhum, e o compilador pode omitir a barreira quando tem certeza de que o valor é desse tipo.
+
+<Sources>
+<Src p="heap/heap-write-barrier-inl.h#L65-L88">WriteBarrier::CombinedWriteBarrierInternal</Src>
+<Src p="heap/WRITE_BARRIER.md?plain=1#L18-L24">heap/WRITE_BARRIER.md: quando dá para omitir</Src>
+</Sources>
+
+## O caderno de anotações
+
+O caminho lento registra o endereço do campo no **remembered set** da página. Cada página velha tem o seu, e ele guarda um bit para cada posição onde poderia haver um ponteiro. Anotar a mesma posição mil vezes não ocupa mais espaço, porque o bit já estava ligado.
+
+```cpp v8="heap/remembered-set.h:95,96,97,98,99,100,101,102" {7}
+static void Insert(MutablePage* page, size_t slot_offset) {
+  SlotSet* slot_set = page->slot_set<type, access_mode>();
+  if (slot_set == nullptr) {
+    slot_set = page->AllocateSlotSet(type);
+    RegisterPageIfNeeded(page);
+  }
+  RememberedSetOperations::Insert<access_mode>(slot_set, slot_offset);
+}
+```
+
+Na coleta seguinte, esses bits entram como se fossem raízes extras. O Scavenger passa por eles, acha os jovens que só os velhos conhecem e corrige os campos depois da cópia.
+
+<Sources>
+<Src p="heap/heap-write-barrier.cc#L452-L466">WriteBarrier::GenerationalBarrierSlow</Src>
+<Src p="heap/remembered-set.h#L90-L102">RememberedSet::Insert</Src>
+<Src p="heap/slot-set.h#L127-L132">SlotSet: o mapa de bits</Src>
+</Sources>
+
+## Quanto pesa
+
+Para ver o outro lado, um teste pouco gentil: um milhão de objetos velhos, cada um recebendo um objeto novo. O Scavenge seguinte levou 12 ms. Outro, logo depois, com a geração jovem cheia só de lixo, levou 0,3 ms.
+
+Ter muitos ponteiros de velho para novo é raro em programas comuns. Quando aparece, costuma ser um cache grande sendo todo reescrito.

@@ -1,0 +1,97 @@
+---
+title: "Vazamentos"
+part: 4
+order: 13
+description: "Em JavaScript, vazar memória é esquecer uma referência em algum lugar que nunca morre."
+quiz:
+  question: "No --trace-gc, qual sinal sugere um vazamento?"
+  options:
+    - text: "Muitas linhas de Scavenge por segundo."
+      correct: false
+      why: "Mostra que o programa aloca bastante. Se o que sobra fica estável, está tudo bem."
+    - text: "O valor depois da seta nos Mark-Compact sobe sempre, com a carga constante."
+      correct: true
+      why: "Esse número é o que continuou vivo após uma limpeza completa. Subir sem parar significa que algo está sendo guardado."
+    - text: "O número entre parênteses é maior que o de fora."
+      correct: false
+      why: "Ele mostra a memória reservada, que é sempre maior que a usada."
+---
+
+## O coletor está certo
+
+Um objeto que você não vai usar mais e que ainda pode ser alcançado está vivo, pelo critério da primeira lição. O coletor não tem como saber que você esqueceu dele. O suspeito número um é um cache sem limite:
+
+```js
+const cache = new Map();
+
+function atende(req) {
+  const dados = new Array(1000).fill(req.id);
+  cache.set(req, dados);
+}
+```
+
+<Diagram id="vazamento">
+O módulo nunca é descarregado, então `cache` é alcançável para sempre, e tudo que estiver nele também.
+</Diagram>
+
+Três levas de 5 mil pedidos, com `gc()` e medição depois de cada uma. Na segunda coluna, a única mudança foi trocar `Map` por `WeakMap`:
+
+| | `Map` | `WeakMap` |
+|---|---|---|
+| 5 mil pedidos | 44,9 MB | 3,9 MB |
+| 10 mil | 85,5 MB | 4,2 MB |
+| 15 mil | 125,9 MB | 4,2 MB |
+
+Trocar por `WeakMap` funciona quando a chave é o próprio objeto. Se for um id ou uma URL, o cache precisa de um tamanho máximo ou de um prazo.
+
+## Closures
+
+Uma função carrega consigo as variáveis de fora que ela usa. Registrar um callback e nunca remover segura tudo que ele enxerga:
+
+```js
+function abrirTela(i) {
+  const dados = new Array(1e5).fill(i);
+  botoes.push(() => dados.length);
+}
+```
+
+Cem telas abertas deixaram 84,1 MB presos. Calculando `const n = dados.length` do lado de fora e usando só `n` na função, caiu para 4,1 MB, porque o array deixou de ser alcançável. `addEventListener` sem o `remove` correspondente e `setInterval` esquecido são esse mesmo caso, com outra roupa.
+
+## Lendo o `--trace-gc`
+
+```ir
+303 ms: Mark-Compact 161.0 (225.1) -> 147.2 (276.2) MB, 113.66 ms
+        (+ 0.0 ms in 5 steps since start of marking)
+        finalize incremental marking via stack guard
+```
+
+<Terms>
+<Term name="161.0 -> 147.2">Memória usada por objetos, antes e depois.</Term>
+<Term name="(225.1) (276.2)">Memória reservada pelo V8, incluindo buracos e páginas vazias.</Term>
+<Term name="113.66 ms">Duração da pausa.</Term>
+<Term name="5 steps">Passos de marcação que a thread principal deu antes da pausa.</Term>
+<Term name="finalize...">O motivo da coleta. Aqui, a marcação acabou e faltava a pausa final. Nos Scavenges quase sempre é `allocation failure`.</Term>
+</Terms>
+
+Esse formato sai de uma única chamada, que é um bom lugar para tirar dúvida sobre qualquer campo:
+
+```cpp v8="heap/gc-tracer.cc:864,865,866,867,868,869" {4}
+Output(
+    "[%d:%p] "
+    "%8.0f ms: "
+    "%s%s%s %.1f (%.1f) -> %.1f (%.1f) MB, "
+    "pooled: %.1f MB, "
+    "%.2f / %.2f ms%s (average mu = %.3f, current mu = %.3f) %s; %s\n",
+```
+
+Com a carga estável, acompanhe só o valor à direita da seta nas linhas de Mark-Compact. Um serra-dentes que volta sempre ao mesmo ponto é saudável.
+
+<Sources>
+<Src p="heap/gc-tracer.cc#L836-L886">GCTracer::Print</Src>
+</Sources>
+
+## Achando o culpado
+
+Confirmado o vazamento, tire dois snapshots da heap com algum uso no meio e compare. No Chrome isso fica na aba Memory. No Node, `node --inspect` abre o mesmo painel, e `v8.writeHeapSnapshot()` grava o arquivo direto.
+
+Ordene pelo que cresceu e olhe a seção *Retainers* de um dos objetos. Ela mostra o caminho de ponteiros da raiz até ele, e em algum ponto desse caminho está a referência que deveria ter sido solta.

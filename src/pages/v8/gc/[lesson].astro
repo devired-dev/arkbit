@@ -1,0 +1,12 @@
+---
+import { url } from '~/site/url';
+import Lesson from '~/lesson/Lesson.astro';
+import type { Lesson as LessonData } from '~/lesson/track';
+import { GC_PARTS, getGcLessons } from '~/v8/gc/track';
+export async function getStaticPaths() {
+  return (await getGcLessons()).map((lesson) => ({ params: { lesson: lesson.slug }, props: { lesson } }));
+}
+interface Props { lesson: LessonData }
+const { lesson } = Astro.props;
+---
+<Lesson lesson={lesson} area="Coletor de lixo" up={{ label: GC_PARTS[lesson.part - 1].title, href: url('/v8/gc/') }} crumbs={[{ label: 'v8', href: url('/v8/') }, { label: 'gc', href: url('/v8/gc/') }, { label: lesson.title }]} />

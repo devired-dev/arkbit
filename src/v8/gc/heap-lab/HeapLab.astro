@@ -1,0 +1,93 @@
+---
+import '~/lesson/lab.css';
+import { SCENES } from './scenes';
+import symbols from '~/v8/symbols.json';
+import { v8Url } from '~/v8/source.mjs';
+interface Props { scene: string }
+const { scene } = Astro.props;
+const spec = SCENES[scene];
+const src = Object.fromEntries(spec.steps.map((s) => {
+  const path = (symbols as Record<string, string>)[s.where];
+  if (!path) throw new Error(`HeapLab sem link para ${s.where}`);
+  return [s.where, v8Url(path)];
+}));
+---
+<ark-heap class="sim heap" tabindex="0" role="group" aria-label={spec.label} data-scene={scene} data-src={JSON.stringify(src)}>
+  <div class="sim-bar">
+    <button type="button" data-do="prev">Anterior</button>
+    <button type="button" data-do="next" class="primary">Próximo</button>
+    <button type="button" data-do="play">Reproduzir</button>
+    <progress max={spec.steps.length - 1} value="0" aria-label="Progresso"></progress>
+    <span data-count>1 / {spec.steps.length}</span>
+  </div>
+  <p class="sim-text" data-text aria-live="polite"></p>
+  <div class="heap-lanes">
+    {spec.lanes.map((l) => <section><h3>{l}</h3><ul data-lane></ul></section>)}
+    <section class="heap-queue"><h3>{spec.queue}</h3><ul data-queue></ul></section>
+  </div>
+</ark-heap>
+<style is:global>
+  .heap-lanes { border-top: 1px solid var(--line); }
+  .heap-lanes section { padding: 18px 20px; }
+  .heap-lanes section + section { border-top: 1px solid var(--line); }
+  .heap-lanes ul { display: grid; grid-template-columns: repeat(auto-fill, minmax(112px, 1fr)); gap: 8px; margin: 0; padding: 0; list-style: none; min-height: 92px; }
+  .prose .heap-lanes li { margin: 0; padding: 8px 12px; border: 1px solid var(--line-2); border-radius: 2px; background: var(--raise); color: var(--head); font-size: 15px; line-height: 1.5; transition: background .3s, border-color .3s; }
+  .heap-lanes :is(b, span, small) { display: block; white-space: nowrap; }
+  .heap-lanes small { color: var(--muted); font-size: 13px; }
+  .prose .heap-lanes .grey { border-color: var(--blue); background: var(--blue); }
+  .prose .heap-lanes .grey small { color: #e2ebff; }
+  .prose .heap-lanes :is(.black, .fresh) { border-color: var(--ivory); background: var(--ivory); color: var(--ink); }
+  .prose .heap-lanes :is(.black, .fresh) :is(b, span, small) { color: var(--ink); }
+  .prose .heap-lanes :is(.moved, .dead) { border-style: dashed; background: transparent; color: var(--muted); }
+  .heap-lanes .changed { box-shadow: 0 0 0 2px var(--accent); }
+  .prose .heap-lanes .none { border-style: dashed; background: transparent; color: var(--muted); align-self: start; }
+  .heap-queue ul { min-height: 42px; }
+</style>
+<script>
+  import { SCENES, type Cell } from './scenes';
+  const SAY = { grey: 'na fila', black: 'visitado', moved: 'mudou', dead: 'livre', fresh: 'promovido' };
+  customElements.define('ark-heap', class extends HTMLElement {
+    i = 0;
+    timer = 0;
+    src: Record<string, string> = JSON.parse(this.dataset.src!);
+    steps = SCENES[this.dataset.scene!].steps;
+    connectedCallback() {
+      this.addEventListener('click', (e) => {
+        const what = (e.target as HTMLElement).closest<HTMLElement>('[data-do]')?.dataset.do;
+        if (what === 'play') return this.timer ? this.stop() : this.play();
+        if (what) { this.stop(); this.go(what === 'next' ? 1 : -1); }
+      });
+      this.addEventListener('keydown', (e) => {
+        if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') return;
+        e.preventDefault(); this.stop(); this.go(e.key === 'ArrowRight' ? 1 : -1);
+      });
+      this.draw();
+    }
+    disconnectedCallback() { this.stop(); }
+    go(d: number) { this.i = Math.min(this.steps.length - 1, Math.max(0, this.i + d)); this.draw(); }
+    play() {
+      if (this.i === this.steps.length - 1) this.i = -1;
+      this.go(1);
+      this.timer = window.setInterval(() => { this.go(1); if (this.i === this.steps.length - 1) this.stop(); }, 5200);
+      this.querySelector('[data-do=play]')!.textContent = 'Pausar';
+    }
+    stop() { clearInterval(this.timer); this.timer = 0; this.querySelector('[data-do=play]')!.textContent = 'Reproduzir'; }
+    draw() {
+      const s = this.steps[this.i], before = this.steps[this.i - 1], last = this.steps.length - 1;
+      const cell = (c: Cell, was?: Cell[]) => {
+        const p = was?.find((w) => w.n === c.n);
+        const changed = before && (!p || p.s !== c.s || p.k !== c.k);
+        return `<li class="${c.k ?? ''}${changed ? ' changed' : ''}"><b>${c.n}</b><span>${c.s || '&nbsp;'}</span><small>${c.k ? SAY[c.k] : '&nbsp;'}</small></li>`;
+      };
+      this.querySelectorAll('[data-lane]').forEach((ul, k) => {
+        ul.innerHTML = s.lanes[k].map((c) => cell(c, before?.lanes[k])).join('') || '<li class="none">vazia</li>';
+      });
+      this.querySelector('[data-queue]')!.innerHTML = s.queue.map((q) => `<li><b>${q}</b></li>`).join('') || '<li class="none">vazia</li>';
+      this.querySelector('[data-text]')!.innerHTML = `<span class="sim-where"><a href="${this.src[s.where]}" target="_blank" rel="noopener">${s.where}</a></span>${s.text}`;
+      this.querySelector('progress')!.value = this.i;
+      this.querySelector('[data-count]')!.textContent = `${this.i + 1} / ${last + 1}`;
+      this.querySelector<HTMLButtonElement>('[data-do=prev]')!.disabled = this.i === 0;
+      this.querySelector<HTMLButtonElement>('[data-do=next]')!.disabled = this.i === last;
+    }
+  });
+</script>

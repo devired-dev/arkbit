@@ -1,0 +1,119 @@
+---
+title: "Marcar sem parar o programa"
+part: 3
+order: 8
+description: "O JavaScript muda os ponteiros enquanto outras threads tentam segui-los. Alguém tem que avisar."
+quiz:
+  question: "Com a marcação ligada, `a.x = b` executa e `a` já foi visitado. O que a write barrier faz?"
+  options:
+    - text: "Marca `b` e o coloca na fila."
+      correct: true
+      why: "Assim nenhum objeto visitado aponta para um que o coletor desconhece."
+    - text: "Pausa o programa até a marcação terminar."
+      correct: false
+      why: "Evitar essa pausa é a razão de a marcação correr junto com o programa."
+    - text: "Desmarca `a` e recomeça das raízes."
+      correct: false
+      why: "Marcas não são retiradas no meio do ciclo. Basta cuidar do valor novo."
+---
+
+## O problema da travada
+
+Seguir todos os ponteiros de uma heap de 500 MB leva centenas de milissegundos. Num navegador, qualquer coisa acima de 16 ms já custa um quadro de animação. Parar o programa para marcar tudo de uma vez deixou de ser aceitável faz tempo.
+
+O V8 combina duas técnicas. Na marcação **incremental**, a thread principal marca em passos curtos, intercalados com o seu código. Na **concorrente**, outras threads marcam enquanto o JavaScript roda.
+
+<Diagram id="pausas">
+A maior parte da marcação acontece com o programa andando. Sobram uma pausa breve no começo e outra no fim.
+</Diagram>
+
+O passo da thread principal tem teto de tempo. Vindo de uma tarefa agendada, 1 ms; disparado por alocação, 5 ms.
+
+```cpp v8="heap/incremental-marking.cc:56,57,58,59" {2,4}
+static constexpr v8::base::TimeDelta kMaxStepSizeOnTask =
+    v8::base::TimeDelta::FromMilliseconds(1);
+static constexpr v8::base::TimeDelta kMaxStepSizeOnAllocation =
+    v8::base::TimeDelta::FromMilliseconds(5);
+```
+
+## Ligando a marcação
+
+`IncrementalMarking::Start` mostra a ordem das coisas. Ativa a barreira, marca as raízes, chama as threads:
+
+```cpp v8="heap/incremental-marking.cc:227,0,234,0,238" {1,3,5}
+MarkingBarrier::ActivateAll(heap(), is_compacting_);
+  // ...
+  MarkRoots();
+  // ...
+  heap_->concurrent_marking()->TryScheduleJob();
+```
+
+As raízes desse início não incluem a pilha, que muda a cada chamada de função. Ela é examinada só na pausa final, com o programa parado.
+
+<Sources>
+<Src p="heap/incremental-marking.cc#L137-L260">IncrementalMarking::Start</Src>
+<Src p="heap/incremental-marking.cc#L262-L270">IncrementalMarking::MarkRoots: o que fica de fora</Src>
+<Src p="heap/incremental-marking.cc#L647-L797">IncrementalMarking::Step</Src>
+<Src p="heap/concurrent-marking.cc#L297-L424">ConcurrentMarking::Run</Src>
+</Sources>
+
+## A corrida
+
+Volte ao quarto passo do simulador da lição anterior. `A` já tinha sido visitado quando o programa fez isto:
+
+```js
+a.d = b.d;
+b.d = null;
+```
+
+O coletor não volta em `A`, e quando chegar em `B` o campo estará vazio. Resultado: `D` está em uso e ninguém vai marcá-lo. A regra que evita o desastre é nunca deixar um objeto preto apontando para um branco.
+
+Quem faz valer a regra é a mesma write barrier de antes, que agora tem uma segunda tarefa:
+
+```cpp v8="heap/heap-write-barrier.cc:438,439,440,441,442,443,444,445,446,447,448" {3,9}
+if (V8_LIKELY(pointers_from_here_are_interesting &&
+              value_chunk->IsYoungOrSharedChunk())) {
+  CombinedGenerationalAndSharedBarrierSlow(local_heap, host, slot.address(),
+                                           value);
+}
+
+// Marking barrier: mark value & record slots when marking is on.
+if (V8_UNLIKELY(IsMarking(local_heap->heap()->isolate(), host))) {
+  MarkingSlow(local_heap->marking_barrier(), host, HeapObjectSlot(slot),
+              value);
+}
+```
+
+O primeiro `if` é a anotação de velho para novo. O segundo só vale com a marcação ligada, e marca o valor que está sendo guardado. Fora desse período, o V8 desliga a tarefa extra nas flags das páginas, e a escrita volta a ser barata.
+
+<Sources>
+<Src p="heap/heap-write-barrier.cc#L426-L449">WriteBarrier::CombinedWriteBarrierInternalSlow</Src>
+<Src p="heap/marking-barrier-inl.h#L92-L102">MarkingBarrier::MarkValueLocal</Src>
+</Sources>
+
+## O objeto pela metade
+
+Sobra uma corrida mais sutil. Uma thread pode alcançar um objeto que a principal acabou de reservar e ainda nem preencheu. Os campos conteriam qualquer coisa.
+
+Antes de visitar, a thread confere se o endereço está entre as alocações recentes. Se estiver, põe o objeto numa fila de espera, a *on hold*, para ser visto depois num momento seguro:
+
+```cpp v8="heap/concurrent-marking.cc:367,368,369,370,371" {4}
+Address addr = object.address();
+
+if (young_pending_snapshot.Contains(addr)) {
+  local_marking_worklists.PushOnHold(object);
+} else {
+```
+
+## Vendo acontecer
+
+`node --trace-gc --trace-incremental-marking` conta a história inteira. De um programa que guarda milhões de objetos:
+
+```ir
+142 ms  [IncrementalMarking] Start (allocation limit)
+142 ms  [IncrementalMarking] Black allocation started
+142 ms  [IncrementalMarking] Running
+143 ms  marked: 3470KB (mutator: 0KB, concurrent 3470KB)
+```
+
+*Mutator* é como a literatura chama o seu programa, por ser quem muda os ponteiros. Nesse trecho ele não marcou um byte sequer, ficou tudo com as outras threads. A *black allocation* é um atalho: o que nasce na geração velha durante a marcação já conta como vivo até o ciclo seguinte.

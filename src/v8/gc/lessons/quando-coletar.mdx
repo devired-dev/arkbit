@@ -1,0 +1,111 @@
+---
+title: "Quando coletar"
+part: 4
+order: 12
+description: "Coletar demais gasta CPU, coletar de menos gasta memória. O V8 refaz essa conta a cada ciclo."
+quiz:
+  question: "Depois de um Mark-Compact sobram 100 MB vivos. O que define quando vem o próximo?"
+  options:
+    - text: "Um temporizador fixo de alguns segundos."
+      correct: false
+      why: "Tempo sozinho não enche memória. O gatilho principal é o crescimento da heap."
+    - text: "Um novo limite, calculado a partir desses 100 MB e da velocidade com que o programa aloca."
+      correct: true
+      why: "Com mais memória viva e alocação mais rápida, o V8 se permite crescer mais antes de coletar de novo."
+    - text: "O limite de --max-old-space-size."
+      correct: false
+      why: "Esse é o teto. Se o V8 só coletasse ao chegar nele, todo programa usaria o máximo de memória."
+---
+
+## Duas perguntas
+
+<Diagram id="decisao">
+A geração jovem coleta quando enche. A velha, quando passa de um limite que muda a cada ciclo.
+</Diagram>
+
+Para a jovem a resposta é direta: encheu, coleta. Ela começa pequena e dobra se muita gente estiver sobrevivendo. Antes de rodar o Scavenger, o V8 confere se a velha aguenta receber os promovidos, e se não aguentar parte logo para o Mark-Compact:
+
+```cpp v8="heap/heap.cc:574,575,576,577,578,579,0,583,584,585" {1,6}
+if (incremental_marking()->IsMarking()) {
+  *reason = "Incremental marking forced finalization";
+  return GarbageCollector::MARK_COMPACTOR;
+}
+
+if (!CanPromoteYoungAndExpandOldGeneration(0)) {
+  // ...
+  *reason = "scavenge might not succeed";
+  return GarbageCollector::MARK_COMPACTOR;
+}
+```
+
+<Sources>
+<Src p="heap/heap.cc#L558-L592">Heap::SelectGarbageCollector</Src>
+</Sources>
+
+## O limite que se mexe
+
+Para a geração velha, cada Mark-Compact termina calculando o gatilho do próximo. A conta parte do que sobrou vivo e soma uma folga:
+
+```cpp v8="heap/heap-controller.cc:49,50,51,52,53,54,55,56" {3,8}
+const double computed_limit =
+    heap_size_at_last_gc +
+    limit_factor * sqrt(allocation_speed * total_size_of_objects);
+const double min_limit =
+    v8_flags.sqrt_allocation_limits_min_growing_factor * heap_size_at_last_gc;
+const double max_limit =
+    v8_flags.sqrt_allocation_limits_max_growing_factor * heap_size_at_last_gc;
+return std::clamp(computed_limit, min_limit, max_limit);
+```
+
+A folga cresce com a raiz quadrada da velocidade de alocação vezes o tamanho da heap. Um programa que aloca rápido ganha mais espaço, para não passar o tempo todo coletando, e a raiz evita que isso exploda em heaps grandes. O resultado fica sempre entre 1,1 e 4 vezes o que estava vivo. A fórmula vem de um artigo de 2022, citado num comentário logo acima do código.
+
+A marcação precisa terminar antes de a memória acabar, então o V8 a inicia ao chegar nesse limite e deixa o programa crescer um pouco além enquanto as outras threads trabalham.
+
+<Sources>
+<Src p="heap/heap-controller.cc#L35-L57">MemoryController::ComputeSqrtLimit</Src>
+<Src p="flags/flag-definitions.h#L2748-L2768">As flags com os fatores</Src>
+<Src p="heap/heap.cc#L1816-L1856">Heap::StartIncrementalMarkingIfAllocationLimitIsReached</Src>
+</Sources>
+
+## O teto
+
+Acima de tudo isso existe um máximo. Em desktops de 64 bits o padrão é metade da memória física, entre 256 MB e 4 GB:
+
+```cpp v8="heap/heap.cc:364,0,366,367,368" {3}
+static constexpr size_t kRatio = 2;
+// ...
+uint64_t old_generation = physical_memory / kRatio;
+old_generation = std::clamp<uint64_t>(old_generation, kDefaultMinHeapSize,
+                                      kDefaultMaxHeapSize);
+```
+
+Você muda esse teto com `--max-old-space-size`, em megabytes, e descobre o atual por `v8.getHeapStatistics().heap_size_limit`. A conta muda entre versões: o Node 24, numa máquina de 14 GB, respondeu 2240 MB.
+
+## Quando não tem jeito
+
+Com 60 MB de teto e um programa que guarda tudo, os últimos suspiros saem assim:
+
+```ir
+Mark-Compact (reduce) 56.6 (58.2) -> 56.6 (58.2) MB, 13.16 ms
+Mark-Compact (reduce) 58.4 (60.0) -> 58.4 (60.0) MB, 13.96 ms
+Mark-Compact (reduce) 59.1 (60.7) -> 58.4 (60.7) MB, 14.59 ms
+FATAL ERROR: Ineffective mark-compacts near heap limit
+Allocation failed - JavaScript heap out of memory
+```
+
+Coletas seguidas que não recuperam nada. O V8 poderia insistir e manter o programa quase parado, mas prefere encerrar. O critério é quatro coletas consecutivas com a heap acima de 95% do teto e menos de 40% do tempo sobrando para o seu código:
+
+```cpp v8="heap/heap.cc:3190,3191,0,3200,3201" {2,4}
+if (++consecutive_ineffective_mark_compacts_ ==
+    kMaxConsecutiveIneffectiveMarkCompacts) {
+  // ...
+  FatalProcessOutOfMemory("Ineffective mark-compacts near heap limit");
+}
+```
+
+Aumentar o teto só ajuda se o programa precisa mesmo de tanta memória. Se for vazamento, o erro muda de horário.
+
+<Sources>
+<Src p="heap/heap.cc#L3183-L3202">Heap::CheckIneffectiveMarkCompact</Src>
+<Src p="heap/heap.cc#L3171-L3177">Heap::IsIneffectiveMarkCompact: os dois critérios</Src>
+</Sources>

@@ -1,0 +1,67 @@
+---
+import '~/diagrams/graph.css';
+import '~/diagrams/scene.css';
+import { MEMORY } from './scenes';
+const { id } = Astro.props;
+const spec = MEMORY[id];
+const first = spec.frames[0];
+const gap = 2;
+const KIND: Record<string, string> = { '#': 'live', '=': 'alt', 'x': 'dead', '*': 'new', '.': 'free', '~': 'moved', ' ': 'gone', 'a': 'a', 'b': 'b', 'c': 'c' };
+---
+<ark-memory class="scene memory" data-id={id}>
+  <div class="graph-scroll" tabindex="0" role="group" aria-label={`Mapa de memória: ${spec.regions.map((r) => r.name).join(', ')}`}>
+    <svg viewBox={`0 0 962 ${spec.h}`} role="img" aria-label={spec.frames.map((f) => f.note).join(' ')}>
+      {spec.regions.map((r, k) => (
+        <g data-region>
+          <text class="px" x={r.x} y="18">{r.name}</text>
+          {[...first.cells[k]].map((c, i) => (
+            <rect class={KIND[c]} x={r.x + (i % r.cols) * (r.w + gap)} y={r.y + Math.floor(i / r.cols) * (r.h + gap)} width={r.w} height={r.h} style={`--n:${i % r.cols + Math.floor(i / r.cols) * 3}`} />
+          ))}
+        </g>
+      ))}
+      {spec.limit && (
+        <>
+          <g class="mark" data-top style={`transform:translateX(${first.top! * 15 - 1}px)`}><path d="M-6,102h4v-4h4v-8h4v8h4v4h4v4h-20z" transform="translate(-2 0)" /><text class="px" x="-2" y="130" text-anchor="middle">top</text></g>
+          <g class="mark lim" style={`transform:translateX(${spec.limit * 15 - 3}px)`}><path d="M0,26h3v68h-3z" /><text class="px" x="3" y="18" text-anchor="end">limit</text></g>
+        </>
+      )}
+    </svg>
+  </div>
+  <ul class="legend">{spec.legend.map(([c, t]) => <li><i class={KIND[c]} />{t}</li>)}</ul>
+  <div class="scene-bar" role="group" aria-label="Momentos">{spec.frames.map((f, i) => <button type="button" data-frame={i} aria-pressed={i === 0 ? 'true' : 'false'}>{f.tab}</button>)}</div>
+  <div class="scene-notes" aria-live="off">{spec.frames.map((f, i) => <p class="scene-note" data-note={i} hidden={i !== 0}>{f.note}</p>)}</div>
+</ark-memory>
+<style is:global>
+  .memory { --live: #3f7bff; --alt: #2a5bd0; --dead: #5a2138; --new: var(--ivory); --free: #0e1936; --gone: #070c19; }
+  .memory .live { fill: var(--live); background: var(--live); }
+  .memory .alt { fill: var(--alt); background: var(--alt); }
+  .memory .dead { fill: var(--dead); background: var(--dead); }
+  .memory .new { fill: var(--new); background: var(--new); }
+  .memory .free { fill: var(--free); background: var(--free); }
+  .memory .moved { fill: var(--hit); background: var(--hit); }
+  .memory .gone { fill: var(--gone); }
+  .memory .a { fill: #24418f; background: #24418f; }
+  .memory .b { fill: #8fbcff; background: #8fbcff; }
+  .memory .c { fill: var(--ivory); background: var(--ivory); }
+  .memory .mark path { fill: var(--accent); }
+  .memory .lim path { fill: var(--hit); }
+  @media (prefers-reduced-motion: no-preference) {
+    .memory svg rect { transition: fill .1s steps(2) calc(var(--n) * 14ms); }
+    .memory .mark { transition: transform .45s steps(6); }
+  }
+</style>
+<script>
+  import { MEMORY } from './scenes';
+  import { Frames } from '~/diagrams/frames';
+  const KIND: Record<string, string> = { '#': 'live', '=': 'alt', 'x': 'dead', '*': 'new', '.': 'free', '~': 'moved', ' ': 'gone', 'a': 'a', 'b': 'b', 'c': 'c' };
+  customElements.define('ark-memory', class extends Frames {
+    spec = MEMORY[this.dataset.id!];
+    total = this.spec.frames.length;
+    show(i: number) {
+      const f = this.spec.frames[i];
+      this.querySelectorAll('[data-region]').forEach((g, k) => g.querySelectorAll('rect').forEach((r, n) => r.setAttribute('class', KIND[f.cells[k][n]])));
+      const top = this.querySelector<SVGGElement>('[data-top]');
+      if (top) top.style.transform = `translateX(${f.top! * 15 - 1}px)`;
+    }
+  });
+</script>

@@ -20,6 +20,7 @@ import Diagram from '~/diagrams/Diagram.astro';
 import Layers from '~/v8/maglev/Layers.astro';
 import Simulator from '~/v8/maglev/simulator/Simulator.astro';
 import DeoptLab from '~/v8/maglev/deopt-lab/DeoptLab.astro';
+import HeapLab from '~/v8/gc/heap-lab/HeapLab.astro';
 import InlineCode from './InlineCode.astro';
 import CallStack from '~/v8/maglev/CallStack.astro';
 
@@ -28,7 +29,7 @@ const { lesson, area, up, crumbs, neighbors, end = { label: 'Fim do V8, por enqu
 const { prev, next } = neighbors ?? await getNeighbors(lesson.href);
 const { Content, headings } = await render(lesson.entry);
 const toc = [...headings.filter((h) => h.depth === 2), { slug: 'confira', text: 'Pergunta' }];
-const components = { a: Link, code: InlineCode, Where, Note, Src, Sources, Terms, Term, Pair, Side, Diagram, Layers, Simulator, DeoptLab, CallStack };
+const components = { a: Link, code: InlineCode, Where, Note, Src, Sources, Terms, Term, Pair, Side, Diagram, Layers, Simulator, DeoptLab, HeapLab, CallStack };
 ---
 <Base title={`${lesson.title} | ${area} | arkbit`} description={lesson.description.replaceAll('`', '')} crumbs={crumbs}>
   <div class="read" slot="progress" data-read></div>

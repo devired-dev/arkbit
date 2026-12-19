@@ -1,0 +1,92 @@
+---
+title: "Compactar"
+part: 3
+order: 10
+description: "Uma página com um único objeto vivo ocupa os mesmos 256 KB de uma cheia."
+quiz:
+  question: "Por que o V8 compacta só algumas páginas?"
+  options:
+    - text: "Porque a maioria das páginas é protegida contra escrita."
+      correct: false
+      why: "Em geral dá para mover. A questão é quanto custa e quanto se ganha."
+    - text: "Porque mover objetos custa tempo de pausa, e nas páginas cheias quase não há o que ganhar."
+      correct: true
+      why: "A escolha começa pelas mais vazias e para ao atingir um limite de bytes movidos."
+    - text: "Porque objetos da geração velha não podem mudar de endereço."
+      correct: false
+      why: "Podem, desde que todos os ponteiros para eles sejam corrigidos."
+---
+
+## Memória reservada, memória usada
+
+Dois milhões de objetos criados, e depois jogados fora 19 de cada 20. Entre as medições, uma chamada a `gc()`:
+
+```ir
+todos vivos        66.9 MB em uso, 67.0 MB reservados
+1 em 20, coleta 1   6.1 MB em uso, 67.0 MB reservados
+1 em 20, coleta 2   6.1 MB em uso,  7.0 MB reservados
+```
+
+Na segunda linha o lixo já se foi e mesmo assim o processo segura 67 MB. Os sobreviventes estão espalhados, uns poucos em cada página, e uma página só pode ser devolvida ao sistema se estiver vazia. O nome disso é **fragmentação**.
+
+Para resolver é preciso mexer os móveis: levar os vivos das páginas mais vazias para outras e liberar as que sobrarem.
+
+<Diagram id="compactar">
+Mudam as páginas com pouca gente. A que já está cheia fica como está.
+</Diagram>
+
+## Quem entra na mudança
+
+As candidatas são escolhidas antes da marcação. Entra na conta quem tem espaço livre acima de um limite, calculado a partir da velocidade que o V8 mediu em compactações anteriores (70% enquanto não há medida):
+
+```cpp v8="heap/mark-compact.cc:705,706,707" {1}
+if (area_size - p->allocated_bytes() >= free_bytes_threshold) {
+  pages.push_back(std::make_pair(p->allocated_bytes(), p));
+}
+```
+
+Depois ordena da mais vazia para a mais cheia e vai aceitando até esgotar a cota de bytes a mover. Se a conta final mostrar que nenhuma página seria liberada, desiste de tudo.
+
+Agora dá para explicar a tabela. Na coleta 1 as candidatas foram escolhidas *antes* de o V8 descobrir quem tinha morrido, e todas pareciam cheias. Na coleta 2 os números já refletiam a realidade. O `--trace-fragmentation` confirma:
+
+```ir
+coleta 1   space=old_space pages=0
+coleta 2   space=old_space pages=245
+```
+
+<Sources>
+<Src p="heap/mark-compact.cc#L649-L797">MarkCompactCollector::CollectEvacuationCandidates</Src>
+<Src p="heap/mark-compact.cc#L596-L647">MarkCompactCollector::ComputeEvacuationHeuristics</Src>
+</Sources>
+
+## Mudar e avisar todo mundo
+
+A mudança você já conhece. Copia o objeto, deixa o bilhete no endereço antigo:
+
+```cpp v8="heap/mark-compact.cc:1598,0,1605" {1,3}
+Heap::CopyBlock(dst_addr, src_addr, object_size);
+// ...
+src->set_map_word_forwarded(dst, kRelaxedStore);
+```
+
+Falta corrigir quem apontava para lá. Percorrer a heap toda atrás desses ponteiros seria lento, então eles foram anotados durante a marcação: ao visitar um campo que aponta para uma página candidata, o marcador registrou a posição num remembered set só para isso, o `OLD_TO_OLD`. Agora é ler as anotações e seguir os bilhetes.
+
+```cpp v8="heap/mark-compact.cc:5011,5012,5013,5014,5015,5016" {3,6}
+{
+  TRACE_GC(heap_->tracer(), GCTracer::Scope::MC_EVACUATE_COPY);
+  EvacuatePagesInParallel();
+}
+
+UpdatePointersAfterEvacuation();
+```
+
+Os jovens entram na mesma leva. Todo objeto da geração jovem que sobrevive a um Mark-Compact sai dele promovido.
+
+Essa parte exige o programa parado, já que nenhum JavaScript pode rodar com metade dos ponteiros no endereço errado. Várias threads dividem o trabalho para a pausa durar menos.
+
+<Sources>
+<Src p="heap/mark-compact.cc#L5003-L5035">MarkCompactCollector::Evacuate</Src>
+<Src p="heap/mark-compact.cc#L1583-L1636">EvacuateVisitorBase::RawMigrateObject</Src>
+<Src p="heap/mark-compact.cc#L4078-L4125">UpdateSlot: seguir o bilhete</Src>
+<Src p="heap/mutable-page.h#L30-L40">RememberedSetType</Src>
+</Sources>

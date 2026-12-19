@@ -1,0 +1,99 @@
+---
+title: "Marcar os vivos"
+part: 3
+order: 7
+description: "Um bit por posição, uma fila e a mesma caminhada pelos ponteiros, agora na heap inteira."
+quiz:
+  question: "A fila de marcação esvaziou. O que se sabe sobre os objetos com o bit desligado?"
+  options:
+    - text: "Ainda vão ser visitados na próxima rodada."
+      correct: false
+      why: "Quem entra na fila é quem foi descoberto. Com ela vazia, não há mais nada a descobrir."
+    - text: "São lixo: nenhum caminho saindo das raízes chega neles."
+      correct: true
+      why: "Todo objeto alcançável teria sido marcado por quem aponta para ele."
+    - text: "São objetos da geração velha."
+      correct: false
+      why: "O bit não tem relação com a idade. Ele só diz se alguém chegou até o objeto."
+---
+
+## Sem espaço para copiar tudo
+
+Uma hora a geração velha também precisa de limpeza. Copiar todos os vivos para outro canto, como faz o Scavenger, exigiria o dobro da memória e moveria centenas de megabytes de objetos que provavelmente continuam em uso. O **Mark-Compact** trabalha em etapas:
+
+```cpp v8="heap/mark-compact.cc:532,0,539,0,551,552" {1,5,6}
+MarkLiveObjects();
+// ...
+ClearNonLiveReferences();
+// ...
+Sweep();
+Evacuate();
+```
+
+Primeiro descobre quem está vivo, sem mover ninguém. Depois limpa as referências fracas, recolhe os espaços vazios e por fim arruma as páginas que valerem o esforço. Esta lição fica na primeira linha.
+
+## Um bit por posição
+
+Cada página tem um mapa de bits com um bit para cada posição em que um objeto pode começar. Marcar é ligar o bit correspondente:
+
+```cpp v8="heap/marking.h:64,65,66,67,68,69" {3,5}
+inline bool MarkBit::Set<AccessMode::NON_ATOMIC>() {
+  CellType old_value = *cell_;
+  if ((old_value & mask_) == mask_) return false;
+  *cell_ = old_value | mask_;
+  return true;
+}
+```
+
+Preste atenção no retorno. A função responde `true` só para quem ligou o bit. É o que garante que cada objeto entre na fila uma única vez, mesmo que mil outros apontem para ele:
+
+```cpp v8="heap/marking-inl.h:353,354,355,356,357,358,359" {1,3}
+if (marking_state->TryMark(object)) {
+  if (V8_LIKELY(target_worklist == WorklistTarget::kRegular)) {
+    marking_worklist->Push(object);
+  }
+  return true;
+}
+return false;
+```
+
+<Sources>
+<Src p="heap/marking.h#L63-L90">MarkBit::Set, Get e Clear</Src>
+<Src p="heap/marking-inl.h#L347-L360">MarkingHelper::TryMarkAndPush</Src>
+</Sources>
+
+## Três cores
+
+Quem estuda coletores costuma falar em cores, e o código do V8 usa esse vocabulário nos comentários. Elas descrevem em que ponto cada objeto está:
+
+<Diagram id="cores">
+Um objeto só anda para a direita durante a marcação.
+</Diagram>
+
+Não há um campo "cor" guardado em lugar algum. Branco é o bit desligado. Cinza e preto têm o bit ligado, e o que distingue os dois é ainda estar ou não na fila, a **worklist**.
+
+## O laço
+
+Tire um da fila, visite os campos dele, repita:
+
+```cpp v8="heap/mark-compact.cc:2260,2261,0,2285,0,2292,0,2303" {1,6}
+while (local_marking_worklists_->Pop(&object) ||
+       local_marking_worklists_->PopOnHold(&object)) {
+  // ...
+  Tagged<Map> map = object->map();
+  // ...
+  const auto visited_size = marking_visitor_->Visit(map, object);
+  // ...
+  objects_processed++;
+```
+
+`Visit` precisa do map porque é ele quem diz quais posições do objeto são ponteiros e quais são dados. Para cada ponteiro encontrado roda o `TryMarkAndPush` ali de cima, e a fila cresce um pouco antes de diminuir.
+
+Avance pelo exemplo. No quarto passo o JavaScript faz uma travessura, que é o assunto da próxima lição:
+
+<HeapLab scene="marcar" />
+
+<Sources>
+<Src p="heap/mark-compact.cc#L2244-L2317">MarkCompactCollector::ProcessMarkingWorklist</Src>
+<Src p="heap/mark-compact.cc#L2507-L2591">MarkCompactCollector::MarkLiveObjects</Src>
+</Sources>

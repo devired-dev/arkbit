@@ -1,0 +1,75 @@
+---
+title: "Alocar é somar"
+part: 1
+order: 3
+description: "Reservar espaço para um objeto novo custa uma comparação e uma soma."
+quiz:
+  question: "O que acontece quando o objeto novo não cabe no bloco atual?"
+  options:
+    - text: "O programa lança um erro de memória."
+      correct: false
+      why: "Isso só ocorre bem mais tarde, se nem uma coleta completa abrir espaço."
+    - text: "O V8 segue pelo caminho lento: arranja outro bloco ou chama o coletor."
+      correct: true
+      why: "AllocateRawSlow cuida disso. É aí que a maioria das coletas começa."
+    - text: "O objeto é dividido entre dois blocos."
+      correct: false
+      why: "Um objeto ocupa sempre bytes contíguos. O resto do bloco antigo é que fica sem uso."
+---
+
+## Um ponteiro que anda
+
+Imagine um caderno em que você só escreve na primeira linha livre. Não há o que procurar: basta saber onde parou. O V8 aloca assim. Ele mantém uma faixa contínua de memória livre, o **LAB** (*linear allocation buffer*), e dois endereços:
+
+<Terms>
+<Term name="top">Onde termina o que já foi usado.</Term>
+<Term name="limit">Onde a faixa acaba.</Term>
+</Terms>
+
+<Diagram id="lab">
+O objeto novo fica entre o `top` de antes e o de depois. O resto da faixa continua livre.
+</Diagram>
+
+Criar um objeto de 40 bytes significa conferir se `top + 40` passa de `limit` e, se não passar, avançar `top`. O endereço antigo de `top` é o endereço do objeto.
+
+```cpp v8="heap/main-allocator-inl.h:44,45,46,47,48,0,52" {1,5}
+if (!allocation_info().CanIncrementTop(size_in_bytes.value())) {
+  return AllocationResult::Failure();
+}
+Tagged<HeapObject> obj = HeapObject::FromAddress(
+    allocation_info().IncrementTop(size_in_bytes.value()));
+// ...
+return AllocationResult::FromObject(obj);
+```
+
+As duas funções que ele chama são do tamanho que você imagina:
+
+<Sources>
+<Src p="heap/linear-allocation-area.h#L36-L40">LinearAllocationArea::CanIncrementTop</Src>
+<Src p="heap/linear-allocation-area.h#L41-L46">LinearAllocationArea::IncrementTop</Src>
+<Src p="heap/main-allocator-inl.h#L41-L53">MainAllocator::AllocateFastUnaligned</Src>
+</Sources>
+
+Código otimizado nem chega a chamar essa função. O Maglev escreve a comparação e a soma direto no código de máquina, e se a função cria três objetos em sequência ele ainda pode juntar as três reservas numa soma maior.
+
+## Quando não cabe
+
+```cpp v8="heap/main-allocator-inl.h:35,36,37,38" {2}
+if (result.IsFailure()) [[unlikely]] {
+  return AllocateRawSlow(size_in_bytes, alignment, origin);
+}
+return result;
+```
+
+Uma hora o bloco acaba e `AllocateRawSlow` assume. Primeiro ele tenta outro pedaço de memória: mais uma página na geração jovem ou um buraco deixado por objetos mortos na velha. Se não encontra, desiste, e quem pediu a memória roda o coletor antes de tentar de novo.
+
+Repare que ninguém marcou hora para a coleta. Ela acontece porque *alguém tentou criar um objeto*. Aquela mensagem `allocation failure` que o `--trace-gc` imprime em quase toda linha vem daqui, e apesar do nome é o funcionamento normal.
+
+<Sources>
+<Src p="heap/main-allocator-inl.h#L18-L39">MainAllocator::AllocateRaw</Src>
+<Src p="heap/main-allocator.cc#L190-L212">MainAllocator::AllocateRawSlow</Src>
+</Sources>
+
+## O preço vem depois
+
+Criar três milhões de objetos pequenos num laço, descartando quase todos, levou por volta de 30 milissegundos no Node, já contadas as coletas. Com a alocação tão barata, o custo de um objeto depende do que acontece com ele mais tarde. Se morrer logo, sai de graça. Se sobreviver, vai ser copiado, marcado e vigiado, e é disso que trata o resto da trilha.

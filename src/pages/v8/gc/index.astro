@@ -1,0 +1,28 @@
+---
+import { url } from '~/site/url';
+import Base from '~/site/Base.astro';
+import { V8_COMMIT } from '~/v8/source.mjs';
+import { GC_PARTS, getGcLessons } from '~/v8/gc/track';
+import { inline } from '~/lesson/inline';
+const lessons = await getGcLessons();
+---
+<Base title="Coletor de lixo por dentro | arkbit" description="Trilha sobre o coletor de lixo do V8: alocação, Scavenger, marcação, compactação e vazamentos, com o código real." crumbs={[{ label: 'v8', href: url('/v8/') }, { label: 'gc' }]}>
+  <main id="conteudo" class="overview">
+    <header class="overview-head">
+      <h1>Coletor de lixo por dentro</h1>
+      <p>Você cria objetos o dia inteiro e nunca apaga nenhum. Aqui a gente acompanha quem apaga, do primeiro byte alocado até a página devolvida ao sistema, lendo o C++ do V8 no caminho.</p>
+      <p><a class="button" href={lessons[0].href} data-continue>Começar a trilha</a></p>
+      <p class="fine"><span data-done-count={lessons.length}>{lessons.length} lições</span>, cerca de {Math.round(lessons.reduce((s, l) => s + l.minutes, 0) / 5) * 5} minutos de leitura. Código do V8 no commit <a href={`https://github.com/v8/v8/commit/${V8_COMMIT}`} target="_blank" rel="noopener">{V8_COMMIT.slice(0, 12)}</a>.</p>
+    </header>
+    <div class="part-grid">{GC_PARTS.map((part, i) => (
+      <section class="part">
+        <div><h2>{part.title}</h2><p>{part.text}</p></div>
+        <ol>
+          {lessons.filter((l) => l.part === i + 1).map((l) => (
+            <li data-lesson={l.slug}><a href={l.href}><strong>{l.title}<span class="sr done-label" hidden> (concluída)</span></strong><span set:html={inline(l.description)} /><small>{l.minutes} min</small></a></li>
+          ))}
+        </ol>
+      </section>
+    ))}</div>
+  </main>
+</Base>

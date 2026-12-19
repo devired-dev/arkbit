@@ -1,0 +1,83 @@
+---
+title: "Varrer e reaproveitar"
+part: 3
+order: 9
+description: "Entre um objeto vivo e o próximo há um buraco. O V8 guarda os buracos por tamanho."
+quiz:
+  question: "O que o sweeper faz com a memória de um objeto morto?"
+  options:
+    - text: "Devolve ao sistema operacional na hora."
+      correct: false
+      why: "Só páginas inteiras podem ser devolvidas. Um buraco no meio de uma página fica com o V8."
+    - text: "Registra como espaço livre numa lista, para futuras alocações."
+      correct: true
+      why: "O próximo objeto que precisar de espaço na geração velha pode cair ali."
+    - text: "Puxa os objetos seguintes para tampar o buraco."
+      correct: false
+      why: "Mover objetos é trabalho da compactação, e só acontece em algumas páginas."
+---
+
+## Ler os espaços vazios
+
+Terminada a marcação, os vivos têm o bit ligado. Tudo que estiver entre um vivo e o próximo está livre. O **sweeper** percorre a página com essa ideia e não precisa examinar objetos mortos um a um:
+
+```cpp v8="heap/sweeper.cc:621,0,624,0,629,630,631,632,633,0,637,638,639" {7,13}
+Address free_start = p->area_start();
+  // ...
+  for (auto [object, size] : live_objects) {
+    // ...
+    Address free_end = object.address();
+    if (free_end != free_start) {
+      FreeAndProcessFreedMemory(free_start, free_end, p, space,
+                                free_space_treatment_mode,
+                                should_reduce_memory);
+      // ...
+    }
+    live_bytes += size.value();
+    free_start = free_end + size.value();
+```
+
+`free_start` é onde terminou o último vivo. Ao achar o próximo, o que houver no meio é entregue como um buraco só, mesmo que ali coubessem vinte objetos mortos.
+
+<Sources>
+<Src p="heap/sweeper.cc#L577-L676">Sweeper::RawSweep</Src>
+</Sources>
+
+## Uma lista para cada tamanho
+
+Os buracos vão para as **free lists**, separadas por faixa de tamanho. Quem precisa de 100 bytes não quer vasculhar buracos de 24.
+
+<Diagram id="buracos">
+Uma página depois da varredura. Os buracos parecidos ficam na mesma lista.
+</Diagram>
+
+```cpp v8="heap/free-list.h:271,272,273" {2}
+static constexpr unsigned int categories_min[kNumberOfCategories] = {
+    24,  32,  48,  64,  80,  96,   112,  128,  144,  160,   176,   192,
+    208, 224, 240, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536};
+```
+
+São 24 faixas. As primeiras andam de 16 em 16 bytes, porque objeto pequeno é o que mais tem; depois de 256, cada uma tem o dobro da anterior. Buracos menores que o mínimo contam como desperdício até que algum vizinho morra.
+
+Quando a geração velha precisa de espaço, um buraco sai da lista e vira o próximo LAB, com `top` no começo e `limit` no fim. A alocação segue somando, só que numa faixa emprestada.
+
+<Sources>
+<Src p="heap/free-list.h#L261-L285">As faixas de tamanho</Src>
+<Src p="heap/free-list.cc#L187-L217">FreeList::Free</Src>
+<Src p="heap/free-list.cc#L233-L307">FreeList::Allocate</Src>
+</Sources>
+
+## Sem pressa
+
+Na pausa do Mark-Compact, a geração velha não é varrida de fato. `Sweep` só separa as páginas e deixa que outras threads cuidem delas depois, com o programa já rodando.
+
+```cpp v8="heap/mark-compact.cc:5964" {1}
+StartSweepSpace(heap_->old_space());
+```
+
+Se a thread principal precisar de espaço antes de a varredura acabar, ela mesma varre algumas páginas até achar um buraco que sirva. É por isso que o `--trace-gc` às vezes mostra uma coleta seguinte com a observação `(during sweeping)`.
+
+<Sources>
+<Src p="heap/mark-compact.cc#L5933-L6000">MarkCompactCollector::Sweep</Src>
+<Src p="heap/main-allocator.cc#L660-L692">PagedSpaceAllocatorPolicy::ContributeToSweeping</Src>
+</Sources>

@@ -1,15 +1,22 @@
 ---
 import Graph from './Graph.astro';
 import Legend from './Legend.astro';
+import Timeline from './Timeline.astro';
 import { V8_DIAGRAMS } from '~/v8/diagrams';
 import { MAGLEV_DIAGRAMS } from '~/v8/maglev/diagrams';
-const DIAGRAMS = { ...V8_DIAGRAMS, ...MAGLEV_DIAGRAMS };
+import { GC_DIAGRAMS } from '~/v8/gc/diagrams';
+import AddressBits from '~/v8/gc/AddressBits.astro';
+import Memory from '~/v8/gc/memory/Memory.astro';
+import { MEMORY } from '~/v8/gc/memory/scenes';
+const DIAGRAMS = { ...V8_DIAGRAMS, ...MAGLEV_DIAGRAMS, ...GC_DIAGRAMS };
 const { id } = Astro.props;
 const spec = DIAGRAMS[id];
-if (!spec) throw new Error(`Diagrama desconhecido: ${id}`);
+if (!spec && !(id in MEMORY) && id !== 'endereco') throw new Error(`Diagrama desconhecido: ${id}`);
 ---
 <figure class="diagram" data-reveal>
-  <Graph id={id} spec={spec} label={`Diagrama: ${spec.nodes.map((n) => n.t).join(', ')}`} />
+  {id in MEMORY && <Memory id={id} />}
+  {id === 'endereco' && <AddressBits />}
+  {spec && ('tracks' in spec ? <Timeline id={id} spec={spec} /> : <Graph id={id} spec={spec} label={`Diagrama: ${spec.nodes.map((n) => n.t).join(', ')}`} />)}
   {id === 'acessos' && <Legend />}
   <figcaption><slot /></figcaption>
 </figure>

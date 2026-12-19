@@ -1,0 +1,77 @@
+---
+title: "Duas gerações"
+part: 2
+order: 4
+description: "A maioria dos objetos dura menos que a função que os criou. O V8 separa os novos dos velhos por causa disso."
+quiz:
+  question: "Por que separar a heap em geração jovem e geração velha?"
+  options:
+    - text: "Para coletar com frequência só a parte onde quase tudo já morreu."
+      correct: true
+      why: "Uma região pequena e cheia de mortos devolve muito espaço por pouco trabalho."
+    - text: "Para que objetos antigos sejam lidos mais depressa."
+      correct: false
+      why: "Ler um campo custa a mesma coisa nas duas. A diferença está em como cada uma é limpa."
+    - text: "Para guardar números numa e textos na outra."
+      correct: false
+      why: "O critério é a idade. Qualquer tipo de objeto pode estar em qualquer uma das duas."
+---
+
+## Vidas curtas
+
+Olhe para uma função comum:
+
+```js
+function total(pedidos) {
+  return pedidos
+    .filter((p) => p.pago)
+    .map((p) => p.valor)
+    .reduce((a, b) => a + b, 0);
+}
+```
+
+Ela cria três funções e dois arrays, e quando termina nada disso interessa a ninguém. Programas são cheios dessas sobras. A observação de que a maior parte dos objetos morre jovem é tão antiga e tão confiável que ganhou nome, *hipótese geracional*, e quase todo coletor moderno é construído sobre ela.
+
+A consequência é que olhar a heap inteira a cada coleta desperdiça esforço. Compensa mais ter uma área pequena para recém-nascidos, limpá-la a toda hora e mexer raramente no resto.
+
+## Dois coletores
+
+<Pair>
+<Side title="Scavenger">Só a geração jovem. Roda muitas vezes por segundo se for preciso e costuma levar menos de um milissegundo.</Side>
+<Side title="Mark-Compact">A heap toda, jovem e velha. Dá bem mais trabalho, e por isso boa parte dele é feita em paralelo com o seu programa.</Side>
+</Pair>
+
+Por padrão, cada metade da geração jovem vai até 32 MB nessa versão do V8 para desktop (era metade disso na que vem com o Node 24). A geração velha pode chegar a alguns gigabytes.
+
+```cpp v8="heap/heap.cc:4399,4400" {1}
+static constexpr size_t kScavengerDefaultMaxCapacity = 32 * MB;
+size_t max_semi_space_size = kScavengerDefaultMaxCapacity;
+```
+
+<Sources>
+<Src p="heap/heap.cc#L4392-L4410">Heap::DefaultMaxSemiSpaceSize</Src>
+<Src p="heap/heap.cc#L558-L592">Heap::SelectGarbageCollector: qual dos dois vai rodar</Src>
+</Sources>
+
+## Como se envelhece
+
+A idade aqui não se mede em segundos, e sim em coletas sobrevividas.
+
+<Diagram id="scavenger">
+Na primeira coleta o objeto vivo muda de metade. Se continuar vivo na segunda, é promovido para a geração velha.
+</Diagram>
+
+A segunda chance tem motivo. No instante em que a coleta começa, alguns objetos acabaram de nascer e só estão vivos porque a função que os criou ainda não terminou. Promover todo mundo de primeira encheria a geração velha de coisas que morreriam no milissegundo seguinte, e tirar lixo de lá custa caro.
+
+Em vez de guardar a idade em cada objeto, o V8 guarda um endereço só, a **age mark**. Ao fim de uma coleta ele anota até onde foram os sobreviventes; na próxima, quem estiver antes dessa marca já passou por uma.
+
+```cpp v8="heap/new-spaces-inl.h:92,93,94" {2}
+bool NewSpace::ShouldBePromoted(Address object) const {
+  return IsAddressBelowAgeMark(object);
+}
+```
+
+<Sources>
+<Src p="heap/new-spaces-inl.h#L66-L94">NewSpace::IsAddressBelowAgeMark e ShouldBePromoted</Src>
+<Src p="heap/new-spaces.cc#L423-L448">NewSpace::SetAgeMarkAndBelowAgeMarkPageFlags</Src>
+</Sources>

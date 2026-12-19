@@ -1,0 +1,58 @@
+---
+import './graph.css';
+import './scene.css';
+import type { TimelineScene } from './timeline';
+import { block } from './pixel';
+interface Props { id: string; spec: TimelineScene }
+const { id, spec } = Astro.props;
+const wide = Math.max(...spec.tracks.map((t) => t.name.length));
+const left = Math.max(120, wide * 11.6 + 26), step = (958 - left) / spec.end, at = (v: number) => left + v * step;
+const head = spec.hold || spec.ticks ? 34 : 8, row = 72, h = head + spec.tracks.length * row;
+const size = Math.min(21, ...spec.tracks.flatMap((t) => t.bars.filter((b) => b.t).map((b) => ((b.to - b.from) * step - 22) / (b.t!.length * 0.6))));
+---
+<div class="scene timeline" style={`--size:${size}px`}>
+  <div class="graph-scroll" tabindex="0" role="group" aria-label={`Linha do tempo: ${spec.tracks.map((t) => t.name).join(', ')}`}>
+    <svg viewBox={`0 0 958 ${h + 12}`} role="img" aria-label={spec.tracks.map((t) => `${t.name}: ${t.bars.map((b) => b.t).filter(Boolean).join(', ')}`).join('. ')}>
+      <defs><pattern id={`${id}-hold`} width="8" height="8" patternUnits="userSpaceOnUse"><path class="grain" d="M0,0h2v2h-2zM4,4h2v2h-2z" /></pattern></defs>
+      {spec.hold && (
+        <g class="hold"><rect x={at(spec.hold.from)} y="26" width={(spec.hold.to - spec.hold.from) * step} height={h - 22} fill={`url(#${id}-hold)`} />
+          <path d={`M${at(spec.hold.from)},34v-12h${(spec.hold.to - spec.hold.from) * step}v12`} /><text x={at(spec.hold.from)} y="13">{spec.hold.t}</text></g>
+      )}
+      {spec.ticks && Array.from({ length: Math.floor(spec.end / spec.ticks) + 1 }, (_, i) => i * spec.ticks!).map((t) => (
+        <g class="tick"><path d={`M${at(t)},22V${h}`} /><text x={at(t)} y="13">{t} ms</text></g>
+      ))}
+      {spec.tracks.map((t, i) => {
+        const y = head + i * row;
+        return (
+          <g>
+            <text class="px name" x="0" y={y + 34}>{t.name}</text>
+            <path class="rail-line" d={`M${left},${y + 28}H958`} />
+            {t.bars.map((b) => (
+              <g class={`node ${b.k ?? ''}`}>
+                <path class="body" d={block(at(b.from), y, (b.to - b.from) * step, 56, b.t ? 4 : 0)} />
+                {b.t && <text class:list={['ttl', size < 17.5 && 'small']} x={at(b.from) + 11} y={y + (b.s ? 25 : 35)}>{b.t}</text>}
+                {b.s && <text class="sub" x={at(b.from) + 11} y={y + 44}>{b.s}</text>}
+              </g>
+            ))}
+          </g>
+        );
+      })}
+      <g class="playhead" style={`--a:${left}px;--b:958px`}><rect y={head - 8} width="4" height={h - head + 10} /><path d={`M-6,${head - 8}h16v-4h-16z`} /></g>
+    </svg>
+  </div>
+</div>
+<style is:global>
+  .timeline .ttl { font: 400 var(--size)/1 var(--display); fill: var(--t); }
+  .timeline .ttl.small { font: 600 clamp(13.5px, var(--size), 16px)/1 var(--sans); letter-spacing: -.02em; }
+  .timeline .sub { font: 450 13px var(--sans); fill: var(--s); }
+  .timeline .name { font-size: 19px; }
+  .timeline .rail-line { stroke: var(--line-2); stroke-width: 2; stroke-dasharray: 2 6; }
+  .timeline .tick path { stroke: var(--line-2); stroke-width: 2; stroke-dasharray: 2 6; }
+  .timeline .grain { fill: #26417f; }
+  .timeline .hold > path { fill: none; stroke: var(--accent); stroke-width: 2; }
+  .timeline .hold text { fill: var(--accent); }
+  .timeline .playhead { fill: var(--ivory); mix-blend-mode: difference; transform: translateX(var(--b)); }
+  @media (prefers-reduced-motion: no-preference) { .timeline .playhead { animation: sweep 9s steps(180) infinite; } }
+  @media (prefers-reduced-motion: reduce) { .timeline .playhead { display: none; } }
+  @keyframes sweep { from { transform: translateX(var(--a)); } to { transform: translateX(var(--b)); } }
+</style>

@@ -17,10 +17,4 @@ export const V8_DIAGRAMS: Record<string, GraphSpec> = {
     {id: 'e', x: 355, y: 150, w: 250, t: 'deserializar', s: 'recria os objetos'},
     {id: 'f', x: 700, y: 150, w: 250, t: 'isolate + context', s: 'pronto para executar', k: 'ok'},
   ], edges: [['a','b',{side:'right'}],['b','c',{side:'right'}],['d','e',{side:'right'}],['e','f',{side:'right'}]], flow: [0,1,2,3]},
-
-  scavenger: {w: 960, h: 100, nodes: [
-    {id: 'a', x: 10,  y: 20, w: 250, t: 'metade em uso', s: 'objeto recém-criado'},
-    {id: 'b', x: 355, y: 20, w: 250, t: 'outra metade', s: 'sobreviveu a uma coleta', k: 'hot'},
-    {id: 'c', x: 700, y: 20, w: 250, t: 'geração velha', s: 'sobreviveu a duas', k: 'ok'},
-  ], edges: [['a','b',{side:'right'}],['b','c',{side:'right'}]], flow: [0,1]},
 };

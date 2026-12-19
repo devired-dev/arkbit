@@ -1,0 +1,95 @@
+---
+title: "Scavenger: copiar e esquecer"
+part: 2
+order: 5
+description: "Ele copia os vivos para outro lugar e nunca chega a olhar para os mortos."
+quiz:
+  question: "A metade jovem tem 16 MB e só 200 KB ainda estão em uso. O que define o tempo do Scavenger?"
+  options:
+    - text: "Os 16 MB, porque ele percorre a região inteira."
+      correct: false
+      why: "Ele anda pelos ponteiros, não pela memória. O que não foi alcançado nunca é lido."
+    - text: "Os 200 KB que continuam vivos."
+      correct: true
+      why: "O trabalho é achar, copiar e corrigir ponteiros dos vivos. Pouca gente viva, coleta curta."
+    - text: "A quantidade de objetos mortos, que precisam ser apagados."
+      correct: false
+      why: "Ninguém apaga nada. A região inteira é declarada livre no final."
+---
+
+## Duas metades
+
+A geração jovem tem duas metades do mesmo tamanho, os **semi-spaces**. Objetos novos só entram em uma; a outra fica vazia, esperando. Quando a primeira enche, o Scavenger troca os papéis das duas e começa a mudança:
+
+```cpp v8="heap/new-spaces.cc:666,667" {1}
+SemiSpace::Swap(&from_space_, &to_space_);
+to_space_.Reset();
+```
+
+A partir daí, a metade cheia é a *origem* e a vazia é o *destino*. O coletor sai das raízes, copia cada objeto vivo que encontra e, ao terminar, considera a origem toda livre. Custa ter sempre metade do espaço parada. Em troca, os sobreviventes ficam encostados uns nos outros no destino, e alocar continua sendo só somar.
+
+## O bilhete na porta
+
+Copiar cria um problema. Se três objetos apontam para `B`, o coletor vai chegar em `B` três vezes, e na segunda ele já mudou de endereço.
+
+A solução é deixar um bilhete no endereço antigo. Todo objeto começa com um ponteiro para o seu map (o "formato" dele). Depois da cópia, essa primeira palavra perde a utilidade, e o V8 escreve ali o endereço novo, chamado de **forwarding address**. Quem chegar depois lê o bilhete e corrige o próprio ponteiro:
+
+```cpp v8="heap/scavenger.cc:2261,0,2265,2266,0,2276" {3,6}
+MapWord first_word = object->map_word(kRelaxedLoad);
+// ...
+if (first_word.IsForwardingAddress()) {
+  Tagged<HeapObject> dest = first_word.ToForwardingAddress(object);
+  // ...
+  UpdateHeapObjectReferenceSlot(p, dest);
+```
+
+Várias threads fazem essa mudança ao mesmo tempo, então duas podem tentar copiar o mesmo objeto. A escrita do bilhete é uma operação atômica, que só uma consegue completar. A outra devolve o espaço que tinha reservado e usa a cópia da vencedora.
+
+```cpp v8="heap/scavenger.cc:1987,1988,0,1990" {1}
+if (!source->relaxed_compare_and_swap_map_word_forwarded(
+        MapWord::FromMap(map), target)) {
+  // ...
+  allocator_.FreeLast(space, target, object_size);
+```
+
+<Sources>
+<Src p="heap/scavenger.cc#L1963-L2016">Scavenger::TryMigrateObject</Src>
+<Src p="heap/scavenger.cc#L2250-L2310">Scavenger::ScavengeObject</Src>
+<Src p="objects/map-word.h#L30-L96">MapWord: map ou bilhete, na mesma palavra</Src>
+</Sources>
+
+## Até a fila acabar
+
+Um objeto recém-copiado ainda guarda ponteiros para endereços velhos. Por isso ele entra numa fila, e o coletor vai tirando um por um, olhando os campos e copiando o que aparecer. Cada cópia pode pôr mais gente na fila. Quando ela esvazia, não sobrou vivo para trás.
+
+```cpp v8="heap/scavenger.cc:2533,2534,2535,0,2544,2545" {3,6}
+while (!ShouldEagerlyProcessPromotedList() &&
+       local_copied_list_.Pop(&entry)) {
+  copied_object_visitor.Visit(entry.map, entry.heap_object, entry.size);
+// ...
+while (local_promoted_list_.Pop(&entry)) {
+  promoted_object_visitor.Visit(entry.map, entry.heap_object, entry.size);
+```
+
+São duas filas porque há dois destinos. Os copiados para a outra metade vão numa, os promovidos para a geração velha vão na outra.
+
+Passe pelos sete passos com calma. `X` e `Y` são o lixo:
+
+<HeapLab scene="scavenge" />
+
+<Sources>
+<Src p="heap/scavenger.cc#L2524-L2554">Scavenger::Process</Src>
+<Src p="heap/scavenger.cc#L2116-L2153">Scavenger::EvacuateObjectDefault: copiar ou promover</Src>
+<Src p="heap/scavenger.cc#L1628-L1906">ScavengerCollector::CollectGarbage</Src>
+</Sources>
+
+## Medindo
+
+Um laço cria 3 milhões de objetos `{ x, y }`. Na primeira rodada ele guarda um a cada 50; na segunda, todos.
+
+```ir
+um a cada 50   Scavenge 11.4 (16.2) -> 7.6 (16.5) MB, 0.24 ms
+todos          Scavenge 34.0 (51.0) -> 34.0 (88.5) MB, 13.90 ms
+```
+
+Na primeira, a coleta recuperou quase 4 MB em um quarto de milissegundo. Na segunda demorou perto de 14 ms e não recuperou nada, já que estava tudo em uso e teve de ser copiado.

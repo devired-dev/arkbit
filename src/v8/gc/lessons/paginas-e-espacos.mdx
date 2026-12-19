@@ -1,0 +1,89 @@
+---
+title: "Páginas e espaços"
+part: 1
+order: 2
+description: "A heap é um monte de blocos de 256 KB, e o endereço de um objeto já diz em qual deles ele está."
+quiz:
+  question: "Dado o endereço de um objeto, como o V8 encontra o cabeçalho da página dele?"
+  options:
+    - text: "Consulta uma tabela com o endereço de todos os objetos."
+      correct: false
+      why: "Essa tabela seria enorme e cada consulta custaria caro."
+    - text: "Lê um campo do objeto que aponta para a página."
+      correct: false
+      why: "Seria uma palavra a mais em cada objeto da heap. O endereço já traz essa informação."
+    - text: "Zera os bits baixos do endereço."
+      correct: true
+      why: "As páginas são alinhadas em 256 KB, então zerar os 18 bits de baixo cai no começo da página."
+---
+
+## Blocos de 256 KB
+
+Pedir memória ao sistema operacional é lento demais para fazer a cada objeto. O V8 pede blocos grandes, chamados de **páginas**, e reparte por conta própria. O tamanho está fixado no código:
+
+```cpp v8="base/build_config.h:80,83" {1}
+constexpr int kPageSizeBits = 18;
+constexpr int kRegularPageSize = 1 << kPageSizeBits;
+```
+
+Um `1` empurrado 18 casas para a esquerda dá 262144, ou 256 KB. A escolha de uma potência de dois não é estética. Como toda página também *começa* num múltiplo desse tamanho, os 18 bits de baixo de um endereço dizem a posição dentro da página, e os de cima dizem qual é a página.
+
+<Diagram id="endereco">
+Um endereço se parte em dois. O começo da página sai de uma conta só.
+</Diagram>
+
+```cpp v8="heap/memory-chunk.h:115,0,121,0,125" {3}
+static constexpr Address BaseAddress(Address a) {
+  // ...
+  return a & ~kAlignmentMask;
+  // ...
+}
+```
+
+Guarde esse truque. No começo da página fica um cabeçalho com informações que valem para todos os objetos dela, por exemplo se ela pertence à geração jovem. Com uma operação de bits, qualquer trecho do V8 sai de um objeto e chega a esse cabeçalho, e o coletor faz isso o tempo todo.
+
+<Sources>
+<Src p="base/build_config.h#L80-L83">kPageSizeBits e kRegularPageSize</Src>
+<Src p="heap/memory-chunk.h#L115-L146">MemoryChunk::BaseAddress e FromAddress</Src>
+</Sources>
+
+## Cada coisa no seu espaço
+
+Páginas com o mesmo propósito formam um **espaço**. A separação existe porque os objetos têm vidas diferentes, e vale a pena cuidar de cada grupo de um jeito.
+
+<Terms>
+<Term name="NEW_SPACE">A geração jovem. Quase todo objeto nasce aqui.</Term>
+<Term name="OLD_SPACE">A geração velha, para quem sobreviveu a algumas coletas.</Term>
+<Term name="CODE_SPACE">O código de máquina que Sparkplug, Maglev e TurboFan produzem.</Term>
+<Term name="TRUSTED_SPACE">Dados internos que o V8 protege de corrupção, como o bytecode.</Term>
+<Term name="LO_SPACE">Objetos grandes, cada um numa página só dele.</Term>
+</Terms>
+
+O limite para ser "grande" é meia página, cerca de 128 KB. Esses objetos não são copiados durante a coleta. Se um deles precisa mudar de geração, troca-se a etiqueta da página e o conteúdo fica parado onde estava.
+
+<Sources>
+<Src p="common/globals.h#L1541-L1567">enum AllocationSpace: todos os espaços</Src>
+<Src p="common/globals.h#L808">kMaxRegularHeapObjectSize</Src>
+</Sources>
+
+## Olhando a sua heap
+
+O Node deixa espiar essa divisão:
+
+```js
+const v8 = require('node:v8');
+for (const s of v8.getHeapSpaceStatistics())
+  console.log(s.space_name, s.space_used_size, s.space_size);
+```
+
+Num processo que acabou de abrir, sem código nenhum seu, apareceu isto:
+
+```ir
+new_space                356 KB de  1024 KB
+old_space               2847 KB de  3240 KB
+code_space                19 KB de   256 KB
+trusted_space            955 KB de  1404 KB
+large_object_space       256 KB de   260 KB
+```
+
+O `code_space` tem exatamente uma página, quase vazia. Já o `old_space` começa com quase 3 MB porque a biblioteca padrão e os módulos do próprio Node moram lá.

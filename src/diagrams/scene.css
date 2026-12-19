@@ -1,0 +1,15 @@
+.scene { display: block; }
+.scene svg { display: block; width: 100%; min-width: 720px; height: auto; overflow: visible; }
+.scene text { font: 450 14px var(--sans); fill: var(--muted); font-variant-ligatures: none; }
+.scene .px { font: 400 21px/1 var(--display); fill: var(--head); }
+.scene :is(rect, path) { shape-rendering: crispEdges; }
+.scene-bar { display: flex; flex-wrap: wrap; align-items: stretch; gap: 0; margin-top: 8px; border: 1px solid var(--line-2); width: fit-content; max-width: 100%; }
+.scene-bar button { padding: 8px 16px; border: 0; background: none; color: var(--muted); font-size: 15px; line-height: 1.5; text-align: left; transition: background .15s, color .15s; }
+.scene-bar button + button { border-left: 1px solid var(--line-2); }
+.scene-bar button:hover { color: var(--head); background: var(--raise); }
+.scene-bar button[aria-pressed='true'] { background: var(--blue); color: #fff; }
+.scene-note { min-height: 3.2em; margin-top: 14px; max-width: 68ch; color: var(--text); font-size: 17px; line-height: 1.6; }
+.scene .legend { margin-top: 12px; }
+.scene .legend i { display: inline-block; width: 12px; height: 12px; margin-right: 9px; }
+.scene .legend li::before { display: none; }
+@media (max-width: 640px) { .scene-bar { width: 100%; flex-direction: column; } .scene-bar button + button { border-left: 0; border-top: 1px solid var(--line-2); } .scene-note { min-height: 6.4em; } }

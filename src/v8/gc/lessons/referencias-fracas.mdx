@@ -1,0 +1,109 @@
+---
+title: "Referências fracas"
+part: 4
+order: 11
+description: "`WeakMap`, `WeakRef` e `FinalizationRegistry` apontam para um objeto sem mantê-lo vivo."
+quiz:
+  question: "Num `WeakMap`, o valor aponta de volta para a própria chave. Ninguém mais aponta para a chave. O que acontece?"
+  options:
+    - text: "Os dois ficam presos, porque o valor segura a chave."
+      correct: false
+      why: "O valor só conta como vivo se a chave for alcançada por outro caminho. Aqui ela não é."
+    - text: "A entrada é removida e os dois são coletados."
+      correct: true
+      why: "Sem a chave, o valor nunca é marcado, e então o ponteiro dele para a chave não ajuda ninguém."
+    - text: "O WeakMap lança um erro por causa do ciclo."
+      correct: false
+      why: "O ciclo é permitido. O coletor tem um tratamento próprio para esse caso."
+---
+
+## Apontar sem segurar
+
+Todos os ponteiros até aqui foram fortes: se um vivo aponta para você, você está vivo. Um ponteiro **fraco** é anotado e deixado de lado durante a marcação. Só no final o V8 volta para ver se o alvo foi alcançado por outro caminho.
+
+Os exemplos abaixo rodam com `node --expose-gc`.
+
+## WeakMap
+
+Serve para pendurar dados num objeto que não é seu:
+
+```js
+const extras = new WeakMap();
+extras.set(elemento, { cliques: 0 });
+```
+
+Enquanto `elemento` viver, o valor vive. Quando ele se for, a entrada vai junto. Um `Map` comum seguraria os dois para sempre.
+
+A regra "o valor só vale se a chave valer" tem nome, **efêmero**, e complica a marcação. Ao visitar um `WeakMap`, o coletor pode ainda não saber se a chave está viva.
+
+<Diagram id="efemero">
+Estar dentro do mapa não mantém a chave viva. O valor espera a resposta.
+</Diagram>
+
+```cpp v8="heap/mark-compact.cc:2353,2354,2355,2356,2357,2358,2359,2360,2361,2362,2363,2364,2365,2366,2367" {1,13}
+if (MarkingHelper::IsMarkedOrAlwaysLive(heap_, marking_state_, key)) {
+  if (MarkingHelper::TryMarkAndPush(heap_, local_marking_worklists_.get(),
+                                    marking_state_, target_worklist.value(),
+                                    value)) {
+    return EphemeronResult::kMarkedValue;
+  } else {
+    return EphemeronResult::kResolved;
+  }
+} else {
+  if (marking_state_->IsMarked(value)) {
+    return EphemeronResult::kResolved;
+  } else {
+    return EphemeronResult::kUnresolved;
+  }
+}
+```
+
+Com a chave marcada, marca o valor. Sem ela, devolve `kUnresolved` e o par fica para depois, porque outra parte da heap ainda pode levar até a chave. O V8 repete a checagem até uma volta inteira não mudar nada. Aí as chaves que ficaram sem marca têm as entradas removidas.
+
+<Sources>
+<Src p="heap/mark-compact.cc#L2336-L2368">MarkCompactCollector::ApplyEphemeronSemantics</Src>
+<Src p="heap/mark-compact.cc#L3810-L3834">MarkCompactCollector::ClearWeakCollections</Src>
+</Sources>
+
+## WeakRef
+
+```js
+let alvo = { nome: 'gojo' };
+const ref = new WeakRef(alvo);
+alvo = null;
+
+gc();
+console.log('mesmo turno:', ref.deref());
+setTimeout(() => { gc(); console.log('outro turno:', ref.deref()); });
+```
+
+```ir
+mesmo turno: { nome: 'gojo' }
+outro turno: undefined
+```
+
+O primeiro `gc()` não levou o objeto. Criar um `WeakRef` ou chamar `deref()` mantém o alvo vivo até o fim do trabalho atual, para que duas leituras seguidas não deem respostas diferentes. Passado o turno, a garantia cai, e na coleta seguinte o V8 troca o alvo por `undefined`:
+
+```cpp v8="heap/mark-compact.cc:3915,3916,3917,3918" {3}
+if (MarkingHelper::IsUnmarkedAndNotAlwaysLive(
+        heap_, non_atomic_marking_state_, target)) {
+  weak_ref->set_target(ReadOnlyRoots(isolate).undefined_value(),
+                       SKIP_WRITE_BARRIER);
+```
+
+<Sources>
+<Src p="heap/mark-compact.cc#L3910-L3979">MarkCompactCollector::ProcessJSWeakRefs</Src>
+<Src p="heap/heap.cc#L6772-L6790">Heap::KeepDuringJob</Src>
+<Src p="builtins/weak-ref.tq#L53-L74">WeakRef.prototype.deref, em Torque</Src>
+</Sources>
+
+## FinalizationRegistry
+
+Pede um aviso depois que o objeto morrer. O callback recebe um valor que você escolheu, já que o objeto não existe mais:
+
+```js
+const registro = new FinalizationRegistry((id) => fecharArquivo(id));
+registro.register(arquivo, arquivo.id);
+```
+
+Duas armadilhas. O próprio registro precisa continuar vivo, senão é coletado e ninguém avisa nada; na primeira versão do teste para esta lição foi o que aconteceu. E não há promessa de prazo: o callback roda numa tarefa posterior, ou nunca, se o processo terminar antes. Use para limpar o que escapou, com um `close()` explícito como caminho principal.
