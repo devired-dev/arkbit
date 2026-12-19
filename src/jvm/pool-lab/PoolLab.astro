@@ -1,0 +1,66 @@
+---
+import '~/lesson/lab.css';
+import { POOL } from './pool';
+---
+<ark-pool-lab class="lab">
+  <div class="pool-grid" role="group" aria-label="Entradas do constant pool">
+    {POOL.map((e, i) => <button type="button" data-entry={i + 1} aria-pressed="false" aria-label={`Entrada ${i + 1}, ${e.tag}`}><b>{i + 1}</b><span>{e.tag}</span></button>)}
+  </div>
+  <div class="pool-out" aria-live="polite">
+    <p data-about></p>
+    <p class="pool-value"><code data-value></code></p>
+    <ol data-chain></ol>
+    <p class="pool-used" data-used></p>
+  </div>
+</ark-pool-lab>
+<style is:global>
+  .pool-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(134px, 1fr)); gap: 6px; padding: 18px 20px; border-bottom: 1px solid var(--line); }
+  .pool-grid button { display: flex; gap: 10px; padding: 7px 10px; border: 1px solid transparent; border-radius: 2px; background: #14265a; color: var(--head); font: 400 14px/1.5 var(--mono); text-align: left; }
+  .pool-grid button b { min-width: 1.3em; color: #c3d2f4; font-weight: 400; text-align: right; }
+  .pool-grid button:hover { border-color: var(--accent); }
+  .pool-grid button.linked { background: var(--blue); color: #fff; }
+  .pool-grid button.linked b { color: #fff; }
+  .pool-grid button[aria-pressed='true'] { background: var(--ivory); color: var(--ink); }
+  .pool-grid button[aria-pressed='true'] b { color: var(--ink); }
+  .pool-out { min-height: 25em; padding: 18px 20px 22px; }
+  .prose .pool-out p { max-width: none; margin: 0; color: var(--head); font-size: 17px; line-height: 1.55; }
+  .prose .pool-out .pool-value { margin-block: 10px 16px; overflow-wrap: anywhere; }
+  .prose .pool-out .pool-value code { color: var(--accent); font-size: 17px; }
+  .prose .pool-out ol { margin: 0 0 16px; padding: 0; list-style: none; overflow-x: auto; }
+  .prose .pool-out li { display: grid; grid-template-columns: 17em minmax(0, 1fr); gap: 16px; min-width: 34em; margin: 0; padding: 4px 0; color: var(--head); font: 400 15px/1.6 var(--mono); white-space: nowrap; }
+  .pool-out li span { padding-left: calc(var(--d) * 1.6em); }
+  .pool-out li i { color: var(--muted); font-style: normal; }
+  .prose .pool-out .pool-used { color: var(--muted); font-size: 16px; }
+  @media (max-width: 640px) { .pool-grid { grid-template-columns: repeat(auto-fill, minmax(122px, 1fr)); padding: 14px 12px; } .pool-grid button { padding-inline: 6px; font-size: 13px; } .pool-out { min-height: 30em; padding: 16px 12px; } }
+</style>
+<script>
+  import { about, chain, entry, print, usedBy } from './pool';
+  customElements.define('ark-pool-lab', class extends HTMLElement {
+    connectedCallback() {
+      this.addEventListener('click', (e) => {
+        const b = (e.target as HTMLElement).closest<HTMLElement>('[data-entry]');
+        if (b) this.open(Number(b.dataset.entry));
+      });
+      this.open(15);
+    }
+    open(n: number) {
+      const links = chain(n), users = usedBy(n);
+      this.querySelectorAll<HTMLElement>('[data-entry]').forEach((b) => {
+        const i = Number(b.dataset.entry);
+        b.setAttribute('aria-pressed', String(i === n));
+        b.classList.toggle('linked', i !== n && links.some((l) => l.n === i));
+      });
+      this.querySelector('[data-about]')!.textContent = about(n);
+      this.querySelector('[data-value]')!.textContent = print(n);
+      this.querySelector('[data-chain]')!.replaceChildren(...links.map(({ n: i, depth }) => {
+        const li = document.createElement('li'), name = document.createElement('span'), hex = document.createElement('i');
+        li.style.setProperty('--d', String(depth));
+        name.textContent = `#${i} ${entry(i).tag}`;
+        hex.textContent = entry(i).hex;
+        li.append(name, hex);
+        return li;
+      }));
+      this.querySelector('[data-used]')!.textContent = users.length ? `Outras entradas que apontam para ela: ${users.map((u) => `#${u}`).join(', ')}.` : 'Nenhuma outra entrada aponta para ela. Quem usa são as outras partes do arquivo.';
+    }
+  });
+</script>

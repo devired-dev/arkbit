@@ -1,0 +1,98 @@
+---
+import '~/lesson/lab.css';
+---
+<ark-order-lab class="lab">
+  <div class="lab-ops" role="group" aria-label="Tipo dos campos">
+    <button type="button" data-mode="plain" aria-pressed="true">Campos comuns</button>
+    <button type="button" data-mode="volatile" aria-pressed="false">Campos <code>volatile</code></button>
+    <button type="button" class="order-reset" data-reset>Recomeçar</button>
+  </div>
+  <p class="order-note" aria-live="polite" data-note></p>
+  <div class="order-cores">
+    {[0, 1].map((i) => (
+      <section data-core={i}>
+        <h3>Núcleo {i + 1}</h3>
+        <ol data-code></ol>
+        <p class="order-buffer"><span>fila de escritas</span><b data-buffer></b></p>
+        <div class="order-buttons">
+          <button type="button" data-run={i}>Próxima instrução</button>
+          <button type="button" data-drain={i}>Esvaziar a fila</button>
+        </div>
+      </section>
+    ))}
+  </div>
+  <p class="order-memory"><span>memória</span><b data-field="x"></b><b data-field="y"></b><span>resultado</span><b data-reg="0"></b><b data-reg="1"></b></p>
+</ark-order-lab>
+<style is:global>
+  ark-order-lab h3 { margin: 0 0 12px !important; font: 400 19px/1.2 var(--display) !important; color: var(--muted); letter-spacing: 0; }
+  .lab-ops .order-reset { margin-left: auto; }
+  .prose .order-note { max-width: none; min-height: 5em; margin: 0; padding: 16px 20px; border-bottom: 1px solid var(--line); color: var(--head); font-size: 17px; line-height: 1.55; }
+  .order-cores { display: grid; grid-template-columns: 1fr 1fr; }
+  .order-cores section { padding: 18px 20px; }
+  .order-cores section + section { border-left: 1px solid var(--line); }
+  .prose .order-cores ol { min-height: 102px; margin: 0 0 14px; padding: 0; list-style: none; }
+  .prose .order-cores li { margin: 0; padding: 4px 12px; color: var(--head); font: 400 16px/26px var(--mono); }
+  .order-cores li.done { color: var(--muted); }
+  .order-cores li.cur { background: var(--blue); color: #fff; }
+  .prose :is(.order-buffer, .order-memory) { max-width: none; display: flex; align-items: center; gap: 10px; margin: 0; color: var(--muted); font-size: 15px; }
+  :is(.order-buffer, .order-memory) b { min-width: 5.4em; padding: 7px 12px; background: #14265a; color: var(--head); font: 400 16px/26px var(--mono); text-align: center; }
+  .order-buffer b.empty { outline: 2px dashed var(--line-2); outline-offset: -2px; background: none; color: var(--muted); }
+  .order-buffer b.full { background: var(--ivory); color: var(--ink); }
+  .order-memory b.set { background: var(--blue); color: #fff; }
+  .order-memory b.odd { background: var(--ivory); color: var(--ink); }
+  .order-buttons { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 16px; }
+  .order-buttons button { padding: 7px 14px; border: 1px solid var(--line-2); border-radius: 2px; background: var(--raise); color: var(--head); font-size: 15px; line-height: 1.5; }
+  .order-buttons button:hover:not(:disabled) { border-color: var(--accent); }
+  .order-buttons button:disabled { opacity: .45; cursor: default; }
+  .prose .order-memory { padding: 16px 20px; border-top: 1px solid var(--line); }
+  .order-memory span:nth-of-type(2) { margin-left: auto; }
+  @media (max-width: 640px) {
+    .order-cores { grid-template-columns: 1fr; } .order-cores section { padding: 16px 12px; } .order-cores section + section { border-left: 0; border-top: 1px solid var(--line); }
+    .prose .order-note { min-height: 8em; padding-inline: 12px; } .lab-ops .order-reset { margin-left: 0; }
+    .prose .order-memory { display: grid; grid-template-columns: 6em 1fr 1fr; padding-inline: 12px; } .order-memory span:nth-of-type(2) { margin-left: 0; } .order-memory b { min-width: 0; }
+  }
+</style>
+<script>
+  import { drain, programs, run, start, type Field, type State } from './engine';
+  customElements.define('ark-order-lab', class extends HTMLElement {
+    volatile = false;
+    state: State = start();
+    connectedCallback() {
+      this.addEventListener('click', (e) => {
+        const b = (e.target as HTMLElement).closest<HTMLElement>('button');
+        if (!b) return;
+        const { mode, run: go, drain: flush } = b.dataset;
+        if (mode) this.volatile = mode === 'volatile';
+        if (go) this.state = run(this.state, programs(this.volatile)[Number(go)], Number(go));
+        else if (flush) this.state = drain(this.state, Number(flush));
+        else this.state = start();
+        this.draw();
+      });
+      this.draw();
+    }
+    draw() {
+      const { state, volatile } = this, ops = programs(volatile);
+      this.querySelectorAll<HTMLElement>('[data-mode]').forEach((b) => b.setAttribute('aria-pressed', String((b.dataset.mode === 'volatile') === volatile)));
+      this.querySelector('[data-note]')!.textContent = state.note;
+      state.cores.forEach((core, i) => {
+        const box = this.querySelector(`[data-core="${i}"]`)!, buffer = box.querySelector('[data-buffer]')!;
+        box.querySelector('[data-code]')!.innerHTML = ops[i].map((o, k) => `<li class="${k < core.pc ? 'done' : k === core.pc ? 'cur' : ''}">${o.text}</li>`).join('');
+        buffer.textContent = core.buffer.length ? `${core.buffer[0]} = 1` : 'vazia';
+        buffer.className = core.buffer.length ? 'full' : 'empty';
+        box.querySelector<HTMLButtonElement>('[data-run]')!.disabled = core.pc === ops[i].length;
+        box.querySelector<HTMLButtonElement>('[data-drain]')!.disabled = core.buffer.length === 0;
+      });
+      this.querySelectorAll<HTMLElement>('[data-field]').forEach((b) => {
+        const v = state.memory[b.dataset.field as Field];
+        b.textContent = `${b.dataset.field} = ${v}`;
+        b.classList.toggle('set', v === 1);
+      });
+      const odd = state.cores.every((c) => c.reg === 0);
+      this.querySelectorAll<HTMLElement>('[data-reg]').forEach((b) => {
+        const i = Number(b.dataset.reg);
+        b.textContent = `r${i + 1} = ${state.cores[i].reg ?? '?'}`;
+        b.classList.toggle('odd', odd);
+      });
+    }
+  });
+</script>
