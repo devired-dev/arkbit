@@ -1,0 +1,120 @@
+---
+title: "Um arquivo .rs entra no rustc"
+part: 1
+order: 1
+description: "Quatro formatos diferentes do mesmo programa, e o que cada um deixa ver."
+quiz:
+  question: "Em qual representação o borrow checker trabalha?"
+  options:
+    - text: "Na AST, logo depois do parser."
+      correct: false
+      why: "A AST ainda não sabe nem a que coisa cada nome se refere. Não há tipos para checar."
+    - text: "Na MIR."
+      correct: true
+      why: "A MIR é um grafo de blocos com cada cópia, move e empréstimo em separado. É disso que a análise precisa."
+    - text: "No LLVM IR."
+      correct: false
+      why: "Quando o LLVM recebe o programa, os lifetimes já foram apagados."
+---
+
+## A mesma função, quatro vezes
+
+Compile isto e o rustc vai reescrever a função quatro vezes antes de entregar um binário:
+
+```rust
+pub fn soma(v: &[i32]) -> i32 {
+    let mut total = 0;
+    for x in v { total += x; }
+    total
+}
+```
+
+<Diagram id="rs-caminho">
+Da esquerda para a direita, cada formato perde um pouco da aparência do seu código e ganha informação.
+</Diagram>
+
+<Terms>
+<Term name="AST">O texto virou árvore. Macros ainda estão por abrir.</Term>
+<Term name="HIR">A árvore sem macros, com os nomes resolvidos e algumas construções trocadas por outras mais simples. Os tipos são descobertos aqui.</Term>
+<Term name="MIR">Um grafo de blocos básicos, com instruções pequenas. É onde moram o borrow checker e as primeiras otimizações.</Term>
+<Term name="LLVM IR">A linguagem do LLVM, que otimiza de novo e gera o código da sua CPU.</Term>
+</Terms>
+
+Dá para ver todos na sua máquina. `rustc --emit=mir` e `rustc --emit=llvm-ir` funcionam no Rust estável. A HIR pede o nightly, com `-Zunpretty=hir`.
+
+## Para onde foi o for
+
+A passagem da AST para a HIR é um bom lugar para perder a ingenuidade, porque várias palavras da linguagem terminam ali. Rodei `-Zunpretty=hir` num `for n in vec![1, 2]` e, tirando a expansão do `vec!` e do `println!`, sobrou isto:
+
+```rust
+match into_iter(vec) {
+    mut iter =>
+        loop {
+            match next(&mut iter) {
+                None {} => break,
+                Some { 0: n } => { /* o corpo */ }
+            }
+        },
+}
+```
+
+Quem monta essa árvore é o `lower_expr_for`. Os dois braços do `match` são criados um de cada vez, e o primeiro é o `break`:
+
+```rust rust="compiler/rustc_ast_lowering/src/expr.rs:1795,1796,1797,1798,1799,1800,0,1803,1804,0,1821,1822,1823,1824,1825,1826" {3,11,14}
+let none_arm = {
+    let break_expr =
+        self.with_loop_scope(loop_hir_id, |this| this.expr_break_alloc(for_span));
+    let pat = self.pat_none(for_span);
+    self.arm(pat, break_expr, for_span)
+};
+// ...
+let some_arm = {
+    let some_pat = self.pat_some(pat_span, pat);
+            // ...
+            let ref_mut_iter = self.expr_mut_addr_of(head_span, iter);
+            self.expr_call_lang_item_fn(
+                head_span,
+                LangItem::IteratorNext,
+                arena_vec![self; ref_mut_iter],
+            )
+```
+
+Nenhuma etapa depois dessa sabe o que é um `for`. O `while`, o `?` e o `.await` passam pela mesma simplificação, e por isso o verificador de tipos e o borrow checker lidam com bem menos casos do que a gramática sugere.
+
+<Sources>
+<Src p="compiler/rustc_ast_lowering/src/expr.rs#L1769-L1931">lower_expr_for</Src>
+<Src p="compiler/rustc_ast_lowering/src/lib.rs#L704-L781">lower_to_hir</Src>
+<Src p="compiler/rustc_interface/src/passes.rs#L55-L86">A chamada do parser</Src>
+</Sources>
+
+## Todo mundo junto no fim
+
+Com a HIR pronta, o `rustc_interface` pede as análises obrigatórias. A lista é comprida, mas o trecho que mais reprova programas é curto:
+
+```rust rust="compiler/rustc_interface/src/passes.rs:1154,1155,1156,1157,1159,1160,0,1164,1165" {2,9}
+sess.time("MIR_borrow_checking", || {
+    tcx.par_hir_body_owners(|def_id| {
+        let not_typeck_child = !tcx.is_typeck_child(def_id.to_def_id());
+        if not_typeck_child {
+            tcx.ensure_ok().check_unsafety(def_id);
+        }
+        // ...
+        if not_typeck_child {
+            tcx.ensure_ok().mir_borrowck(def_id);
+```
+
+Um detalhe importante: o laço passa por todos os corpos de função, mesmo que o primeiro já tenha erro. A decisão de parar vem depois, numa conferência só:
+
+```rust rust="compiler/rustc_interface/src/passes.rs:1213,1214,1215"
+if let Some(guar) = sess.dcx().has_errors_excluding_lint_errors() {
+    guar.raise_fatal();
+}
+```
+
+É por isso que você costuma receber dez erros de empréstimo de uma vez. E também por isso às vezes conserta os erros de tipo, compila de novo, e aparece uma leva inédita: eram de uma etapa a que o compilador ainda não tinha chegado.
+
+<Sources>
+<Src p="compiler/rustc_interface/src/passes.rs#L1093-L1196">run_required_analyses</Src>
+<Src p="compiler/rustc_interface/src/passes.rs#L1200-L1282">analysis</Src>
+<Src p="compiler/rustc_interface/src/passes.rs#L1286-L1356">start_codegen</Src>
+</Sources>

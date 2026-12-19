@@ -1,0 +1,132 @@
+---
+title: "O que o borrow checker procura"
+part: 2
+order: 7
+description: "Ele mantém uma lista de empréstimos vivos e confere cada acesso contra ela."
+quiz:
+  question: "Por que mover o `println!(\"{r}\")` para antes do `push` faz o programa compilar?"
+  options:
+    - text: "Porque `r` sai de escopo depois do `println!`."
+      correct: false
+      why: "A variável continua em escopo até a chave. O que termina cedo é o empréstimo."
+    - text: "Porque o empréstimo só vive até o último uso de `r`."
+      correct: true
+      why: "Quando o `push` é conferido, o empréstimo já saiu da lista de vivos e não há conflito."
+    - text: "Porque `println!` copia o valor."
+      correct: false
+      why: "Ele lê por referência. O que importa é não haver leitura de `r` depois do `push`."
+---
+
+## Comece mexendo
+
+<BorrowLab />
+
+Cada coluna mostra um empréstimo e as linhas em que ele está vivo. Quando um acesso incompatível cai no meio de uma barra, sai um erro. O verificador do rustc faz essa mesma comparação, só que nos pontos da MIR, que são mais finos que linhas.
+
+## Até onde vai a barra
+
+Toda referência tem uma *região*, o conjunto de pontos do programa em que ela precisa valer. Na MIR a região é literalmente um conjunto. Pedi ao rustc que a imprimisse para esta função, com `-Zdump-mir=nll`:
+
+```rust
+let mut a = 1;
+let r = &a;
+let s = *r;
+a = 2;
+```
+
+```text
+| '?2 | U0 | {bb0[4..=7]}
+| '?3 | U0 | {bb0[5..=7]}
+| '?2: '?3 due to Assignment at Single(bb0[4])
+| bw0: issued at bb0[4] in '?2
+```
+
+`'?3` é a região de `r`. Ela vai da instrução 5, logo após a criação, até a 7, que é a leitura `*r`. A restrição `'?2: '?3` diz que o empréstimo precisa durar pelo menos tanto quanto `r`. A atribuição `a = 2` está na instrução 9, fora do conjunto, e por isso passa.
+
+<Diagram id="rs-regiao">
+Os pontos da função acima. `r` continua existindo até o fim, mas a região termina no último uso.
+</Diagram>
+
+O cálculo começa pelos usos e espalha pelas restrições, num grafo em que regiões que dependem umas das outras já foram fundidas:
+
+```rust rust="compiler/rustc_borrowck/src/region_infer/region_context.rs:876,0,878,0,880,881,882" {1,5}
+for scc_a in self.constraint_sccs.all_sccs() {
+    // ...
+    for &scc_b in self.inner.constraint_sccs.successors(scc_a) {
+        // ...
+        self.inner.scc_values.add_region(scc_a, scc_b);
+    }
+}
+```
+
+Quem já usava Rust antes de 2018 lembra de outro comportamento, com o empréstimo indo até a chave. Esse modelo novo é o NLL (*non-lexical lifetimes*), e só ficou viável porque a análise passou da árvore para a MIR.
+
+<Sources>
+<Src p="compiler/rustc_borrowck/src/region_infer/region_context.rs#L861-L883">propagate_constraints</Src>
+<Src p="compiler/rustc_borrowck/src/nll.rs#L114-L204">compute_regions</Src>
+<Src p="compiler/rustc_borrowck/src/dataflow.rs#L281-L336">Onde cada empréstimo termina</Src>
+</Sources>
+
+## O conflito
+
+Com as regiões prontas, o verificador anda pela função. Todo acesso a uma variável passa por `access_place`, que faz duas perguntas: você tem permissão (a variável é `mut`)? E há alguém emprestando isso agora?
+
+```rust rust="compiler/rustc_borrowck/src/lib.rs:1235,1236,1237,1238,1239,1240,1241,1242" {1,8}
+let mutability_error = self.check_access_permissions(
+    place_span,
+    rw,
+    is_local_mutation_allowed,
+    state,
+    location,
+);
+let conflict_error = self.check_access_for_conflict(location, place_span, sd, rw, state);
+```
+
+A segunda pergunta é uma tabela. De um lado o que você quer fazer, do outro o tipo do empréstimo vivo:
+
+```rust rust="compiler/rustc_borrowck/src/lib.rs:1308,1309,1310,1311,1312,0,1325,0,1332,0,1348,0,1368" {1,7,11}
+(Read(_), BorrowKind::Shared | BorrowKind::Fake(_))
+| (
+    Read(ReadKind::Borrow(BorrowKind::Fake(FakeBorrowKind::Shallow))),
+    BorrowKind::Mut { .. },
+) => ControlFlow::Continue(()),
+// ...
+(Read(kind), BorrowKind::Mut { .. }) => {
+    // ...
+    error_reported = true;
+// ...
+(Reservation(kind) | Activation(kind, _) | Write(kind), _) => {
+    // ...
+    error_reported = true;
+```
+
+Ler o que foi emprestado com `&` pode. Ler o que está sob `&mut` vira erro, com a exceção da próxima seção. Escrever, mover ou destruir com qualquer empréstimo vivo também vira erro. O `match` que vem logo depois só escolhe a mensagem, e é de lá que saem E0502, E0505, E0506 e E0597.
+
+<Sources>
+<Src p="compiler/rustc_borrowck/src/lib.rs#L1191-L1248">access_place</Src>
+<Src p="compiler/rustc_borrowck/src/lib.rs#L1269-L1398">check_access_for_conflict</Src>
+<Src p="compiler/rustc_borrowck/src/lib.rs#L1757-L1806">consume_operand, para cópia e move</Src>
+</Sources>
+
+## A exceção do push
+
+`v.push(v.len())` deveria falhar. O `&mut v` do `push` é criado antes de `v.len()` ser avaliado, e ler algo sob `&mut` é proibido. Ninguém queria escrever essa linha em duas, então ganhou forma uma regra extra:
+
+```rust rust="compiler/rustc_borrowck/src/borrow_set.rs:131,132,133,134,135" {4}
+pub enum TwoPhaseActivation {
+    NotTwoPhase,
+    NotActivated,
+    ActivatedAt(Location),
+}
+```
+
+O `&mut` que o compilador cria sozinho para chamar um método tem duas fases. Nasce como reserva, e só vale de verdade quando a chamada acontece. Enquanto é reserva, leituras passam:
+
+```rust rust="compiler/rustc_borrowck/src/lib.rs:1327,1328,1329,1330" {1,3}
+if !is_active(this.dominators(), borrow, location) {
+    assert!(borrow.kind.is_two_phase_borrow());
+    return ControlFlow::Continue(());
+}
+```
+
+Um `&mut` escrito por você já nasce ativo, então `Vec::push(&mut v, v.len())` é recusado. O significado é idêntico e a resposta é diferente, um dos poucos cantos em que o açúcar sintático do Rust muda o veredito.

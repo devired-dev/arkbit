@@ -1,0 +1,146 @@
+---
+title: "Uma cópia para cada tipo"
+part: 3
+order: 9
+description: "Função genérica não vira código de máquina. O que vira são as versões que o programa usou."
+quiz:
+  question: "`mostra` é chamada duas vezes com `u8`, uma com `&str` e uma com `f64`. Quantas versões vão para o binário?"
+  options:
+    - text: "Quatro, uma por chamada."
+      correct: false
+      why: "O que conta é o tipo. As duas chamadas com `u8` usam a mesma versão."
+    - text: "Três, uma por tipo."
+      correct: true
+      why: "`mostra::<u8>`, `mostra::<&str>` e `mostra::<f64>`. O `nm` mostra as três."
+    - text: "Uma, que recebe o tipo como parâmetro escondido."
+      correct: false
+      why: "Algumas linguagens fazem assim. No Rust, o mais parecido com isso é o `dyn`."
+---
+
+## Contando símbolos
+
+```rust
+fn mostra<T: Display>(x: T) { println!("{x}"); }
+fn mostra_dyn(x: &dyn Display) { println!("{x}"); }
+fn nunca<T>(_: T) {}
+
+fn main() {
+    mostra(1u8); mostra(2u8); mostra("oi"); mostra(1.5);
+    mostra_dyn(&1u8); mostra_dyn(&"oi");
+}
+```
+
+Marquei as duas primeiras com `#[inline(never)]` e perguntei ao `nm` o que ficou no binário:
+
+```text
+0000000000015ee0 t mono::mostra::<&str>
+0000000000015f30 t mono::mostra::<f64>
+0000000000015f70 t mono::mostra::<u8>
+0000000000015fd0 t mono::mostra_dyn
+```
+
+Três de `mostra`, uma de `mostra_dyn`, nenhuma de `nunca`. O nome do processo é **monomorfização**.
+
+<Diagram id="rs-mono">
+A versão genérica existe só dentro do compilador. Cada tipo usado gera uma função completa.
+</Diagram>
+
+## Andar a partir do main
+
+Para saber o que gerar, o rustc parte das raízes (o `main`, e numa biblioteca tudo que é público e não genérico) e segue as chamadas. Para cada função visitada, ele olha o corpo já com os tipos concretos e anota o que é usado ali:
+
+```rust rust="compiler/rustc_monomorphize/src/collector.rs:462,0,475,0,490,491" {1,3,6}
+MonoItem::Fn(instance) => {
+    // ...
+    let Ok((used, mentioned)) = tcx.items_of_instance((instance, mode)) else {
+    // ...
+    };
+    used_items.extend(used.into_iter().copied());
+```
+
+O que ainda não tinha sido visto entra na lista e é visitado em seguida:
+
+```rust rust="compiler/rustc_monomorphize/src/collector.rs:582,583,584,0,596,597,598,599,600" {3,6}
+    used_items
+        .items
+        .retain(|k, _| visited.get_mut_or_init(|| state.visited.lock()).insert(*k));
+// ...
+for used_item in used_items {
+    collect_items_rec(
+        tcx,
+        used_item,
+        state,
+```
+
+Quando encontra a chamada `mostra(1u8)`, é aqui que `mostra` mais `[u8]` se torna uma função específica. `expect_resolve` também escolhe, para métodos de trait, qual `impl` vai rodar:
+
+```rust rust="compiler/rustc_monomorphize/src/collector.rs:970,971,972,973,974,975,976,977,978,979" {4,7}
+if let ty::FnDef(def_id, args) = *ty.kind() {
+    let args = args.no_bound_vars().unwrap();
+    let instance = if is_direct_call {
+        ty::Instance::expect_resolve(
+            tcx,
+            ty::TypingEnv::fully_monomorphized(),
+            def_id,
+            args,
+            source,
+        )
+```
+
+Como `nunca` não é alcançada por ninguém, ela simplesmente não aparece. Isso tem um lado chato. Certos erros só surgem na monomorfização, então uma função genérica quebrada pode passar anos num crate até alguém usá-la com o tipo errado.
+
+<Sources>
+<Src p="compiler/rustc_monomorphize/src/collector.rs#L382-L624">collect_items_rec</Src>
+<Src p="compiler/rustc_monomorphize/src/collector.rs#L963-L993">visit_fn_use</Src>
+<Src p="compiler/rustc_monomorphize/src/collector.rs#L1916-L1959">collect_crate_mono_items</Src>
+</Sources>
+
+## A outra opção, dyn
+
+`mostra_dyn` tem uma cópia só e funciona com qualquer tipo, porque a escolha ficou para a hora da execução. Um `&dyn Fala` ocupa 16 bytes: um ponteiro para o valor e outro para uma tabela, a **vtable**.
+
+<Diagram id="rs-vtable">
+A vtable de `u8` para um trait com dois métodos. As três primeiras posições existem em todas.
+</Diagram>
+
+As três primeiras entradas são fixas, e são o que permite destruir e liberar um `Box<dyn Fala>` sem saber o que há dentro:
+
+```rust rust="compiler/rustc_middle/src/ty/vtable.rs:45,46" {2}
+pub const COMMON_VTABLE_ENTRIES: &'tcx [VtblEntry<'tcx>] =
+    &[VtblEntry::MetadataDropInPlace, VtblEntry::MetadataSize, VtblEntry::MetadataAlign];
+```
+
+```rust rust="compiler/rustc_middle/src/ty/vtable.rs:122,123,124,0,129,130,131,132,133,134,0,136,0,138,139,140,141" {2,9,10,12}
+let scalar = match *entry {
+    VtblEntry::MetadataDropInPlace => {
+        if ty.needs_drop(tcx, ty::TypingEnv::fully_monomorphized()) {
+        // ...
+        } else {
+            Scalar::from_maybe_pointer(Pointer::null(), &tcx)
+        }
+    }
+    VtblEntry::MetadataSize => Scalar::from_uint(size, ptr_size),
+    VtblEntry::MetadataAlign => Scalar::from_uint(align, ptr_size),
+    // ...
+    VtblEntry::Method(instance) => {
+        // ...
+        let fn_alloc_id = tcx.reserve_and_set_fn_alloc(instance, CTFE_ALLOC_SALT);
+        let fn_ptr = Pointer::from(fn_alloc_id);
+        Scalar::from_pointer(fn_ptr, &tcx)
+    }
+```
+
+Chamar o segundo método de um `&dyn Fala` é ler a posição 4 da tabela e pular. Em x86-64, com otimização, a função inteira é uma instrução:
+
+```asm
+chama:
+    jmp qword ptr [rsi + 32]
+```
+
+32 é 4 vezes 8 bytes. O salto custa pouco. O que se perde é o inlining, já que o compilador não sabe qual função vai rodar e não pode embuti-la nem otimizar em volta. Do outro lado da balança, genéricos demais deixam o binário grande e a compilação lenta, e trocar um `impl Trait` por `&dyn Trait` em código frio é um conserto comum.
+
+<Sources>
+<Src p="compiler/rustc_middle/src/ty/vtable.rs#L84-L156">vtable_allocation_provider</Src>
+<Src p="compiler/rustc_monomorphize/src/collector.rs#L1238-L1284">Métodos que entram por causa da vtable</Src>
+<Src p="compiler/rustc_codegen_ssa/src/meth.rs#L18-L34">Ler uma posição da vtable</Src>
+</Sources>

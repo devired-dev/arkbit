@@ -1,0 +1,164 @@
+---
+title: "Cada byte de uma struct"
+part: 4
+order: 11
+description: "O Rust muda a ordem dos seus campos e esconde o `None` em valores que não existiam."
+quiz:
+  question: "Por que `Option<&u8>` tem o mesmo tamanho de `&u8`?"
+  options:
+    - text: "Porque o `None` é guardado em outro lugar da memória."
+      correct: false
+      why: "O valor inteiro está nos mesmos 8 bytes."
+    - text: "Porque uma referência nunca é zero, e o zero ficou para o `None`."
+      correct: true
+      why: "O zero é um valor proibido em `&T`, um nicho. O `Option` o reserva."
+    - text: "Porque referências têm bits sobrando no alto."
+      correct: false
+      why: "Os bits altos de fato não são usados em x86-64, mas o Rust não conta com isso."
+---
+
+## A ordem dos campos
+
+```rust
+struct A { a: u8, b: u32, c: u16 }
+```
+
+São 7 bytes de dados. Só que a CPU prefere ler um `u32` de um endereço múltiplo de 4, e o compilador respeita isso deixando buracos. O tamanho final depende da ordem:
+
+<Diagram id="rs-bytes">
+A mesma struct com `#[repr(C)]` e com o layout padrão do Rust.
+</Diagram>
+
+O C promete manter a ordem em que você escreveu. O Rust não promete nada, e aproveita: ordena os campos do mais alinhado para o menos alinhado.
+
+```rust rust="compiler/rustc_abi/src/layout.rs:1193,1194,1195,1196,0,1210,0,1212,0,1215,0,1218,1219,1220" {1,8}
+optimizing.sort_by_key(|&x| {
+    let f = &fields[x];
+    let field_size = f.size.bytes();
+    let niche_size = f.largest_niche.map_or(0, |n| n.available(dl));
+    // ...
+    (
+        // ...
+        cmp::Reverse(alignment_group_key(f)),
+        // ...
+        niche_size_key,
+        // ...
+        inner_niche_offset_key,
+    )
+});
+```
+
+Depois vem a conta que você faria no papel. Cada campo é empurrado até o próximo múltiplo do seu alinhamento:
+
+```rust rust="compiler/rustc_abi/src/layout.rs:1255,1256,0,1275,1276,0,1280,0,1297,1298" {4,7,9}
+for &i in &in_memory_order {
+    let field = &fields[i];
+    // ...
+    offset = offset.align_to(field_align.abi);
+    align = align.max(field_align.abi);
+    // ...
+    offsets[i] = offset;
+    // ...
+    offset =
+        offset.checked_add(field.size, dl).ok_or(LayoutCalculatorError::SizeOverflow)?;
+```
+
+Se a struct vai para código C, use `#[repr(C)]`. Se não vai, agrupar campos por tamanho à mão é trabalho que o compilador já fez.
+
+## Valores que nunca acontecem
+
+Um `bool` ocupa um byte e usa dois dos 256 valores possíveis. Os outros 254 são proibidos, e qualquer valor proibido pode servir para dizer outra coisa. O rustc chama esse espaço de **nicho**.
+
+<Diagram id="rs-nicho">
+Os bytes foram lidos da memória com um `transmute`. Três `Option` por cima do `bool` e ainda é um byte.
+</Diagram>
+
+O nicho é guardado como uma posição dentro do tipo e o intervalo de valores válidos. Contar quantos sobram é uma subtração que dá a volta:
+
+```rust rust="compiler/rustc_abi/src/lib.rs:2125,2126"
+let niche = v.end.wrapping_add(1)..v.start;
+niche.end.wrapping_sub(niche.start) & max_value
+```
+
+Uma referência nunca é nula, então o zero é nicho. `Box` e `Rc` herdam isso do ponteiro que têm dentro. `Vec` e `String` têm ainda outro, na capacidade, que nunca usa o bit mais alto:
+
+```text
+&u8      8     Option<&u8>      8
+Box<u8>  8     Option<Box<u8>>  8
+String  24     Option<String>  24
+char     4     Option<char>     4
+u32      4     Option<u32>      8
+```
+
+O `u32` é o único que cresceu, porque usa todos os seus valores. Aí o `Option` precisa de um campo separado para a etiqueta, e o alinhamento arredonda 5 para 8.
+
+<Sources>
+<Src p="compiler/rustc_abi/src/layout.rs#L1081-L1425">univariant_biased, uma struct</Src>
+<Src p="compiler/rustc_abi/src/layout.rs#L576-L1079">layout_of_enum, tentando usar o nicho</Src>
+<Src p="compiler/rustc_abi/src/lib.rs#L2105-L2109">Niche</Src>
+</Sources>
+
+## Por que 255
+
+No diagrama, o segundo `None` pulou do 2 para o 255. Há uma regra para isso. Quando precisa de um valor só, o rustc pega o mais perto do zero, contando para os dois lados:
+
+```rust rust="compiler/rustc_abi/src/lib.rs:2172,2173,2174" {3}
+let next_up = size.sign_extend(v.end.wrapping_add(1)).unsigned_abs();
+let next_down = size.sign_extend(v.start.wrapping_sub(1)).unsigned_abs();
+if next_down <= next_up { move_start(v) } else { move_end(v) }
+```
+
+Lido como número com sinal, 255 é -1, a distância 1 do zero. O 3, que seria o próximo para cima, está a distância 3. A intenção é acertar o zero sempre que ele estiver livre, pois comparar com zero costuma ser mais barato. Essa escolha muda entre versões do compilador, e é por isso que ninguém deve depender dela.
+
+Para um enum qualquer, o rustc calcula os dois layouts, com etiqueta e com nicho, e fica com o menor:
+
+```rust rust="compiler/rustc_abi/src/layout.rs:1060,1061,0,1069,1070,1071,1072,1073" {5,6}
+let best_layout = match (tagged_layout, niche_filling_layout) {
+    (tl, Some(nl)) => {
+        // ...
+        match (tl.size.cmp(&nl.size), niche_size(&tl).cmp(&niche_size(&nl))) {
+            (Greater, _) => nl,
+            (Equal, Less) => nl,
+            _ => tl,
+        }
+```
+
+Isso vale para os seus enums também. `enum N { S(String), V, W }` tem os mesmos 24 bytes de uma `String`.
+
+## O Vec por dentro
+
+Um `Vec` são três números: ponteiro, capacidade e tamanho. O `push` inteiro:
+
+```rust rust="library/alloc/src/vec/mod.rs:996,0,999,1000,1001,0,1003,1004,1005,1006" {3,4,9}
+let len = self.len;
+// ...
+if len == self.buf.capacity() {
+    self.buf.grow_one();
+}
+// ...
+unsafe {
+    let end = self.as_mut_ptr().add(len);
+    ptr::write(end, value);
+    self.len = len + 1;
+```
+
+Quando o tamanho alcança a capacidade, `grow_one` pede mais espaço, e a regra é dobrar:
+
+```rust rust="library/alloc/src/raw_vec/mod.rs:540,0,544,545" {3}
+let required_cap = len.checked_add(additional).ok_or(CapacityOverflow)?;
+// ...
+let cap = cmp::max(self.cap.as_inner() * 2, required_cap);
+let cap = cmp::max(min_non_zero_cap(elem_layout.size()), cap);
+```
+
+<Diagram id="rs-vec">
+Um `Vec<u32>` recebendo 40 itens. Foram cinco alocações.
+</Diagram>
+
+A primeira alocação já pula para 4 itens (8, se cada um tiver um byte só). Um comentário no código justifica com a frase "Tiny Vecs are dumb". Dobrar garante que, na média, cada `push` custe pouco, mesmo com a cópia de vez em quando. Se você sabe quantos itens virão, `Vec::with_capacity` troca as cinco alocações por uma.
+
+<Sources>
+<Src p="library/alloc/src/vec/mod.rs#L994-L1010">push_mut, que faz o trabalho do push</Src>
+<Src p="library/alloc/src/raw_vec/mod.rs#L524-L555">grow_amortized</Src>
+<Src p="library/alloc/src/raw_vec/mod.rs#L163-L176">A capacidade mínima, com o comentário</Src>
+</Sources>

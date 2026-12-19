@@ -1,0 +1,135 @@
+---
+title: "Quem chama o drop"
+part: 3
+order: 8
+description: "Às vezes nem o compilador sabe se a variável ainda tem valor. Aí ele deixa um bit para decidir na hora."
+quiz:
+  question: "`a` é movido dentro de um `if`. O que o rustc faz no fim da função?"
+  options:
+    - text: "Chama o drop de `a` sempre, por segurança."
+      correct: false
+      why: "Se o `if` rodou, `a` já tem outro dono. Seria liberar duas vezes."
+    - text: "Testa uma flag, que foi apagada no ponto do move."
+      correct: true
+      why: "A flag é um `bool` comum da função. Ela nasce verdadeira junto com `a` e vira falsa quando ele é movido."
+    - text: "Recusa o programa."
+      correct: false
+      why: "Só recusaria se você usasse `a` depois do `if`. Destruir, ele resolve sozinho."
+---
+
+## Uma chamada que não está no seu código
+
+```rust
+fn f(da: bool) {
+    let a = Ruido("a");
+    let b = Ruido("b");
+    if da { engole(a); }
+    println!("fim de f");
+}
+```
+
+`Ruido` imprime o nome quando é destruído. Com `f(true)` e depois `f(false)`:
+
+```text
+solta a
+fim de f
+solta b
+--
+fim de f
+solta b
+solta a
+```
+
+No segundo caso os dois morrem na chave final, na ordem inversa da criação. No primeiro, `a` foi entregue a `engole` e morreu lá dentro. O mesmo `}` precisou se comportar de dois jeitos.
+
+## Primeiro põe, depois confere
+
+Ao construir a MIR, o rustc não tenta ser esperto: põe um `Drop` para cada variável no fim do escopo, inclusive para as que podem já ter sido movidas. O passe `ElaborateDrops` vem depois e acerta as contas. Ele roda duas análises pelo grafo, uma respondendo "em que pontos isto pode estar inicializado" e a outra "em que pontos pode não estar":
+
+```rust rust="compiler/rustc_mir_transform/src/elaborate_drops.rs:64,65,66,67,68,0,71,72,73,74,75" {1,7}
+let mut inits = MaybeInitializedPlaces::new(tcx, body, &env.move_data)
+    .exclude_inactive_in_otherwise()
+    .skipping_unreachable_unwind()
+    .iterate_to_fixpoint(tcx, body, Some("elaborate_drops"))
+    .into_results_cursor(body);
+// ...
+let uninits = MaybeUninitializedPlaces::new(tcx, body, &env.move_data)
+    .mark_inactive_variants_as_uninit()
+    .skipping_unreachable_unwind(dead_unwinds)
+    .iterate_to_fixpoint(tcx, body, Some("elaborate_drops"))
+    .into_results_cursor(body);
+```
+
+Cruzando as duas respostas, cada `Drop` cai em um de quatro casos:
+
+```rust rust="compiler/rustc_mir_transform/src/elaborate_drops.rs:184,185,186,187,188,189" {2,3,4,5}
+match (maybe_init, maybe_uninit, multipart) {
+    (false, _, _) => DropStyle::Dead,
+    (true, false, _) => DropStyle::Static,
+    (true, true, false) => DropStyle::Conditional,
+    (true, true, true) => DropStyle::Open,
+}
+```
+
+<Terms>
+<Term name="Dead">Com certeza já foi movido. O drop é apagado.</Term>
+<Term name="Static">Com certeza está lá. Vira uma chamada direta.</Term>
+<Term name="Conditional">Depende do caminho. Precisa de uma flag.</Term>
+<Term name="Open">Só parte dele foi movida, como um campo de uma struct. Cada campo é tratado por conta própria.</Term>
+</Terms>
+
+## O bit
+
+Em `f`, a variável `a` é o terceiro caso. O rustc cria um `bool` a mais na função. Na MIR final ele se chama `_8`:
+
+<Diagram id="rs-drop">
+A flag `_8` liga quando `a` nasce e desliga quando `a` é movido. No fim, ela escolhe o caminho.
+</Diagram>
+
+```rust
+bb1: {
+    _8 = const false;
+    _5 = move _2;
+    _4 = engole(move _5) -> [return: bb12, unwind: bb7];
+}
+bb5: {
+    switchInt(copy _8) -> [0: bb6, otherwise: bb9];
+}
+```
+
+A conta é escrita em três lugares: no início da função todas as flags são zeradas, cada inicialização liga a sua e cada move desliga.
+
+```rust rust="compiler/rustc_mir_transform/src/elaborate_drops.rs:426,427,428,429,430,431,432,433" {5}
+fn drop_flags_on_init(&mut self) {
+    let loc = Location::START;
+    let span = self.patch.source_info_for_location(self.body, loc).span;
+    let false_ = self.constant_bool(span, false);
+    for flag in self.drop_flags.iter().flatten() {
+        self.patch.add_assign(loc, Place::from(*flag), false_.clone());
+    }
+}
+```
+
+Sendo um `bool` local, o LLVM costuma sumir com ele quando consegue separar os caminhos. O custo real de uma flag de drop, na maior parte das vezes, é nenhum.
+
+<Sources>
+<Src p="compiler/rustc_mir_transform/src/elaborate_drops.rs#L49-L95">O passe ElaborateDrops</Src>
+<Src p="compiler/rustc_mir_transform/src/elaborate_drops.rs#L338-L405">elaborate_drops, um Drop por vez</Src>
+<Src p="compiler/rustc_mir_transform/src/elaborate_drop.rs#L745-L768">O que cada caso vira</Src>
+</Sources>
+
+## E se der panic
+
+Repare no `unwind: bb7` da chamada a `engole`. Todo ponto que pode entrar em panic tem uma segunda saída, que leva a uma cópia da limpeza. Nela `b` e, talvez, `a` são destruídos antes de o panic continuar subindo. São esses blocos que fazem um arquivo ser fechado mesmo quando o programa está caindo. Com `panic = "abort"` no `Cargo.toml` eles deixam de existir, e o binário encolhe.
+
+E a função `drop` da biblioteca, a que você chama para soltar um lock mais cedo? Ela está aqui, inteira:
+
+```rust rust="library/core/src/mem/mod.rs:1047,1048,1049,1050,1051" {1}
+pub const fn drop<T>(_x: T)
+where
+    T: [const] Destruct,
+{
+}
+```
+
+Corpo vazio. Ela recebe o valor por move, vira dona dele e termina. O resto é o mecanismo que você acabou de ver.

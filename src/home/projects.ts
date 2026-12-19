@@ -6,6 +6,6 @@ export const PROJECTS: Project[] = [
   { name: 'v8', dir: 'v8/src', href: url('/v8/'), names: 'ParseFunctionLiteral GenerateBytecode VisitSingleBytecode BuildCheckMaps TryMonomorphicCase EvacuateObject CompileLazy ' },
   { name: 'react', dir: 'packages/react-reconciler', href: url('/react/'), names: 'performUnitOfWork beginWork completeWork reconcileChildFibers renderWithHooks dispatchSetState getNextLanes commitRoot flushPassiveEffects ' },
   { name: 'go', dir: 'src/runtime', names: 'newproc schedule findRunnable gopark goready mallocgc gcStart stealWork ' },
-  { name: 'rust', dir: 'compiler', names: 'rustc_borrowck rustc_middle rustc_mir_build rustc_hir_typeck rustc_codegen_llvm ' },
+  { name: 'rust', dir: 'compiler', href: url('/rust/'), names: 'fully_expand_fragment try_mark_green demand_coerce mir_borrowck elaborate_drops collect_items_rec compile_codegen_unit ' },
   { name: 'kubernetes', dir: 'pkg/kubelet', names: 'syncLoop syncLoopIteration SyncPod HandlePodAdditions HandlePodCleanups scheduleOne ' },
 ];

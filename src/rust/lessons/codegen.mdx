@@ -1,0 +1,136 @@
+---
+title: "Entregar para o LLVM"
+part: 3
+order: 10
+description: "O crate é fatiado para várias threads trabalharem juntas. O preço aparece na otimização."
+quiz:
+  question: "Por que `codegen-units = 1` costuma deixar o programa mais rápido e a compilação mais lenta?"
+  options:
+    - text: "Porque liga um nível de otimização a mais."
+      correct: false
+      why: "O nível é o mesmo. Muda o tamanho do pedaço que o LLVM enxerga de cada vez."
+    - text: "Porque o LLVM vê o crate todo, mas numa thread só."
+      correct: true
+      why: "Com tudo no mesmo módulo há mais chance de inlining, e nada para dividir entre os núcleos."
+    - text: "Porque desliga a compilação incremental."
+      correct: false
+      why: "São opções separadas, ainda que as duas mexam no número de fatias."
+---
+
+## Fatias
+
+O LLVM otimiza um módulo por vez, e cada módulo ocupa uma thread. Para usar os núcleos da máquina, o rustc divide as funções do crate em **codegen units**, as CGUs. A primeira divisão segue os módulos do seu código. Se sobrarem fatias demais, as menores são fundidas:
+
+```rust rust="compiler/rustc_monomorphize/src/partitioning.rs:344,345,0,347" {2,4}
+let max_codegen_units = cx.tcx.sess.codegen_units().as_usize();
+while codegen_units.len() > max_codegen_units {
+    // ...
+    codegen_units.sort_by_key(|cgu| cmp::Reverse(cgu.size_estimate()));
+```
+
+O limite padrão é 16, ou 256 na compilação incremental. O motivo do número maior está num comentário ao lado do valor: com fatias pequenas, uma mudança de uma linha estraga menos coisa.
+
+```rust rust="compiler/rustc_session/src/session.rs:1186,1187,1188" {2}
+if self.opts.incremental.is_some() {
+    return CodegenUnits::Default(256);
+}
+```
+
+<Diagram id="rs-cgu">
+Uma thread escreve LLVM IR, e as outras otimizam cada módulo assim que ele fica pronto.
+</Diagram>
+
+A ordem em que as fatias são processadas também foi pensada. Elas são ordenadas por tamanho e depois intercaladas, uma grande e uma pequena, para que o LLVM nunca fique só com as enormes na mão, o que consumiria memória demais:
+
+```rust rust="compiler/rustc_codegen_ssa/src/base.rs:790,791,0,793,794" {2,5}
+let mut sorted_cgus = codegen_units.iter().collect::<Vec<_>>();
+sorted_cgus.sort_by_key(|cgu| cmp::Reverse(cgu.size_estimate()));
+// ...
+let (first_half, second_half) = sorted_cgus.split_at(sorted_cgus.len() / 2);
+first_half.iter().interleave(second_half.iter().rev()).copied().collect()
+```
+
+<Sources>
+<Src p="compiler/rustc_monomorphize/src/partitioning.rs#L201-L313">place_mono_items</Src>
+<Src p="compiler/rustc_monomorphize/src/partitioning.rs#L317-L509">merge_codegen_units</Src>
+<Src p="compiler/rustc_codegen_ssa/src/base.rs#L715-L916">codegen_crate</Src>
+</Sources>
+
+## Declarar, depois definir
+
+Cada fatia passa duas vezes pela sua lista. Na primeira só declara os nomes, na segunda escreve os corpos. Assim duas funções que se chamam mutuamente não dependem de ordem:
+
+```rust rust="compiler/rustc_codegen_llvm/src/base.rs:116,117,118,119,120,121,122,123,124,0,127,128,129" {3,12}
+let mono_items = cx.codegen_unit.items_in_deterministic_order(cx.tcx);
+for &(mono_item, data) in &mono_items {
+    mono_item.predefine::<Builder<'_, '_, '_>>(
+        &mut cx,
+        cgu_name.as_str(),
+        data.linkage,
+        data.visibility,
+    );
+}
+// ...
+for &(mono_item, item_data) in &mono_items {
+    mono_item.define::<Builder<'_, '_, '_>>(&mut cx, cgu_name.as_str(), item_data);
+}
+```
+
+A tradução do corpo é quase mecânica, já que a MIR foi desenhada perto do que o LLVM quer. Um bloco vira um bloco. Um `Add` vira um `add`:
+
+```rust rust="compiler/rustc_codegen_ssa/src/mir/rvalue.rs:901,902,903,904,905,906,907" {5}
+mir::BinOp::Add => {
+    if is_float {
+        bx.fadd(lhs, rhs)
+    } else {
+        bx.add(lhs, rhs)
+    }
+}
+```
+
+## O overflow que some
+
+Nem tudo é tradução. Pegue `fn mais_um(x: i32) -> i32 { x + 1 }`. Sem otimização, a MIR tem uma soma com teste e um `assert`, e o LLVM IR sai assim:
+
+```llvm
+%0 = call { i32, i1 } @llvm.sadd.with.overflow.i32(i32 %x, i32 1)
+%_2.1 = extractvalue { i32, i1 } %0, 1
+br i1 %_2.1, label %panic, label %bb1
+```
+
+Com `-O`, sobra isto:
+
+```llvm
+%_0 = add i32 %x, 1
+ret i32 %_0
+```
+
+A checagem de estouro vem ligada em debug e desligada em release, e a mesma MIR precisa servir aos dois: as funções genéricas da biblioteca padrão, por exemplo, já chegam prontas na sua máquina. Por isso quem decide é a geração de código, ao encontrar o `assert`:
+
+```rust rust="compiler/rustc_codegen_ssa/src/mir/block.rs:772,773,774,0,777,778,779" {1,2,6}
+if !bx.sess().overflow_checks() && msg.is_optional_overflow_check() {
+    const_cond = Some(expected);
+}
+// ...
+if const_cond == Some(expected) {
+    return helper.funclet_br(self, bx, target, mergeable_succ, &[]);
+}
+```
+
+Com a opção desligada, a condição é dada como satisfeita e o bloco de panic nunca é criado. O teste de limite do `v[i]` passa pela mesma função e fica, porque `is_optional_overflow_check` só vale para aritmética. Nesse caso, quem às vezes consegue eliminá-lo é o LLVM, ao provar que `i` nunca passa do tamanho.
+
+<Sources>
+<Src p="compiler/rustc_codegen_llvm/src/base.rs#L63-L222">compile_codegen_unit</Src>
+<Src p="compiler/rustc_codegen_ssa/src/mir/mod.rs#L203-L386">codegen_mir</Src>
+<Src p="compiler/rustc_codegen_ssa/src/mir/block.rs#L752-L857">codegen_assert_terminator</Src>
+</Sources>
+
+## Pular a fatia inteira
+
+Antes de gerar uma fatia, o rustc pergunta ao grafo de dependências se algo nela mudou desde a última vez. É a mesma `try_mark_green` da lição sobre queries. Se a fatia está verde, o arquivo objeto que ficou no disco é reaproveitado e o LLVM nem é chamado:
+
+```rust rust="compiler/rustc_codegen_ssa/src/base.rs:1283" {1}
+if tcx.dep_graph.try_mark_green(tcx, &dep_node).is_some() {
+```
+
+Nessa etapa é que se ganha mais tempo, porque o LLVM costuma ser a parte mais demorada de um `cargo build --release`. Também é por isso que uma função genérica muito usada atrapalha: suas cópias se espalham por várias fatias, e mudar uma linha dela invalida todas.

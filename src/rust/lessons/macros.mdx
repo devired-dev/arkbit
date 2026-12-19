@@ -1,0 +1,135 @@
+---
+title: "Macros somem primeiro"
+part: 1
+order: 2
+description: "`println!` é aberto antes de existir qualquer tipo. O laço que faz isso às vezes precisa adiar uma macro e voltar nela."
+quiz:
+  question: "Um `macro_rules!` tem duas regras que aceitariam a mesma chamada. O que acontece?"
+  options:
+    - text: "O compilador reclama da ambiguidade."
+      correct: false
+      why: "Existe um erro de ambiguidade, mas ele é para dúvidas dentro de uma regra. Entre regras, não há disputa."
+    - text: "Vale a primeira que encaixar, na ordem em que foram escritas."
+      correct: true
+      why: "try_match_macro devolve assim que uma regra dá certo. As de baixo nem são tentadas."
+    - text: "Vale a mais específica."
+      correct: false
+      why: "Ninguém compara regras por especificidade. Se a genérica vier antes, ela ganha."
+---
+
+## Pedaços de texto com nome
+
+O lexer do Rust é pequeno e vive separado do resto, num crate que nem conhece o compilador. Cada chamada a `advance_token` come um token e devolve só duas coisas, o tipo dele e quantos bytes ocupou:
+
+```rust rust="compiler/rustc_lexer/src/lib.rs:533,534,535,536" {3}
+pub fn advance_token(&mut self) -> Token {
+    let Some(first_char) = self.bump() else {
+        return Token::new(TokenKind::Eof, 0);
+    };
+```
+
+Macro trabalha nesse nível. O que ela recebe é uma sequência de tokens, e o que devolve também. Daí vem a liberdade de inventar sintaxe (`maior!(3, 9, 4)`, o SQL de algumas bibliotecas) e também a cegueira: na hora em que a macro roda ninguém sabe o tipo de nada.
+
+## Abrir até não sobrar
+
+Use esta de exemplo:
+
+```rust
+macro_rules! maior {
+    ($x:expr) => { $x };
+    ($x:expr, $($resto:expr),+) => {{
+        let (a, b) = ($x, maior!($($resto),+));
+        if a > b { a } else { b }
+    }};
+}
+```
+
+A segunda regra chama a própria macro, então abrir uma vez não basta. O rustc guarda as chamadas pendentes numa pilha e vai tirando de lá. Se a expansão trouxe outra macro, ela entra na mesma pilha.
+
+<Diagram id="rs-macro">
+`maior!(3, 9, 4)` aberta três vezes. Só a última usa a primeira regra.
+</Diagram>
+
+O `-Ztrace-macros` do nightly mostra cada passo, e vale a pena rodar quando uma macro sua se comporta mal:
+
+```text
+expanding `maior! { 3, 9, 4 }`
+to `{ let (a, b) = (3, maior! (9, 4)); if a > b { a } else { b } }`
+expanding `maior! { 9, 4 }`
+to `{ let (a, b) = (9, maior! (4)); if a > b { a } else { b } }`
+expanding `maior! { 4 }`
+to `4`
+```
+
+## A macro que ainda não apareceu
+
+Imagine que você chama `foo!()`, e quem define `foo` é outra macro que ainda não foi aberta. Na primeira tentativa o nome não existe. Seria injusto dar erro, já que ele pode surgir daqui a pouco. O laço lida com isso assim:
+
+```rust rust="compiler/rustc_expand/src/expand.rs:492,493,494,495,496,497,498,499,500,0,507,508" {3,7,8}
+loop {
+    let Some((invoc, ext)) = invocations.pop() else {
+        self.resolve_imports();
+        if undetermined_invocations.is_empty() {
+            break;
+        }
+        invocations = mem::take(&mut undetermined_invocations);
+        force = !progress;
+        progress = false;
+        // ...
+        continue;
+    };
+```
+
+```rust rust="compiler/rustc_expand/src/expand.rs:518,519,520,521,522,523,524,526,527,528,529" {7,8}
+match self.cx.resolver.resolve_macro_invocation(
+    &invoc,
+    eager_expansion_root,
+    force,
+) {
+    Ok(ext) => ext,
+    Err(Indeterminate) => {
+        undetermined_invocations.push((invoc, None));
+        continue;
+    }
+}
+```
+
+`Indeterminate` é a resposta "ainda não sei". A chamada vai para a fila das indecisas e o laço continua com as outras. Quando a pilha principal esvazia, as indecisas ganham nova chance. Se uma volta inteira passar sem progresso nenhum, `force` vira verdadeiro e aí, sim, sai o erro de macro não encontrada.
+
+<Sources>
+<Src p="compiler/rustc_expand/src/expand.rs#L471-L614">fully_expand_fragment</Src>
+<Src p="compiler/rustc_expand/src/expand.rs#L700-L1015">expand_invoc</Src>
+<Src p="compiler/rustc_resolve/src/macros.rs#L259-L360">resolve_macro_invocation</Src>
+</Sources>
+
+## Escolher a regra
+
+Sabendo qual macro é, falta decidir qual das regras usar. O código é bem literal:
+
+```rust rust="compiler/rustc_expand/src/mbe/macro_rules.rs:635,636,0,646,0,649,650,0,656,657,658,0,662,0,665" {1,9,11}
+for (i, rule) in rules.iter().enumerate() {
+    let MacroRule::Func { lhs, .. } = rule else { continue };
+    // ...
+    let result = tt_parser.parse_tt(&mut Cow::Borrowed(&parser), lhs, track);
+    // ...
+    match result {
+        Success(named_matches) => {
+            // ...
+            return Ok((i, rule, named_matches));
+        }
+        Failure => {
+        // ...
+        Ambiguity => {
+            // ...
+            return Err(CanRetry::Yes);
+```
+
+Tentou, encaixou, acabou. Se falhar, vai para a próxima. `Ambiguity` aparece quando, dentro de uma mesma regra, o casador chega num ponto em que dois caminhos serviriam e ele não volta atrás para testar. Um `$($a:ident)* $b:ident` provoca isso: ao ver um nome, não dá para saber se ele é mais um `$a` ou já é o `$b`.
+
+Depois da escolha, o `transcribe` copia o lado direito, trocando cada `$x` pelo que foi capturado. O resultado volta a ser analisado pelo parser, agora como código comum.
+
+<Sources>
+<Src p="compiler/rustc_expand/src/mbe/macro_rules.rs#L607-L680">try_match_macro</Src>
+<Src p="compiler/rustc_expand/src/mbe/macro_parser.rs#L687-L712">parse_tt</Src>
+<Src p="compiler/rustc_expand/src/mbe/transcribe.rs#L175-L301">transcribe</Src>
+</Sources>

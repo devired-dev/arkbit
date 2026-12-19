@@ -1,0 +1,134 @@
+---
+title: "MIR, o programa em passos curtos"
+part: 2
+order: 6
+description: "Nada de expressões aninhadas, nada de laços. Só blocos, atribuições e um pulo no fim."
+quiz:
+  question: "Na MIR de debug de `v[i]`, o que aparece antes da leitura?"
+  options:
+    - text: "Nada. A checagem de limite é feita pelo sistema operacional."
+      correct: false
+      why: "O sistema só reclama de páginas inválidas. Um índice um pouco além do fim passaria batido."
+    - text: "Uma comparação com o tamanho e um `assert`."
+      correct: true
+      why: "`Lt(i, len)` seguido de um `assert` que leva ao bloco da leitura ou ao panic."
+    - text: "Uma chamada à função `get`."
+      correct: false
+      why: "Para slices, o índice vira instruções da MIR direto. `get` é um método comum, que devolve `Option`."
+---
+
+## Desenhar a função
+
+```rust
+pub fn soma(v: &[i32]) -> i32 {
+    let mut total = 0;
+    let mut i = 0;
+    while i < v.len() {
+        total += v[i];
+        i += 1;
+    }
+    total
+}
+```
+
+Escrita assim, a função tem um laço, uma condição e uma indexação no meio de uma soma. Na MIR nada disso existe. Há blocos, cada um com uma lista de passos sem desvio, e no fim de cada bloco uma única decisão sobre para onde ir.
+
+<Diagram id="rs-cfg">
+A MIR de `soma` sem otimização. O laço é a seta que volta, e cada caixa de borda rosa pode terminar em panic.
+</Diagram>
+
+O bloco do meio, copiado da saída de `--emit=mir`:
+
+```rust
+bb2: {
+    _8 = copy _3;
+    _9 = PtrMetadata(copy _1);
+    _10 = Lt(copy _8, copy _9);
+    assert(move _10, "index out of bounds: ...") -> [success: bb3, unwind continue];
+}
+```
+
+`_1` é o parâmetro, `_0` é sempre o valor de retorno e o resto são variáveis suas ou temporários. `PtrMetadata` pega o tamanho que viaja junto com o ponteiro do slice. Três checagens que você não escreveu estão à vista no desenho: limite do índice, estouro da soma e estouro do `i`.
+
+## Poucas peças
+
+O vocabulário cabe numa tela. O fim de um bloco é um destes:
+
+```rust rust="compiler/rustc_middle/src/mir/syntax.rs:684,0,686,0,696,0,698,699,700,0,727,0,766,767,0,773,0,788,0,809,0,852,853,0,858" {3,5,11,13,18,22}
+pub enum TerminatorKind<'tcx> {
+    // ...
+    Goto { target: BasicBlock },
+    // ...
+    SwitchInt {
+        // ...
+        discr: Operand<'tcx>,
+        targets: SwitchTargets,
+    },
+    // ...
+    Return,
+    // ...
+    Drop {
+        place: Place<'tcx>,
+    // ...
+    },
+    // ...
+    Call {
+    // ...
+    },
+    // ...
+    Assert {
+        cond: Operand<'tcx>,
+    // ...
+    },
+```
+
+Para o borrow checker, a distinção mais útil está nos operandos. Cada uso de um valor precisa dizer se é cópia ou se é move:
+
+```rust rust="compiler/rustc_middle/src/mir/syntax.rs:1303,0,1308,0,1327,0,1330" {3,5}
+pub enum Operand<'tcx> {
+    // ...
+    Copy(Place<'tcx>),
+    // ...
+    Move(Place<'tcx>),
+    // ...
+    Constant(Box<ConstOperand<'tcx>>),
+```
+
+No código-fonte `f(x)` não mostra a diferença. Ela depende de o tipo de `x` ser `Copy`, e a construção da MIR resolve isso de uma vez.
+
+<Sources>
+<Src p="compiler/rustc_middle/src/mir/syntax.rs#L684-L969">TerminatorKind</Src>
+<Src p="compiler/rustc_middle/src/mir/syntax.rs#L1363-L1488">Rvalue, o lado direito de uma atribuição</Src>
+<Src p="compiler/rustc_mir_build/src/builder/mod.rs#L450-L575">construct_fn</Src>
+</Sources>
+
+## Uma MIR com fases
+
+A MIR de uma função é a mesma estrutura do começo ao fim, modificada por uma sequência de passes. O que muda é o que se pode supor dela. Logo depois de construída, ela ainda guarda os lifetimes e serve ao borrow checker. Em seguida vêm os passes obrigatórios, que abaixam o nível:
+
+```rust rust="compiler/rustc_mir_transform/src/lib.rs:644,645,0,652,0,663,664,0,666" {4,7}
+fn run_runtime_lowering_passes<'tcx>(tcx: TyCtxt<'tcx>, body: &mut Body<'tcx>) {
+    let passes: &[&dyn MirPass<'tcx>] = &[
+        // ...
+        &elaborate_drops::ElaborateDrops,
+        // ...
+        &elaborate_box_derefs::ElaborateBoxDerefs,
+        &coroutine::StateTransform,
+    // ...
+    ];
+```
+
+Você vai ver os dois marcados de perto: `ElaborateDrops` na lição sobre drop, e `StateTransform` na de async. Depois deles rodam as otimizações, umas quarenta, entre elas inlining (`Inline`) e eliminação de contas repetidas (`GVN`). Vale a pena otimizar aqui, antes do LLVM, porque uma função genérica tem uma MIR só. Melhorá-la uma vez melhora todas as cópias que vão sair dela.
+
+Há uma curiosidade de implementação nesse caminho. Para passar a MIR de uma fase à outra sem copiar, o rustc a rouba:
+
+```rust rust="compiler/rustc_mir_transform/src/lib.rs:467" {1}
+let mut body = tcx.mir_built(def).steal();
+```
+
+Quem tentar ler a versão antiga depois do `steal` derruba o compilador. É uma regra de posse, feita à mão, dentro do compilador que as popularizou.
+
+<Sources>
+<Src p="compiler/rustc_mir_transform/src/lib.rs#L644-L668">Passes obrigatórios</Src>
+<Src p="compiler/rustc_mir_transform/src/lib.rs#L687-L774">Passes de otimização</Src>
+</Sources>
