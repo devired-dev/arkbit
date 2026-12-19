@@ -1,9 +1,0 @@
----
-import { url } from '~/site/url';
-import Lesson from '~/lesson/Lesson.astro';
-import { trackPaths } from '~/lesson/track';
-import { REACT_PARTS, getReactLessons } from '~/react/track';
-export const getStaticPaths = async () => trackPaths(await getReactLessons());
-const { lesson, neighbors } = Astro.props;
----
-<Lesson lesson={lesson} area="React" neighbors={neighbors} end={{ label: 'Fim da trilha', title: 'Rever as lições', href: url('/react/') }} up={{ label: REACT_PARTS[lesson.part - 1].title, href: url('/react/') }} crumbs={[{ label: 'react', href: url('/react/') }, { label: lesson.title }]} />

@@ -1,9 +1,0 @@
----
-import { url } from '~/site/url';
-import Lesson from '~/lesson/Lesson.astro';
-import { trackPaths } from '~/lesson/track';
-import { GHC_PARTS, getGhcLessons } from '~/ghc/track';
-export const getStaticPaths = async () => trackPaths(await getGhcLessons());
-const { lesson, neighbors } = Astro.props;
----
-<Lesson lesson={lesson} area="GHC" neighbors={neighbors} end={{ label: 'Fim da trilha', title: 'Rever as lições', href: url('/ghc/') }} up={{ label: GHC_PARTS[lesson.part - 1].title, href: url('/ghc/') }} crumbs={[{ label: 'ghc', href: url('/ghc/') }, { label: lesson.title }]} />
