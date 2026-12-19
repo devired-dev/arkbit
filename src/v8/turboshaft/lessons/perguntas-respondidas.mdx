@@ -2,7 +2,7 @@
 title: "Perguntas já respondidas"
 part: 3
 order: 11
-description: "O `for` pergunta se `i < length`. O acesso `v[i]` pergunta a mesma coisa. O compilador nota, e a segunda desaparece."
+description: "O `for` já garantiu que `i < length`, então conferir isso de novo ao ler `v[i]` é desperdício. Veja como o compilador percebe e remove a segunda checagem."
 quiz:
   question: "Você troca `i < v.length` por `i < n`, com `n` vindo de um argumento. O teste de limite de `v[i]` ainda some?"
   options:
