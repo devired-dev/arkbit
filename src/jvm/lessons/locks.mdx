@@ -1,0 +1,103 @@
+---
+title: "Como funciona o synchronized"
+part: 4
+order: 14
+description: "Travar um objeto custa pouco quando ninguém mais quer o mesmo objeto. Quando duas threads disputam, a JVM precisa de uma estrutura maior, e o preço sobe bastante."
+quiz:
+  question: "Um método `synchronized` é usado por uma thread só. O que a JVM faz ao entrar nele?"
+  options:
+    - text: "Nada, porque ela sabe que só existe uma thread usando."
+      correct: false
+      why: "Em geral ela não tem como saber. Outra thread pode aparecer a qualquer momento."
+    - text: "Pede ao sistema operacional para criar um lock."
+      correct: false
+      why: "Isso só seria necessário se alguma thread tivesse de dormir à espera da outra."
+    - text: "Muda dois bits no cabeçalho do objeto com uma instrução atômica."
+      correct: true
+      why: "É o caminho rápido. Nenhuma estrutura extra é criada."
+---
+
+## Dois bits
+
+Qualquer objeto Java pode ser usado num `synchronized`. Seria caro reservar um lock para cada um, já que a maioria nunca vai precisar. Então a JVM usa os dois últimos bits do cabeçalho, aquele mark word da lição sobre [objetos](/jvm/objeto/):
+
+```cpp jdk="src/hotspot/share/oops/markWord.hpp:59,60,61"
+//    [header          | 00]  locked             locked regular object header (fast-locking in use)
+//    [header          | 01]  unlocked           regular object header
+//    [ptr             | 10]  monitor            inflated lock (header is swapped out, UseObjectMonitorTable == false)
+```
+
+<Diagram id="j-trava">
+Enquanto não há disputa, o objeto só alterna entre `01` e `00`.
+</Diagram>
+
+Para travar, a thread tenta trocar `01` por `00` com um **CAS**, uma instrução que só escreve se o valor ainda for o esperado. Se duas threads tentarem juntas, uma consegue e a outra fica sabendo que perdeu:
+
+```cpp jdk="src/hotspot/cpu/x86/macroAssembler_x86.cpp:9669,9670,9671,9672,9673,9674" {5-6}
+// Try to lock. Transition lock bits 0b01 => 0b00
+movptr(tmp, reg_rax);
+andptr(tmp, ~(int32_t)markWord::unlocked_value);
+orptr(reg_rax, markWord::unlocked_value);
+lock(); cmpxchgptr(tmp, Address(obj, oopDesc::mark_offset_in_bytes()));
+jcc(Assembler::notEqual, slow);
+```
+
+Falta anotar quem é o dono. Cada thread tem uma listinha própria, o *lock stack*, com os objetos que travou:
+
+```cpp jdk="src/hotspot/cpu/x86/macroAssembler_x86.cpp:9680,9681,9682,9683" {2}
+// After successful lock, push object on lock-stack.
+movptr(Address(thread, top), obj);
+incrementl(top, oopSize);
+movl(Address(thread, JavaThread::lock_stack_top_offset()), top);
+```
+
+Cabem 8 nela. Na saída do bloco, a thread retira o objeto da lista e devolve o `01`.
+
+<Sources>
+<Src p="src/hotspot/cpu/x86/macroAssembler_x86.cpp#L9624-L9684">MacroAssembler::lightweight_lock</Src>
+<Src p="src/hotspot/share/runtime/lockStack.hpp#L42-L130">A lista de locks da thread</Src>
+</Sources>
+
+## Quando há fila
+
+Se o objeto já estiver travado por outra thread, dois bits não bastam. É preciso guardar quem está esperando. A JVM cria um **ObjectMonitor**, muda os bits para `10` e passa a usar essa estrutura. O nome disso é *inflar* o lock.
+
+A thread que perdeu não vai dormir de imediato:
+
+```cpp jdk="src/hotspot/share/runtime/objectMonitor.cpp:932,933,0,936,937,0,948,0,951,952,0,954" {2,7}
+// Try the lock - TATAS
+if (try_lock(current) == TryLockResult::Success) {
+  // ...
+  return;
+}
+// ...
+if (try_spin(current)) {
+  // ...
+  return;
+}
+// ...
+// The Spin failed -- Enqueue and park the thread ...
+```
+
+Ela tenta de novo, depois insiste por um curto período sem largar a CPU. Muitos blocos `synchronized` terminam em poucos nanossegundos, e dormir custaria muito mais do que esperar acordada. Se não der certo, ela entra na fila e pede ao sistema operacional para dormir até ser chamada.
+
+Chamar `wait()` também infla o lock, mesmo sem disputa, porque é preciso um lugar para registrar quem está esperando.
+
+<Sources>
+<Src p="src/hotspot/share/runtime/objectMonitor.cpp#L929-L1077">ObjectMonitor::enter_internal</Src>
+<Src p="src/hotspot/share/runtime/lightweightSynchronizer.cpp#L659-L718">Do caminho rápido ao monitor</Src>
+</Sources>
+
+## Quanto custa a disputa
+
+Fiz 20 milhões de incrementos num contador dentro de um `synchronized`. O trabalho total é o mesmo, só muda em quantas threads foi dividido:
+
+| Threads | Tempo |
+| --- | --- |
+| 1 | 99 ms |
+| 2 | 724 ms |
+| 8 | 1.167 ms |
+
+Dividir o trabalho deixou tudo mais lento. As threads nunca avançam juntas, porque só uma pode estar no bloco, e ainda gastam tempo passando o lock de uma para a outra.
+
+Num caso como este, um `LongAdder` ou um contador por thread resolvem melhor. Um `synchronized` que quase nunca encontra outra thread pode ficar como está. Ele custou uns 5 nanossegundos por vez.

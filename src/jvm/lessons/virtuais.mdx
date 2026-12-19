@@ -1,0 +1,106 @@
+---
+title: "Threads virtuais"
+part: 4
+order: 15
+description: "Com threads virtuais, um programa pode ter cem mil tarefas esperando ao mesmo tempo. Aqui mostramos para onde vai a pilha de cada uma enquanto ela dorme."
+quiz:
+  question: "Uma thread virtual chama `Thread.sleep(1000)`. O que acontece com a thread do sistema operacional que a estava executando?"
+  options:
+    - text: "Dorme junto, por um segundo."
+      correct: false
+      why: "É o que aconteceria com uma thread comum. Evitar isso é o motivo de existirem threads virtuais."
+    - text: "Fica livre para executar outra thread virtual."
+      correct: true
+      why: "A pilha da que dormiu vai para a heap. Quando chegar a hora, ela continua em qualquer thread que esteja livre."
+    - text: "É encerrada, e outra é criada depois."
+      correct: false
+      why: "Criar threads do sistema toda hora é justamente o que se quer evitar. As mesmas poucas são reaproveitadas."
+---
+
+## Cem mil pessoas esperando
+
+Servidores passam boa parte do tempo à espera: do banco de dados, da rede, do disco. Com threads comuns, cada tarefa parada ocupa uma thread do sistema operacional. Elas são caras de criar, e milhares já pesam.
+
+Uma **thread virtual** só usa uma thread do sistema enquanto está executando. Criei 100 mil, cada uma dormindo um segundo:
+
+```java
+try (var ex = Executors.newVirtualThreadPerTaskExecutor()) {
+    for (int i = 0; i < 100_000; i++)
+        ex.submit(() -> { Thread.sleep(1000); return 0; });
+}
+```
+
+Terminou em 1,29 segundo. Enquanto todas dormiam, o processo tinha só 36 threads do sistema, e nessa conta entram as do coletor e as dos compiladores.
+
+## Subir e descer
+
+As threads do sistema que executam as virtuais são chamadas de **carriers**. Por padrão, a JVM usa uma para cada núcleo da CPU. Executar uma thread virtual é montá-la num carrier, deixar rodar e desmontar:
+
+```java jdk="src/java.base/share/classes/java/lang/VirtualThread.java:295,296,297,298,299,300,301,302,303,304,305" {1,3,5}
+mount();
+try {
+    cont.run();
+} finally {
+    unmount();
+    if (cont.isDone()) {
+        afterDone();
+    } else {
+        afterYield();
+    }
+}
+```
+
+O `cont` é uma *continuation*: um trecho de execução que pode ser pausado e retomado. O `cont.run()` volta em dois casos. Ou a tarefa terminou, ou ela quis esperar por alguma coisa.
+
+Quando a tarefa quer esperar, é ela mesma que sai:
+
+```java jdk="src/java.base/share/classes/java/lang/VirtualThread.java:743,744,745,0,754,755,756,757,758,759" {3}
+setState(PARKING);
+try {
+    yielded = yieldContinuation();
+  // ...
+}
+
+// park on the carrier thread when pinned
+if (!yielded) {
+    parkOnCarrierThread(false, 0);
+}
+```
+
+<Diagram id="j-virtual">
+A V1 começou num carrier, dormiu e voltou em outro. O código dela não percebe a diferença.
+</Diagram>
+
+<Sources>
+<Src p="src/java.base/share/classes/java/lang/VirtualThread.java#L267-L306">VirtualThread.runContinuation</Src>
+<Src p="src/java.base/share/classes/java/lang/VirtualThread.java#L734-L760">VirtualThread.park</Src>
+</Sources>
+
+## Para onde vai a pilha
+
+Uma thread pausada no meio de três métodos precisa lembrar de todos: as variáveis, o ponto em que cada um parou. Isso tudo está na pilha, e o carrier vai precisar da pilha para outra tarefa.
+
+A JVM resolve copiando. Os quadros da thread virtual vão para um objeto comum na heap, o *stack chunk*:
+
+```cpp jdk="src/hotspot/share/runtime/continuationFreezeThaw.cpp:786,787,788" {3}
+intptr_t* from = _cont_stack_top - frame::metadata_words_at_bottom;
+intptr_t* to   = chunk_top - frame::metadata_words_at_bottom;
+copy_to_chunk(from, to, cont_size() + frame::metadata_words_at_bottom);
+```
+
+Essa operação se chama *freeze*. Para voltar, o *thaw* copia de novo para a pilha do carrier. E ele traz só os quadros do topo. Os outros vão sendo trazidos conforme os métodos retornam, porque muitas vezes a tarefa volta a dormir antes de precisar deles.
+
+Como o *stack chunk* é um objeto qualquer, ele ocupa só o necessário, e o coletor de lixo cuida dele. Uma thread comum reserva a pilha inteira logo de saída.
+
+<Sources>
+<Src p="src/hotspot/share/runtime/continuationFreezeThaw.cpp#L753-L850">freeze_fast_copy</Src>
+<Src p="src/java.base/share/classes/jdk/internal/vm/Continuation.java#L232-L395">O lado Java da continuation</Src>
+</Sources>
+
+## Quando ela não consegue sair
+
+Há situações em que a pilha não pode ser copiada. Se existir código nativo no meio dela, por exemplo, pode haver ponteiros para endereços que mudariam. A thread fica presa ao carrier, ou *pinned*, e o `parkOnCarrierThread` do trecho acima entra em ação: o carrier dorme junto.
+
+Antes do JDK 24, entrar num `synchronized` também prendia a thread, e muita biblioteca precisou trocar os seus por `ReentrantLock`. Na versão que estamos lendo, isso não acontece mais.
+
+Threads virtuais também não aceleram contas. Se a tarefa usa a CPU o tempo todo, o limite continua sendo o número de núcleos. O ganho aparece quando há muita coisa esperando.

@@ -1,0 +1,92 @@
+---
+title: "Parar todas as threads"
+part: 4
+order: 13
+description: "Às vezes a JVM precisa que o programa inteiro pare por um instante. Ela não consegue forçar ninguém: cada thread é que confere, de tempos em tempos, se deve parar."
+quiz:
+  question: "Uma pausa demorou 80 ms, mas o coletor só trabalhou 5 ms. O que pode explicar o resto?"
+  options:
+    - text: "Alguma thread demorou a chegar num ponto em que podia parar."
+      correct: true
+      why: "As outras ficam paradas esperando por ela. Esse tempo aparece no log como \"Reaching safepoint\"."
+    - text: "O log soma as pausas de todas as threads."
+      correct: false
+      why: "O valor é o tempo decorrido da pausa, e não a soma por thread."
+    - text: "As threads levam esse tempo para voltar a rodar."
+      correct: false
+      why: "Acordar as threads custa alguns microssegundos. O log mostra isso em separado, e costuma ser o menor dos números."
+---
+
+## Por que parar
+
+Na coleta da lição anterior, os objetos mudaram de lugar. Se uma thread estivesse no meio de uma leitura, poderia usar um endereço que já não vale. Para copiar com segurança, a JVM precisa que todas as threads parem num ponto conhecido, em que ela saiba dizer onde está cada referência. Esse ponto é o **safepoint**.
+
+O coletor é o motivo mais comum, mas outras operações usam o mesmo mecanismo, como tirar um *heap dump*.
+
+## Um pedido, e não uma ordem
+
+A JVM não congela as threads à força. Ela liga um aviso em cada uma e espera:
+
+```cpp jdk="src/hotspot/share/runtime/safepoint.cpp:317,318,319,320" {3}
+for (JavaThreadIteratorWithHandle jtiwh; JavaThread *cur = jtiwh.next(); ) {
+  // Make sure the threads start polling, it is time to yield.
+  SafepointMechanism::arm_local_poll(cur);
+}
+```
+
+Cabe ao código que está rodando conferir esse aviso. O interpretador olha em desvios e retornos. Nos métodos compilados, o C2 coloca a conferência em dois lugares. Um é a saída do método, que vimos no código de `dobra`:
+
+```ir
+cmp  rsp, [r15+0x28]        // o aviso está ligado?
+ja   parar
+ret
+```
+
+O outro é nos laços. Na função `soma`, aparece como uma leitura que não serve para mais nada:
+
+```ir
+mov  r8, [r15+0x30]
+test [r8], eax
+```
+
+`r15` aponta para os dados da thread atual. Normalmente, esse endereço pode ser lido sem problema. Para pedir a parada, a JVM troca por outro que não pode. A leitura falha, o sistema operacional avisa a JVM, e ela estaciona a thread. Quando ninguém quer parar, o custo é de duas leituras.
+
+<Diagram id="j-safepoint">
+A thread 1 para logo. A thread 2 estava num laço longo e atrasou todo mundo.
+</Diagram>
+
+<Sources>
+<Src p="src/hotspot/share/runtime/safepoint.cpp#L272-L326">arm_safepoint, com a explicação de cada caso</Src>
+<Src p="src/hotspot/share/runtime/safepoint.cpp#L195-L270">A espera por todas as threads</Src>
+</Sources>
+
+## Laços que não perguntam
+
+Conferir o aviso a cada volta atrapalha um laço apertado. Por muito tempo, o C2 simplesmente não conferia em laços com contador `int`. Um laço enorme desses podia segurar a JVM inteira por centenas de milissegundos.
+
+Hoje ele divide o laço em dois. O de dentro roda sem conferir, e o de fora confere de tempos em tempos. Dá para ver o limite no código de máquina de `soma`:
+
+```ir
+mov  ebx, 16000             // no máximo 16.000 elementos por vez
+```
+
+São 1.000 voltas de 16 elementos. O número vem da opção `LoopStripMiningIter`, que o G1 define como 1.000:
+
+```cpp jdk="src/hotspot/share/gc/g1/g1Arguments.cpp:233,234,235" {2}
+if (FLAG_IS_DEFAULT(LoopStripMiningIter)) {
+  FLAG_SET_DEFAULT(LoopStripMiningIter, 1000);
+}
+```
+
+## Medindo
+
+Com `-Xlog:safepoint`, cada parada vira uma linha. Esta veio de um programa com uma thread presa num laço:
+
+```text
+Safepoint "G1CollectFull",
+  Reaching safepoint:   71.887 ns
+  At safepoint:      4.211.514 ns
+  Leaving safepoint:     4.078 ns
+```
+
+Levou 0,07 ms para todas pararem e pouco mais de 4 ms para coletar. Se um dia a sua aplicação tiver pausas que o coletor não explica, o primeiro número é um bom lugar para procurar.

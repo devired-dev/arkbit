@@ -1,0 +1,118 @@
+---
+title: "Qual método chamar?"
+part: 2
+order: 5
+description: "Quando você escreve `animal.som()`, a JVM só descobre qual `som` executar na hora, olhando o objeto. Esta lição mostra como ela faz isso depressa."
+quiz:
+  question: "Um laço chama `forma.area()`. Em qual caso a JVM tem mais dificuldade para deixar a chamada rápida?"
+  options:
+    - text: "Quando todos os objetos são da mesma classe."
+      correct: false
+      why: "É o melhor caso. Ela pode apostar nessa classe e colar o código do método ali mesmo."
+    - text: "Quando aparecem duas classes, meio a meio."
+      correct: false
+      why: "O C2 ainda dá conta: testa uma, testa a outra, e cola os dois métodos."
+    - text: "Quando três classes aparecem com a mesma frequência."
+      correct: true
+      why: "Sem uma classe dominante, o C2 desiste de colar o código e faz a busca em tempo de execução."
+---
+
+## Uma pergunta que só o objeto responde
+
+```java
+int ouve(Animal a) { return a.som(); }
+```
+
+Olhando só para essa linha, não há como saber qual método vai rodar. Pode ser o `som` de `Animal`, de `Gato` ou de uma classe que ainda nem foi carregada. A resposta depende do objeto que chegar.
+
+Para a maioria das classes, a JVM resolve isso com uma tabela chamada **vtable**. Cada classe tem a sua, com um ponteiro para cada método que pode ser sobrescrito. `Gato` começa com uma cópia da tabela de `Animal` e troca apenas as entradas dos métodos que reescreveu. O `som` fica na mesma posição nas duas.
+
+<Diagram id="j-vtable">
+O caminho tem três passos: do objeto para a classe, da classe para a entrada da tabela, e dela para o código.
+</Diagram>
+
+No interpretador, esses passos aparecem quase na mesma ordem:
+
+```cpp jdk="src/hotspot/cpu/x86/templateTable_x86.cpp:3253,3254,0,3258,3259,0,3262" {2,5,7}
+// get receiver klass
+__ load_klass(rax, recv, rscratch1);
+// ...
+// get target Method* & entry point
+__ lookup_virtual_method(rax, index, method);
+// ...
+__ jump_from_interpreted(method, rdx);
+```
+
+E a busca na tabela é uma única leitura de memória:
+
+```cpp jdk="src/hotspot/cpu/x86/macroAssembler_x86.cpp:3863,3864,3865,3866"
+Address vtable_entry_addr(recv_klass,
+                          vtable_index, Address::times_ptr,
+                          base + vtableEntry::method_offset());
+movptr(method_result, vtable_entry_addr);
+```
+
+Com interfaces é mais trabalhoso. Uma classe pode implementar várias, então o método não tem posição fixa. A JVM precisa antes achar a tabela daquela interface, a **itable**.
+
+<Sources>
+<Src p="src/hotspot/share/oops/klassVtable.cpp#L382-L535">Como a tabela do filho é montada a partir da do pai</Src>
+<Src p="src/hotspot/cpu/x86/templateTable_x86.cpp#L3221-L3263">invokevirtual no interpretador</Src>
+</Sources>
+
+## Lembrar da última vez
+
+Na prática, quase todo ponto do programa recebe sempre a mesma classe. O código compilado aproveita isso com um **inline cache**: ele guarda a classe que apareceu da primeira vez e chama direto o método dela. Antes de executar, confere se o objeto novo é mesmo daquela classe.
+
+Quando não é, a JVM precisa decidir o que fazer com aquele ponto do código:
+
+```cpp jdk="src/hotspot/share/code/compiledIC.cpp:270,271,272,273,274,275,276,277,278,279,280,281,282,283" {1-3,9,13}
+if (is_megamorphic()) {
+  // Terminal state for the inline cache
+  return;
+}
+
+if (is_speculated_klass(receiver_klass)) {
+  // If the speculated class matches the receiver klass, we can speculate that will
+  // continue to be the case with a monomorphic inline cache
+  set_to_monomorphic();
+} else {
+  // If the dynamic type speculation fails, we try to transform to a megamorphic state
+  // for the inline cache using stubs to dispatch in tables
+  set_to_megamorphic(call_info);
+}
+```
+
+*Monomorphic* quer dizer que só se viu uma classe ali. *Megamorphic* quer dizer que já apareceu mais de uma, e a partir daí a chamada passa a usar a tabela. Repare no primeiro `if`: depois de virar megamórfica, a chamada não volta atrás.
+
+## Duas classes, tudo bem. Três, nem tanto
+
+O C2 vai além. Ele consulta o que o programa fez até ali e, se viu uma ou duas classes, **cola o corpo dos métodos** no lugar da chamada:
+
+```cpp jdk="src/hotspot/share/opto/doCall.cpp:254,255,256,257,258,259,260" {2-3}
+if (receiver_method == nullptr &&
+    (have_major_receiver || morphism == 1 ||
+     (morphism == 2 && UseBimorphicInlining))) {
+  // receiver_method = profile.method();
+  // Profiles do not suggest methods now.  Look it up in the major receiver.
+  receiver_method = callee->resolve_invoke(jvms->method()->holder(),
+                                                profile.receiver(0));
+```
+
+Medi a soma das áreas de mil formas geométricas, repetida 20 mil vezes:
+
+| Classes no array | Tempo |
+| --- | --- |
+| Só `Quadrado` | 13 ms |
+| `Quadrado` e `Circulo` | 13 ms |
+| Três classes, misturadas | de 43 a 71 ms |
+
+A conta de cada área é mínima nos três casos. O que muda é que, com três classes, o C2 não consegue mais colar o código, e cada elemento custa uma chamada de verdade.
+
+<Note>
+Isso não é motivo para evitar interfaces. Fora de laços muito quentes, a diferença some no meio do resto do programa.
+</Note>
+
+<Sources>
+<Src p="src/hotspot/share/code/compiledIC.cpp#L204-L284">Os estados do inline cache</Src>
+<Src p="src/hotspot/share/opto/doCall.cpp#L89-L402">Como o C2 decide o que colar</Src>
+</Sources>

@@ -1,0 +1,11 @@
+{
+  "Object.hashCode()": "src/hotspot/share/runtime/synchronizer.cpp#L989",
+  "parkOnCarrierThread": "src/java.base/share/classes/java/lang/VirtualThread.java#L813",
+  "too_many_traps": "src/hotspot/share/opto/compile.cpp#L4150",
+  "forward_to_atomic": "src/hotspot/share/oops/oop.inline.hpp#L319",
+  "LoopStripMiningIter": "src/hotspot/share/opto/c2_globals.hpp#L814",
+  "transform": "src/hotspot/share/opto/phaseX.cpp#L676",
+  "Ideal": "src/hotspot/share/opto/mulnode.cpp#L244",
+  "-XX:MaxGCPauseMillis": "src/hotspot/share/gc/shared/gc_globals.hpp#L385",
+  "-XX:+UseCompactObjectHeaders": "src/hotspot/share/runtime/globals.hpp#L131"
+}

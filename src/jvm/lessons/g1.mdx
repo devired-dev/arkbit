@@ -1,0 +1,105 @@
+---
+title: "G1, o coletor de lixo"
+part: 4
+order: 12
+description: "O coletor padrão da JVM divide a memória em regiões e limpa primeiro as que têm mais lixo. Acompanhamos uma coleta real, que liberou 138 MB em menos de dois milissegundos."
+quiz:
+  question: "Uma coleta jovem encontra 140 MB de objetos, mas só 5 MB ainda estão em uso. O que mais pesa no tempo da pausa?"
+  options:
+    - text: "Os 135 MB de lixo, que precisam ser apagados um por um."
+      correct: false
+      why: "O G1 nem olha para eles. As regiões inteiras são devolvidas de uma vez."
+    - text: "Os 140 MB, porque a heap inteira é percorrida."
+      correct: false
+      why: "Numa coleta jovem, a maior parte da heap fica de fora."
+    - text: "Os 5 MB em uso, que precisam ser encontrados e copiados."
+      correct: true
+      why: "Copiar os vivos é o trabalho pesado. Se quase tudo já morreu, a coleta é rápida."
+---
+
+## Regiões
+
+O G1 corta a heap em **regiões** do mesmo tamanho. No meu teste, com 256 MB de heap, cada uma tinha 1 MB. Uma região pode ser do *eden*, onde nascem os objetos, *survivor*, onde ficam os que passaram por alguma coleta, ou *antiga*. O papel dela muda com o tempo.
+
+<Diagram id="j-regioes">
+Cada quadrado é uma região. Clique nos momentos para ver o que uma coleta faz com elas.
+</Diagram>
+
+## Uma coleta de verdade
+
+Esta é uma coleta do programa que cria milhões de arrays, com `-Xlog:gc*`:
+
+```text
+GC(3) Pause Young (Normal) (G1 Evacuation Pause)
+GC(3) Using 5 workers of 10 for evacuation
+GC(3)   Evacuate Collection Set: 0,98ms
+GC(3) Eden regions: 140->0(139)
+GC(3) Survivor regions: 4->5(18)
+GC(3) Old regions: 2->2
+GC(3) Pause Young (Normal) (G1 Evacuation Pause) 144M->6M(242M) 1,430ms
+```
+
+Lendo de cima para baixo: o programa parou, cinco threads trabalharam juntas, as 140 regiões do eden ficaram vazias e os sobreviventes couberam em 5. De 144 MB, sobraram 6. Tudo levou 1,4 milissegundo.
+
+É rápido porque o G1 não apaga o lixo. Ele copia o que está vivo para outro lugar e devolve as regiões antigas inteiras. Esta é a parte da cópia:
+
+```cpp jdk="src/hotspot/share/gc/g1/g1ParScanThreadState.cpp:490,0,516,0,523,524,0,533,534,535,536" {1,3,5}
+HeapWord* obj_ptr = _plab_allocator->plab_allocate(dest_attr, word_sz, node_index);
+// ...
+Copy::aligned_disjoint_words(cast_from_oop<HeapWord*>(old), obj_ptr, word_sz);
+// ...
+const oop forward_ptr = old->forward_to_atomic(obj, old_mark, memory_order_relaxed);
+if (forward_ptr == nullptr) {
+  // ...
+  if (dest_attr.is_young()) {
+    if (age < markWord::max_age) {
+      age++;
+      obj->incr_age();
+```
+
+Primeiro ele reserva um espaço novo, depois copia os bytes. Em seguida deixa no objeto antigo um aviso com o endereço novo. Se outra referência apontar para lá, o coletor encontra o aviso e só corrige o ponteiro. Duas threads podem chegar ao mesmo objeto juntas, e o `forward_to_atomic` decide quem ganhou.
+
+O `age++` conta a quantas coletas o objeto sobreviveu. Essa idade mora nos 4 bits do cabeçalho que vimos na lição sobre [objetos](/jvm/objeto/), e por isso vai no máximo até 15. Quem chega ao limite vai para uma região antiga. Se as survivors enchem, isso acontece antes.
+
+<Sources>
+<Src p="src/hotspot/share/gc/g1/g1YoungCollector.cpp#L1088-L1153">G1YoungCollector::collect</Src>
+<Src p="src/hotspot/share/gc/g1/g1ParScanThreadState.cpp#L461-L558">do_copy_to_survivor_space</Src>
+</Sources>
+
+## Ponteiros que vêm de longe
+
+Para coletar só o eden, o G1 precisa saber quem aponta para lá. Um objeto antigo pode guardar uma referência para um objeto novo, e percorrer a heap toda para descobrir isso estragaria a ideia.
+
+A solução é anotar na hora em que a referência é escrita. Toda vez que o seu código faz `a.campo = b`, a JVM executa umas instruções a mais, a **write barrier**. Ela começa perguntando se os dois objetos estão na mesma região:
+
+```cpp jdk="src/hotspot/cpu/x86/gc/g1/g1BarrierSetAssembler_x86.cpp:246,247,248,249,250" {3-5}
+// Does store cross heap regions?
+__ movptr(tmp, store_addr);                                    // tmp := store address
+__ xorptr(tmp, new_val);                                       // tmp := store address ^ new value
+__ shrptr(tmp, G1HeapRegion::LogOfHRGrainBytes);               // ((store address ^ new value) >> LogOfHRGrainBytes) == 0?
+__ jcc(Assembler::equal, done);
+```
+
+O XOR zera os bits iguais dos dois endereços. Se só sobrarem diferenças dentro do tamanho de uma região, não há nada para anotar. Como objetos criados juntos costumam ficar perto, muitas escritas terminam aí.
+
+## As regiões antigas
+
+Com o tempo, as regiões antigas também acumulam lixo. Para descobrir quanto, o G1 percorre os objetos vivos **enquanto o programa roda**. Neste outro teste, com a heap quase cheia:
+
+```text
+GC(4) Concurrent Mark From Roots 14,890ms
+GC(4) Pause Remark 189M->188M(256M) 0,413ms
+GC(4) Concurrent Rebuild Remembered Sets and Scrub Regions 8,085ms
+GC(4) Pause Cleanup 198M->198M(256M) 0,027ms
+```
+
+Foram 23 ms de trabalho em paralelo e menos de meio milissegundo com o programa parado. Nas coletas seguintes, chamadas de mistas, o G1 junta ao eden as regiões antigas com mais lixo.
+
+Ele tenta manter cada pausa dentro de uma meta, que por padrão é de 200 ms. É uma meta, não uma promessa. Dá para mudar com `-XX:MaxGCPauseMillis`, mas pausas menores costumam significar coletas mais frequentes.
+
+<Sources>
+<Src p="src/hotspot/share/gc/g1/g1ConcurrentMarkThread.cpp#L271-L312">As fases da marcação concorrente</Src>
+<Src p="src/hotspot/cpu/x86/gc/g1/g1BarrierSetAssembler_x86.cpp#L238-L264">A write barrier do G1</Src>
+</Sources>
+
+Se quiser comparar com outro coletor, o do V8 tem [uma trilha própria](/v8/gc/).

@@ -1,0 +1,112 @@
+---
+title: "Um objeto na memória"
+part: 2
+order: 6
+description: "Quantos bytes ocupa um objeto Java? Aqui olhamos um por dentro, do cabeçalho que você não vê até a ordem em que os campos são guardados."
+quiz:
+  question: "Por que um `new Object()`, que não tem nenhum campo, ocupa 16 bytes?"
+  options:
+    - text: "São 12 bytes de cabeçalho, arredondados para um múltiplo de 8."
+      correct: true
+      why: "O mark word usa 8 e o klass usa 4. Como os objetos começam sempre em múltiplos de 8, sobram 4 bytes sem uso."
+    - text: "A classe `Object` tem dois campos escondidos do tipo `long`."
+      correct: false
+      why: "`Object` não declara campos. Os bytes vêm do cabeçalho."
+    - text: "É o tamanho de uma referência em 64 bits."
+      correct: false
+      why: "A referência é outra coisa e fica em outro lugar, na variável que aponta para o objeto."
+---
+
+## Espiando por dentro
+
+A classe desta lição é esta:
+
+```java
+class Pessoa {
+    boolean ativo;
+    long id;
+    byte nota;
+    int idade;
+    String nome;
+}
+```
+
+Perguntei à JVM em que posição fica cada campo. A resposta não segue a ordem em que eles foram escritos:
+
+```text
+12 idade
+16 id
+24 ativo
+25 nota
+28 nome
+```
+
+<Diagram id="j-objeto">
+O objeto inteiro, com 32 bytes. Os 12 primeiros pertencem à JVM.
+</Diagram>
+
+## Arrumando a mala
+
+A JVM reorganiza os campos para desperdiçar menos espaço. Um `long` precisa começar num endereço múltiplo de 8 e um `int`, num múltiplo de 4. Se ela seguisse a ordem do código, haveria buracos por todo lado.
+
+A estratégia é colocar os maiores primeiro e usar os pequenos para preencher as frestas:
+
+```cpp jdk="src/hotspot/share/classfile/fieldLayoutBuilder.cpp:101,102,103,104,105" {3}
+void FieldGroup::sort_by_size() {
+  if (_primitive_fields != nullptr) {
+    _primitive_fields->sort(LayoutRawBlock::compare_size_inverted);
+  }
+}
+```
+
+Depois dos primitivos vêm as referências, como a `String`:
+
+```cpp jdk="src/hotspot/share/classfile/fieldLayoutBuilder.cpp:633,634,635,636"
+} else {
+  _layout->add(_root_group->primitive_fields());
+  _layout->add(_root_group->oop_fields());
+}
+```
+
+A referência ocupa só 4 bytes, mesmo num computador de 64 bits. Como todo objeto começa num múltiplo de 8, os três últimos bits do endereço são sempre zero, e a JVM não os guarda. Com isso, 32 bits bastam para uma heap de até 32 GB. O nome dessa técnica é *compressed oops*.
+
+<Sources>
+<Src p="src/hotspot/share/classfile/fieldLayoutBuilder.cpp#L617-L657">compute_regular_layout</Src>
+</Sources>
+
+## O que há no cabeçalho
+
+O cabeçalho tem duas partes. O **klass** aponta para a descrição da classe, e é por ele que a JVM chega à vtable da lição anterior. O **mark word** tem 64 bits divididos entre várias informações:
+
+```cpp jdk="src/hotspot/share/oops/markWord.hpp:45"
+//  unused:22 hash:31 -->| unused_gap:4  age:4  self-fwd:1  lock:2 (normal object)
+```
+
+Da direita para a esquerda: 2 bits dizem se o objeto está travado por um `synchronized`, 4 bits guardam a idade dele para o coletor de lixo e 31 bits guardam o hash.
+
+Li esses 8 bytes antes e depois de algumas operações:
+
+```text
+0000000000000001    acabou de nascer
+0000000000000000    dentro de um synchronized
+000000aa070ce801    depois de chamar hashCode()
+```
+
+O hash só aparece no cabeçalho quando alguém pede. `Object.hashCode()` sorteia um número na primeira chamada e anota ali, para dar a mesma resposta da próxima vez. Não é o endereço do objeto, como muita gente pensa. Nem poderia ser, porque o coletor muda os objetos de lugar.
+
+<Sources>
+<Src p="src/hotspot/share/oops/markWord.hpp#L36-L100">O mapa de bits do mark word</Src>
+<Src p="src/hotspot/share/oops/oop.hpp#L47-L60">Os campos do cabeçalho</Src>
+</Sources>
+
+## Cabeçalhos menores
+
+Doze bytes parecem pouco, mas um programa grande tem milhões de objetos pequenos. O JDK 25 traz uma opção que coloca o klass dentro do mark word e reduz o cabeçalho para 8 bytes. Medi com e sem ela:
+
+| Objeto | Normal | Com `-XX:+UseCompactObjectHeaders` |
+| --- | --- | --- |
+| `new Object()` | 16 bytes | 8 bytes |
+| Um `record` com dois `int` | 24 bytes | 16 bytes |
+| A nossa `Pessoa` | 32 bytes | 32 bytes |
+
+A `Pessoa` não ganhou nada, por causa do arredondamento para múltiplos de 8. Ganha mais quem tem muitos objetos pequenos. Na versão 25, a opção ainda vem desligada.

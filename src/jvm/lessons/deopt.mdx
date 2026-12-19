@@ -1,0 +1,114 @@
+---
+title: "Quando o palpite falha"
+part: 3
+order: 10
+description: "O C2 gera código rápido porque faz apostas sobre o seu programa. Às vezes ele perde, e a JVM precisa desfazer tudo sem que você perceba."
+quiz:
+  question: "O C2 compilou `ouve` supondo que só existe a classe `Animal`. O programa carrega `Gato`, que sobrescreve `som`. O que acontece?"
+  options:
+    - text: "O código compilado é descartado assim que `Gato` é carregada."
+      correct: true
+      why: "A JVM guarda de quais suposições cada código depende. Carregar a classe derruba a suposição, mesmo antes de alguém criar um gato."
+    - text: "O código continua valendo até alguém chamar `ouve` com um `Gato`."
+      correct: false
+      why: "Seria tarde demais. Aquele código nem testa a classe do objeto."
+    - text: "O programa termina com erro, porque a classe chegou depois da compilação."
+      correct: false
+      why: "Carregar classes a qualquer momento é normal em Java. A JVM foi feita para lidar com isso."
+---
+
+## O caso que nunca acontece
+
+Esta função tem um caminho raríssimo:
+
+```java
+static int raro(int x) {
+    if (x == 777_777_777) return x / 3;
+    return x + 1;
+}
+```
+
+Depois de 200 mil chamadas em que o `if` nunca foi verdadeiro, o C2 desconfia que nunca será. Ele consulta o perfil:
+
+```cpp jdk="src/hotspot/share/opto/parse2.cpp:1619,1620" {1}
+return seems_never_taken(prob) &&
+       !C->too_many_traps(method(), bci(), Deoptimization::Reason_unstable_if);
+```
+
+E, no lugar do `return x / 3`, coloca uma **uncommon trap**, uma armadilha. O código compilado só contém o caminho comum. Fica menor, e o C2 ainda pode assumir dali em diante que `x` não é 777.777.777.
+
+## Caindo na armadilha
+
+Esperei o C2 terminar e chamei `raro(777_777_777)` de propósito, com o log de desotimização ligado:
+
+```text
+agora o caso raro
+[deoptimization] level=4 Nulo.raro(I)I trap_bci=3 unstable_if reinterpret
+Nulo::raro (14 bytes)   made not entrant: uncommon trap
+```
+
+Está tudo aí. O motivo é `unstable_if`, um `if` que mudou de comportamento. O `trap_bci=3` é a instrução em que aconteceu. E `reinterpret` diz o que fazer: jogar fora esse código e voltar ao interpretador por um tempo.
+
+```cpp jdk="src/hotspot/share/runtime/deoptimization.cpp:2339,2340,2341,2342,0,2353" {4,6}
+case Action_reinterpret:
+  // Go back into the interpreter for a while, and then consider
+  // recompiling form scratch.
+  make_not_entrant = true;
+  // ...
+  reprofile = true;
+```
+
+O mais difícil é voltar. O código otimizado guarda valores em registradores, talvez tenha eliminado objetos e colado um método dentro do outro. O interpretador espera encontrar variáveis e pilha no formato dele. Durante a compilação, o C2 anota onde está cada valor em cada ponto de saída. Com esse mapa, a JVM remonta os quadros do interpretador e continua na mesma instrução.
+
+<Diagram id="j-deopt">
+Quem chamou a função não nota nada. O resultado é o mesmo, só demora um pouco mais daquela vez.
+</Diagram>
+
+<Sources>
+<Src p="src/hotspot/share/opto/parse2.cpp#L227-L247">Onde a armadilha é colocada</Src>
+<Src p="src/hotspot/share/runtime/deoptimization.cpp#L2050-L2522">uncommon_trap_inner</Src>
+<Src p="src/hotspot/share/runtime/vframeArray.cpp#L176-L479">Remontando o quadro do interpretador</Src>
+</Sources>
+
+## A classe que chegou depois
+
+Há outro tipo de aposta. Se até agora só existe uma versão do método `som`, o C2 chama essa versão direto, sem conferir a classe do objeto. Para não ser pego de surpresa, ele registra essa dependência:
+
+```cpp jdk="src/hotspot/share/opto/doCall.cpp:1180,1181,1182,1183,1184,1185" {6}
+// If we inlined because CHA revealed only a single target method,
+// then we are dependent on that target method not getting overridden
+// by dynamic class loading.  Be sure to test the "static" receiver
+// dest_method here, as opposed to the actual receiver, which may
+// falsely lead us to believe that the receiver is final or private.
+dependencies()->assert_unique_concrete_method(actual_receiver, cha_monomorphic_target, holder, callee);
+```
+
+Testei com `ouve(Animal a)`. Enquanto só existia `Animal`, ela foi compilada. Na linha seguinte do programa, usei um `Gato` pela primeira vez:
+
+```text
+Volta::ouve (5 bytes)
+antes do Gato
+Volta::ouve (5 bytes)   made not entrant: marked for deoptimization
+depois do Gato 200002
+```
+
+O código foi descartado no momento em que a classe entrou, antes que qualquer gato fosse passado para a função. Toda classe nova passa por esta checagem:
+
+```cpp jdk="src/hotspot/share/code/codeCache.cpp:1415,1416,1417,1418,1419"
+} else {
+  // New class is loaded.
+  NewKlassDepChange changes(dependee);
+  mark_for_deoptimization(deopt_scope, changes);
+}
+```
+
+## Isso é ruim?
+
+Perder uma aposta de vez em quando é normal. Acontece bastante nos primeiros segundos de um programa, enquanto ele ainda está carregando classes. O método será compilado de novo, agora conhecendo o caso que faltava.
+
+Vira problema quando se repete. A JVM conta as falhas de cada ponto, e depois de algumas ela desiste de apostar ali. É o que faz o `too_many_traps` no primeiro trecho desta lição.
+
+<Sources>
+<Src p="src/hotspot/share/oops/instanceKlass.cpp#L1376-L1400">add_to_hierarchy, chamada para cada classe nova</Src>
+<Src p="src/hotspot/share/code/codeCache.cpp#L1404-L1420">Encontrando o código que dependia da suposição</Src>
+</Sources>

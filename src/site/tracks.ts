@@ -4,5 +4,6 @@ import { GC } from '~/v8/gc/track';
 import { REACT } from '~/react/track';
 import { RUST } from '~/rust/track';
 import { GHC } from '~/ghc/track';
+import { JVM } from '~/jvm/track';
 
-export const TRACKS = [MAGLEV, TURBOSHAFT, GC, REACT, RUST, GHC];
+export const TRACKS = [MAGLEV, TURBOSHAFT, GC, REACT, RUST, GHC, JVM];

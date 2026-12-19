@@ -1,0 +1,85 @@
+---
+title: "Dois compiladores e um placar"
+part: 3
+order: 7
+description: "A JVM não compila tudo, só o que roda bastante. Veja quais são os limites, o que são os níveis de 0 a 4 e como acompanhar isso no seu programa."
+quiz:
+  question: "Por que a JVM não manda todo método direto para o C2, que gera o código mais rápido?"
+  options:
+    - text: "Porque o C2 só funciona com métodos pequenos."
+      correct: false
+      why: "Há limites de tamanho, mas não é esse o motivo principal. Métodos grandes também passam pelo C2."
+    - text: "Porque ele demora mais e precisa saber como o método costuma ser usado."
+      correct: true
+      why: "Essas informações são coletadas pelo interpretador e pelo código do C1. Sem elas, o C2 teria poucos palpites para fazer."
+    - text: "Porque o código do C2 não pode ser descartado depois."
+      correct: false
+      why: "Pode, e acontece com frequência. A lição sobre desotimização trata disso."
+---
+
+## Vendo ao vivo
+
+A opção `-XX:+PrintCompilation` mostra cada método que a JVM compila. Filtrei só a função `soma`:
+
+```text
+15    8 %     3       Soma::soma @ 4 (24 bytes)
+15    9       3       Soma::soma (24 bytes)
+15   10 %     4       Soma::soma @ 4 (24 bytes)
+18    8 %     3       Soma::soma @ 4 (24 bytes)   made not entrant
+18   11       4       Soma::soma (24 bytes)
+20    9       3       Soma::soma (24 bytes)   made not entrant: not used
+```
+
+A primeira coluna é o tempo em milissegundos. A coluna com 3 ou 4 é o **nível**. Em cinco milissegundos, a função passou pelo C1 e chegou ao C2. *Made not entrant* quer dizer que ninguém mais pode entrar naquela versão, porque já existe uma melhor.
+
+## Os níveis
+
+Há cinco, e o próprio código da JVM traz a lista:
+
+```cpp jdk="src/hotspot/share/compiler/compilationPolicy.cpp:1258,1259,1260,1261,1262,1263"
+* Method states:
+*   0 - interpreter (CompLevel_none)
+*   1 - pure C1 (CompLevel_simple)
+*   2 - C1 with invocation and backedge counting (CompLevel_limited_profile)
+*   3 - C1 with full profiling (CompLevel_full_profile)
+*   4 - C2 or Graal (CompLevel_full_optimization)
+```
+
+O caminho mais comum é 0, 3 e 4. No nível 3, o código já é de máquina, mas carrega contadores extras que registram quais tipos apareceram e para que lado cada `if` foi. O C2 usa essas anotações para decidir o que vale a pena otimizar. Elas são chamadas de **perfil**.
+
+<Diagram id="j-niveis">
+Um método trivial, como um getter, vai para o nível 1 e para por ali. O C2 não teria o que melhorar.
+</Diagram>
+
+O perfil tem um custo. Um comentário no código diz que a versão com perfil completo é cerca de 30% mais lenta que a versão com contadores simples. Por isso a JVM não deixa um método nesse nível por mais tempo do que precisa.
+
+## Quando subir
+
+Para sair do interpretador, há duas condições, e basta uma:
+
+```cpp jdk="src/hotspot/share/compiler/compilationPolicy.cpp:357,358,359,360,361" {1,4}
+  return (i >= Tier3InvocationThreshold * scale) ||
+         (i >= Tier3MinInvocationThreshold * scale && i + b >= Tier3CompileThreshold * scale);
+case CompLevel_full_profile:
+  return (i >= Tier4InvocationThreshold * scale) ||
+         (i >= Tier4MinInvocationThreshold * scale && i + b >= Tier4CompileThreshold * scale);
+```
+
+O `i` conta chamadas e o `b` conta voltas de laço. Com os valores padrão, um método vai para o C1 depois de 200 chamadas e para o C2 depois de 5.000. Um método chamado poucas vezes, mas com um laço longo, também se qualifica pela soma dos dois números.
+
+O `scale` aumenta esses limites quando a fila de compilação está cheia. Assim a JVM não acumula trabalho que talvez nem compense mais.
+
+<Sources>
+<Src p="src/hotspot/share/compiler/compilationPolicy.cpp#L1257-L1293">Os níveis e os caminhos entre eles</Src>
+<Src p="src/hotspot/share/compiler/compiler_globals.hpp#L178-L215">Os limites padrão</Src>
+</Sources>
+
+## Trocar no meio do laço
+
+E se o método for chamado uma vez só e ficar preso num laço enorme? Esperar a próxima chamada não ajuda, porque ela nunca vem.
+
+Nesse caso a JVM faz a troca com o laço andando. Ela compila uma versão especial que começa no meio do método, copia as variáveis para lá e continua. É o que significa o `%` na saída acima, e o `@ 4` indica em que instrução essa versão começa. O nome da técnica é **OSR**, de *on-stack replacement*.
+
+<Note>
+Isso atrapalha quem mede desempenho com um `main` e um laço. As primeiras voltas rodam no interpretador, as seguintes no C1, e o número final mistura tudo. Para medir direito, use o [JMH](https://github.com/openjdk/jmh), que cuida do aquecimento.
+</Note>

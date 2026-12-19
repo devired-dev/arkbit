@@ -1,0 +1,86 @@
+---
+title: "O interpretador"
+part: 2
+order: 4
+description: "Todo método começa aqui. O interpretador executa o bytecode uma instrução de cada vez, e faz isso com pedaços de código de máquina montados quando a JVM inicia."
+quiz:
+  question: "Depois de executar um `iadd`, como o interpretador chega ao código da próxima instrução?"
+  options:
+    - text: "Volta para um laço central, que testa o próximo byte com um `switch`."
+      correct: false
+      why: "Seria o jeito mais comum de escrever um interpretador. O HotSpot evita essa volta."
+    - text: "Chama um método C++ com o nome da instrução."
+      correct: false
+      why: "Não há chamada nenhuma no meio do caminho. O código da instrução já foi gerado em código de máquina."
+    - text: "Lê o próximo byte, procura o endereço numa tabela e salta para lá."
+      correct: true
+      why: "Cada instrução termina com esse salto. A tabela tem um endereço para cada bytecode."
+---
+
+## Sem switch
+
+Se alguém pedisse para você escrever um interpretador, o primeiro rascunho provavelmente teria um `while` com um `switch` dentro: lê um byte, descobre qual instrução é, executa, repete.
+
+O HotSpot faz diferente. Quando a JVM inicia, ela **gera** um pedacinho de código de máquina para cada bytecode e guarda os endereços numa tabela. Executar um método é ir saltando de um pedacinho para outro. Por isso ele se chama *template interpreter*: cada instrução tem seu molde.
+
+<Diagram id="j-tabela">
+O `0x60` é o byte do `iadd`. Ele serve de posição na tabela, e lá está o endereço do código que soma.
+</Diagram>
+
+## O molde do iadd
+
+Os moldes são escritos em C++, com uma função para cada instrução da CPU. Este cuida de todas as contas com `int` que têm dois operandos:
+
+```cpp jdk="src/hotspot/cpu/x86/templateTable_x86.cpp:1281,1282,1283,1284,1285,1286" {4,6}
+void TemplateTable::iop2(Operation op) {
+  transition(itos, itos);
+  switch (op) {
+  case add  :                    __ pop_i(rdx); __ addl (rax, rdx); break;
+  case sub  : __ movl(rdx, rax); __ pop_i(rax); __ subl (rax, rdx); break;
+  case mul  :                    __ pop_i(rdx); __ imull(rax, rdx); break;
+```
+
+O `__` é um apelido para "escreva no código gerado". Então `__ addl(rax, rdx)` não soma nada agora. Ele anota uma instrução de soma, que vai rodar mais tarde.
+
+Há um truque aqui: o topo da pilha de operandos não fica na memória, fica no registrador `rax`. O `iadd` só precisa buscar o segundo número. `itos` quer dizer exatamente isso, um `int` guardado como topo da pilha.
+
+## E depois?
+
+No fim de cada molde vem um trecho igual para todos:
+
+```cpp jdk="src/hotspot/cpu/x86/interp_masm_x86.cpp:725,726,727,728,729,730,731" {3,5-6}
+void InterpreterMacroAssembler::dispatch_next(TosState state, int step, bool generate_poll) {
+  // load next bytecode (load before advancing _bcp_register to prevent AGI)
+  load_unsigned_byte(rbx, Address(_bcp_register, step));
+  // advance _bcp_register
+  increment(_bcp_register, step);
+  dispatch_base(state, Interpreter::dispatch_table(state), true, generate_poll);
+}
+```
+
+Pedi para a JVM imprimir o interpretador com `-XX:+PrintInterpreter`. Este é o `iadd` inteiro, do jeito que a CPU vê quando os dois números estão na memória:
+
+```ir
+mov   eax, [rsp]            // tira o primeiro número da pilha
+add   rsp, 8
+mov   edx, [rsp]            // tira o segundo
+add   rsp, 8
+add   eax, edx              // soma
+movzx ebx, byte [r13+1]     // lê o próximo bytecode
+inc   r13                   // anda uma posição
+movabs r10, tabela
+jmp   [r10 + rbx*8]         // salta para o código dele
+```
+
+São nove instruções, e só uma delas faz a soma. As outras buscam os operandos e descobrem o que vem em seguida. Está aí boa parte do motivo de o interpretador ser dezenas de vezes mais lento que o código compilado.
+
+<Sources>
+<Src p="src/hotspot/share/interpreter/templateTable.cpp#L218-L500">A lista que liga cada bytecode ao seu molde</Src>
+<Src p="src/hotspot/cpu/x86/interp_masm_x86.cpp#L675-L731">dispatch_base e dispatch_next</Src>
+</Sources>
+
+## Lento, mas atento
+
+Além de executar, o interpretador conta. Ele registra quantas vezes cada método foi chamado e quantas voltas cada laço deu. Quando os números ficam altos, a JVM manda compilar o método. A lição sobre os [níveis de compilação](/jvm/niveis/) explica quais são esses limites.
+
+O interpretador também é o porto seguro da JVM. Se o código compilado encontra uma situação que não estava prevista, é para cá que a execução volta, porque o interpretador sabe lidar com qualquer caso.
