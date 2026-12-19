@@ -5,17 +5,22 @@ import Timeline from './Timeline.astro';
 import { V8_DIAGRAMS } from '~/v8/diagrams';
 import { MAGLEV_DIAGRAMS } from '~/v8/maglev/diagrams';
 import { GC_DIAGRAMS } from '~/v8/gc/diagrams';
+import { REACT_DIAGRAMS } from '~/react/diagrams';
 import AddressBits from '~/v8/gc/AddressBits.astro';
 import Memory from '~/v8/gc/memory/Memory.astro';
 import { MEMORY } from '~/v8/gc/memory/scenes';
-const DIAGRAMS = { ...V8_DIAGRAMS, ...MAGLEV_DIAGRAMS, ...GC_DIAGRAMS };
+import Lanes from '~/react/Lanes.astro';
+import Trees from '~/react/Trees.astro';
+const DIAGRAMS = { ...V8_DIAGRAMS, ...MAGLEV_DIAGRAMS, ...GC_DIAGRAMS, ...REACT_DIAGRAMS };
 const { id } = Astro.props;
 const spec = DIAGRAMS[id];
-if (!spec && !(id in MEMORY) && id !== 'endereco') throw new Error(`Diagrama desconhecido: ${id}`);
+if (!spec && !(id in MEMORY) && !['endereco', 'r-lanes', 'r-arvores'].includes(id)) throw new Error(`Diagrama desconhecido: ${id}`);
 ---
 <figure class="diagram" data-reveal>
   {id in MEMORY && <Memory id={id} />}
   {id === 'endereco' && <AddressBits />}
+  {id === 'r-lanes' && <Lanes />}
+  {id === 'r-arvores' && <Trees />}
   {spec && ('tracks' in spec ? <Timeline id={id} spec={spec} /> : <Graph id={id} spec={spec} label={`Diagrama: ${spec.nodes.map((n) => n.t).join(', ')}`} />)}
   {id === 'acessos' && <Legend />}
   <figcaption><slot /></figcaption>

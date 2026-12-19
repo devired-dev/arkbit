@@ -1,0 +1,141 @@
+---
+title: "Lanes: urgência em bits"
+part: 3
+order: 9
+description: "Digitar não pode esperar um gráfico. O React dá a cada atualização uma faixa, e as faixas são bits de um número."
+quiz:
+  question: "Uma transição está sendo renderizada e o usuário clica num botão. O que acontece?"
+  options:
+    - text: "O clique espera a transição terminar."
+      correct: false
+      why: "Era o que acontecia antes do Fiber. Agora o render da transição pode ser largado no meio."
+    - text: "O rascunho da transição é jogado fora, o clique é processado e a transição recomeça."
+      correct: true
+      why: "O clique está em `SyncLane`, mais urgente. `getNextLanes` troca de faixa e `prepareFreshStack` começa outra árvore."
+    - text: "Os dois são renderizados em threads diferentes."
+      correct: false
+      why: "Há uma thread só. O que existe é troca de vez."
+---
+
+## Trinta e uma faixas
+
+Nem toda mudança tem a mesma pressa. Uma letra digitada precisa aparecer já; a lista filtrada por ela pode demorar um pouco. O React expressa isso com **lanes**, faixas de uma estrada, e cada faixa é um bit:
+
+```ts react="react-reconciler/src/ReactFiberLane.js:47,0,51,0,54,0,62,0,94,0,107"
+export const SyncLane: Lane = /*                        */ 0b0000000000000000000000000000010;
+// ...
+export const InputContinuousLane: Lane = /*             */ 0b0000000000000000000000000001000;
+// ...
+export const DefaultLane: Lane = /*                     */ 0b0000000000000000000000000100000;
+// ...
+const TransitionLanes: Lanes = /*                       */ 0b0000000001111111111111100000000;
+// ...
+const RetryLanes: Lanes = /*                            */ 0b0000011110000000000000000000000;
+// ...
+export const IdleLane: Lane = /*                        */ 0b0010000000000000000000000000000;
+```
+
+Quanto mais à direita o bit, mais urgente. Um número de 31 bits guarda qualquer combinação delas, e as operações ficam mínimas:
+
+```ts react="react-reconciler/src/ReactFiberLane.js:756,757,758,784,785,786,792,793,794" {2,5,8}
+export function getHighestPriorityLane(lanes: Lanes): Lane {
+  return lanes & -lanes;
+}
+export function includesSomeLane(a: Lanes | Lane, b: Lanes | Lane): boolean {
+  return (a & b) !== NoLanes;
+}
+export function mergeLanes(a: Lanes | Lane, b: Lanes | Lane): Lanes {
+  return a | b;
+}
+```
+
+A primeira é um truque antigo: `x & -x` isola o bit ligado mais à direita. Para achar o trabalho mais urgente da raiz inteira, é uma conta.
+
+## Quem escolhe a faixa
+
+Você quase nunca escolhe. Quando `setState` é chamado, o React olha em que situação está:
+
+<Diagram id="r-lanes">
+O evento define a faixa. `startTransition` passa por cima dele.
+</Diagram>
+
+`getEventPriority` é uma lista de nomes de eventos. `click`, `keydown` e `input` são discretos, cada um conta. `mousemove` e `scroll` são contínuos, só o último interessa. O que não vem de um evento assim, como a resposta de um `fetch`, cai em `DefaultLane`.
+
+`startTransition` não agenda nada. Ela liga um aviso, roda a sua função e desliga:
+
+```ts react="react/src/ReactStartTransition.js:73,0,76" {1,3}
+ReactSharedInternals.T = currentTransition;
+  // ...
+  const returnValue = scope();
+```
+
+Qualquer `setState` chamado no meio encontra o aviso e pega uma das faixas de transição. Há várias delas para que duas transições sem relação possam terminar em momentos diferentes.
+
+<Sources>
+<Src p="react-reconciler/src/ReactFiberWorkLoop.js#L812-L868">requestUpdateLane</Src>
+<Src p="react-dom-bindings/src/events/ReactDOMEventListener.js#L312-L416">getEventPriority</Src>
+<Src p="react-reconciler/src/ReactFiberLane.js#L41-L123">Todas as lanes</Src>
+<Src p="react/src/ReactStartTransition.js#L45-L118">startTransition</Src>
+</Sources>
+
+## Furar a fila
+
+A raiz acumula tudo em `pendingLanes`, e `getNextLanes` escolhe o próximo lote. Se já havia um render em andamento, ela ainda decide se vale interrompê-lo:
+
+```ts react="react-reconciler/src/ReactFiberLane.js:344,345,346,0,349,0,353,354,0,356,357" {5,7,10}
+const nextLane = getHighestPriorityLane(nextLanes);
+const wipLane = getHighestPriorityLane(wipLanes);
+if (
+  // ...
+  nextLane >= wipLane ||
+  // ...
+  (nextLane === DefaultLane && (wipLane & TransitionLanes) !== NoLanes)
+) {
+  // ...
+  return wipLanes;
+}
+```
+
+Como bit menor é mais urgente, `nextLane >= wipLane` quer dizer "o que chegou não é mais urgente do que o que estou fazendo", e o React segue em frente. Caso contrário ele larga o rascunho e começa outro. A segunda condição é uma exceção: atualização comum não derruba transição.
+
+Simulei o caso com uma transição que renderiza 60 componentes lentos e uma atualização síncrona no meio dela:
+
+```ir
+App t=1 u=0     transição começa
+  lento #0
+  lento #15
+App t=0 u=1     chegou a urgente, com t ainda antigo
+commit t=0 u=1
+App t=1 u=1     transição recomeça, já com u novo
+  lento #0
+  lento #15
+  ...
+commit t=1 u=1
+```
+
+Veja que o render urgente não conhece `t=1`. O bilhete da transição está na fila, mas a faixa dele não faz parte deste lote.
+
+## Ninguém espera para sempre
+
+Se chegassem cliques sem parar, uma transição nunca terminaria. Por isso cada faixa pendente ganha um prazo:
+
+```ts react="react-reconciler/src/ReactFiberLane.js:569,570,0,579,0,581,0,583,584" {4,6,8}
+const expirationTime = expirationTimes[index];
+if (expirationTime === NoTimestamp) {
+    // ...
+    expirationTimes[index] = computeExpirationTime(lane, currentTime);
+    // ...
+} else if (expirationTime <= currentTime) {
+  // ...
+  root.expiredLanes |= lane;
+}
+```
+
+Interações têm 250 ms, e as faixas comuns e de transição, 5 segundos. Vencido o prazo, a faixa entra em `expiredLanes` e passa a ser renderizada de uma vez, sem pausas.
+
+<Sources>
+<Src p="react-reconciler/src/ReactFiberLane.js#L249-L361">getNextLanes</Src>
+<Src p="react-reconciler/src/ReactFiberLane.js#L541-L588">markStarvedLanesAsExpired</Src>
+<Src p="react-reconciler/src/ReactFiberLane.js#L477-L539">computeExpirationTime</Src>
+<Src p="shared/ReactFeatureFlags.js#L148-L149">Os prazos em milissegundos</Src>
+</Sources>

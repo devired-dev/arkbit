@@ -1,0 +1,131 @@
+---
+title: "Suspense"
+part: 4
+order: 13
+description: "O componente avisa que falta um dado jogando uma exceção. O Suspense é quem pega."
+quiz:
+  question: "`use(promessa)` foi chamado com uma promise ainda pendente. O que acontece com a execução do componente?"
+  options:
+    - text: "Fica pausada naquela linha e continua quando a promise resolve."
+      correct: false
+      why: "JavaScript não permite pausar uma função comum. Quem consegue isso é `async`, que componente de cliente não pode ser."
+    - text: "É abandonada. Quando a promise resolver, o componente roda de novo desde o começo."
+      correct: true
+      why: "`use` lança uma exceção para sair da função. Na nova tentativa a promise já tem valor, e a chamada o devolve."
+    - text: "Segue até o fim com `undefined` no lugar do dado."
+      correct: false
+      why: "O código depois do `use` não chega a rodar enquanto o valor não existe."
+---
+
+## Sair pela porta de emergência
+
+Um componente chama `use(promessa)` e o dado ainda não chegou. Ele não pode devolver nada útil e não pode esperar parado. Sobra interromper a função no meio, e a ferramenta que o JavaScript tem para isso é o `throw`.
+
+`trackUsedThenable` olha para a promise. Se já resolveu, entrega o valor na hora. Se não, anota nela mesma o resultado para quando chegar:
+
+```ts react="react-reconciler/src/ReactFiberThenable.js:277,278,279,280,281,282,283,284,285" {1,6,7}
+pendingThenable.status = 'pending';
+pendingThenable.then(
+  fulfilledValue => {
+    if (thenable.status === 'pending') {
+      const fulfilledThenable: FulfilledThenable<T> = thenable as any;
+      fulfilledThenable.status = 'fulfilled';
+      fulfilledThenable.value = fulfilledValue;
+    }
+  },
+```
+
+E lança um objeto especial, o `SuspenseException`. O laço de render está dentro de um `try`, e `handleThrow` reconhece o objeto:
+
+```ts react="react-reconciler/src/ReactFiberWorkLoop.js:3017,0,3020,3021,3022" {1,3,4}
+    workLoopConcurrentByScheduler();
+    // ...
+} catch (thrownValue) {
+  handleThrow(root, thrownValue);
+}
+```
+
+Daí o aviso de não embrulhar `use` em `try/catch`. O seu `catch` pegaria um recado que era para o React.
+
+## A busca pelo Suspense mais próximo
+
+Num render concorrente, o React ainda dá uma chance para a promise resolver logo em seguida. Se não resolver, `throwException` marca o `<Suspense>` mais próximo e guarda a promise nele:
+
+```ts react="react-reconciler/src/ReactFiberThrow.js:470,471,472,473,474,475,476" {4,6}
+const retryQueue: RetryQueue | null =
+  suspenseBoundary.updateQueue as any;
+if (retryQueue === null) {
+  suspenseBoundary.updateQueue = new Set([wakeable]);
+} else {
+  retryQueue.add(wakeable);
+}
+```
+
+O laço sobe desfazendo o que tinha começado, até chegar a esse fiber. Ele então é renderizado uma segunda vez, agora sabendo que algo suspendeu:
+
+```ts react="react-reconciler/src/ReactFiberBeginWork.js:2398,2399,2400,2401,2402,0,2405,2406,2407" {1,7}
+const didSuspend = (workInProgress.flags & DidCapture) !== NoFlags;
+if (
+  didSuspend ||
+  shouldRemainOnFallback(current, workInProgress, renderLanes)
+) {
+  // ...
+  showFallback = true;
+  workInProgress.flags &= ~DidCapture;
+}
+```
+
+<Diagram id="r-suspense">
+O caminho inteiro. A parte de baixo só acontece quando o dado chega.
+</Diagram>
+
+Com o fallback na tela, os filhos de verdade não somem. Ficam ao lado, dentro de um fiber `Offscreen` em modo `hidden`. Se eles já apareciam antes, os nós continuam no DOM com `display: none`, e o estado deles é preservado.
+
+<Sources>
+<Src p="react-reconciler/src/ReactFiberThenable.js#L125-L341">trackUsedThenable</Src>
+<Src p="react-reconciler/src/ReactFiberWorkLoop.js#L2302-L2430">handleThrow</Src>
+<Src p="react-reconciler/src/ReactFiberThrow.js#L364-L705">throwException</Src>
+<Src p="react-reconciler/src/ReactFiberBeginWork.js#L2383-L2647">updateSuspenseComponent</Src>
+<Src p="react-reconciler/src/ReactFiberBeginWork.js#L2669-L2732">mountSuspenseFallbackChildren</Src>
+</Sources>
+
+## Quando o dado chega
+
+No commit do fallback o React pendura um `then` na promise:
+
+```ts react="react-reconciler/src/ReactFiberCommitWork.js:2004,2005" {2}
+const retry = resolveRetryWakeable.bind(null, finishedWork, wakeable);
+wakeable.then(retry, retry);
+```
+
+Ao resolver, esse callback agenda um render do `<Suspense>` numa das `RetryLanes`, e o componente roda de novo. Do começo, sem lembrança da tentativa anterior se ele ainda não tinha montado. Por isso a promise precisa vir de fora, de um cache ou de uma prop. Criada dentro do componente, seria outra a cada tentativa.
+
+Pode haver uma pequena demora de propósito. Se um fallback acabou de aparecer, o React segura o próximo commit até completar 300 ms, para a tela não ficar piscando entre estados de carregamento:
+
+```ts react="react-reconciler/src/ReactFiberWorkLoop.js:1509,1510" {2}
+const msUntilTimeout =
+  globalMostRecentFallbackTime + FALLBACK_THROTTLE_MS - now();
+```
+
+## Sem piscar
+
+Trocar de aba e ver o conteúdo sumir para dar lugar a um spinner é pior do que esperar um instante. Se a atualização veio de `startTransition` e o fallback esconderia algo que já está visível, o React termina o render e não faz o commit:
+
+```ts react="react-reconciler/src/ReactFiberWorkLoop.js:1435,1436,1438,1439,1440,1442,0,1464" {1,2,6,8}
+case RootSuspendedWithDelay: {
+  if (!includesOnlyTransitions(lanes) && !includesOnlyRetries(lanes)) {
+    break;
+  }
+}
+case RootSuspendedAtTheShell: {
+  // ...
+  return;
+```
+
+Esse `return` deixa a tela antiga no ar. Quando a promise resolver, a transição é renderizada outra vez e aí, sim, aparece. Só é possível porque o rascunho e a tela são árvores separadas, como vimos lá na [lição 3](/react/duas-arvores/).
+
+<Sources>
+<Src p="react-reconciler/src/ReactFiberCommitWork.js#L1978-L2008">attachSuspenseRetryListeners</Src>
+<Src p="react-reconciler/src/ReactFiberWorkLoop.js#L1420-L1576">finishConcurrentRender</Src>
+<Src p="react-reconciler/src/ReactFiberSuspenseContext.js#L25-L37">O que conta como "já visível"</Src>
+</Sources>

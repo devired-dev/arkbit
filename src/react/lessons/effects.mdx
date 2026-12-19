@@ -1,0 +1,142 @@
+---
+title: "Effects"
+part: 4
+order: 12
+description: "O que o array de dependências decide, em que ordem as funções rodam e por que às vezes o `useEffect` não espera a pintura."
+quiz:
+  question: "Um effect tem deps `[id]`, e `id` não mudou. O que o React faz com ele neste render?"
+  options:
+    - text: "Nada, o hook nem é visitado."
+      correct: false
+      why: "O hook roda como todos os outros e guarda a função nova. Se fosse pulado, a lista de hooks sairia de ordem."
+    - text: "Guarda o effect sem a marca `HookHasEffect`, e o commit passa por ele sem executar."
+      correct: true
+      why: "O registro é refeito a cada render. O que as deps controlam é a marca."
+    - text: "Executa a limpeza, mas não o effect."
+      correct: false
+      why: "Limpeza e effect andam juntos, e os dois olham para a mesma marca."
+---
+
+## Anotar agora, rodar depois
+
+`useEffect` não executa nada durante o render. Ele cria um registro com a função, as deps e um `tag` de bits, e o pendura no fiber. Na atualização, compara as deps:
+
+```ts react="react-reconciler/src/ReactFiberHooks.js:2670,2671,2672,2673,0,2675,2676,2677,2678,2679,2680,2681,2682,2683,2684,2685,2687,2689,2690,2691,2692,2693,2694" {6,8,19}
+if (currentHook !== null) {
+  if (nextDeps !== null) {
+    const prevEffect: Effect = currentHook.memoizedState;
+    const prevDeps = prevEffect.deps;
+    // ...
+    if (areHookInputsEqual(nextDeps, prevDeps)) {
+      hook.memoizedState = pushSimpleEffect(
+        hookFlags,
+        inst,
+        create,
+        nextDeps,
+      );
+      return;
+    }
+  }
+}
+currentlyRenderingFiber.flags |= fiberFlags;
+hook.memoizedState = pushSimpleEffect(
+  HookHasEffect | hookFlags,
+  inst,
+  create,
+  nextDeps,
+);
+```
+
+Os dois caminhos guardam o effect. Só o segundo liga `HookHasEffect`, e só ele marca o fiber para o commit. A comparação em si é um laço com `Object.is`, o mesmo que serve a `useMemo` e `useCallback`:
+
+```ts react="react-reconciler/src/ReactFiberHooks.js:495,497,498,499,500,501,502" {2}
+for (let i = 0; i < prevDeps.length && i < nextDeps.length; i++) {
+  if (is(nextDeps[i], prevDeps[i])) {
+    continue;
+  }
+  return false;
+}
+return true;
+```
+
+`Object.is` em objetos olha a identidade. Se a dependência é `{ id: 1 }` escrito no corpo do componente, ela é outra a cada render, e o effect roda sempre.
+
+<Sources>
+<Src p="react-reconciler/src/ReactFiberHooks.js#L2657-L2695">updateEffectImpl</Src>
+<Src p="react-reconciler/src/ReactFiberHooks.js#L456-L503">areHookInputsEqual</Src>
+<Src p="react-reconciler/src/ReactHookEffectTags.js#L14-L20">As marcas de um effect</Src>
+</Sources>
+
+## Na hora de rodar
+
+No commit o React dá a volta na lista e executa os que têm a marca pedida. O que a função devolve fica guardado para a próxima vez:
+
+```ts react="react-reconciler/src/ReactFiberCommitEffects.js:153,0,173,174,175,176" {1,5,6}
+if ((effect.tag & flags) === flags) {
+    // ...
+    const create = effect.create;
+    const inst = effect.inst;
+    destroy = create();
+    inst.destroy = destroy;
+```
+
+`useLayoutEffect` e `useEffect` usam exatamente a mesma estrutura. Mudam o bit (`HookLayout` ou `HookPassive`) e o momento em que alguém passa procurando por ele.
+
+<Diagram id="r-effects">
+Uma atualização com os dois tipos de effect no mesmo componente. Cada limpeza vem antes do effect correspondente.
+</Diagram>
+
+## A ordem entre componentes
+
+Os effects passivos são tratados em duas voltas completas pela árvore:
+
+```ts react="react-reconciler/src/ReactFiberWorkLoop.js:4788,4789,4790,4791,4792,4793,4794,4795" {1,2}
+commitPassiveUnmountEffects(root.current);
+commitPassiveMountEffects(
+  root,
+  root.current,
+  lanes,
+  transitions,
+  pendingEffectsRenderEndTime,
+);
+```
+
+Primeiro todas as limpezas, de todos os componentes, e só então os effects novos. Nas duas voltas os filhos vêm antes do pai. Com um `Pai` e um `Filho`, uma atualização imprime:
+
+```ir
+Pai render
+Filho render
+Filho limpa layout
+Pai limpa layout
+Filho layout
+Pai layout
+Filho limpa effect
+Pai limpa effect
+Filho effect
+Pai effect
+```
+
+O render vai de cima para baixo, e os effects, de baixo para cima. Quando o effect do pai roda, os filhos já montaram os deles.
+
+<Sources>
+<Src p="react-reconciler/src/ReactFiberCommitEffects.js#L141-L247">commitHookEffectListMount</Src>
+<Src p="react-reconciler/src/ReactFiberCommitEffects.js#L249-L303">commitHookEffectListUnmount</Src>
+<Src p="react-reconciler/src/ReactFiberWorkLoop.js#L4728-L4875">flushPassiveEffectsImpl</Src>
+</Sources>
+
+## Depois da pintura, quase sempre
+
+A explicação de sempre diz que `useEffect` roda depois que a tela foi pintada. É a regra geral, e a função que o dispara vai para o scheduler com prioridade normal. Mas há uma exceção no fim do commit:
+
+```ts react="react-reconciler/src/ReactFiberWorkLoop.js:4324,4325,4326,4327,4328,4329" {2,5}
+if (
+  includesSyncLane(pendingEffectsLanes) &&
+  (disableLegacyMode || root.tag !== LegacyRoot)
+) {
+  flushPendingEffects();
+}
+```
+
+Se o render veio de um clique ou de uma tecla, os effects rodam ali mesmo, antes de devolver a thread. O comentário do código explica o motivo: o resultado de uma ação discreta deve ser observável na hora. Dois cliques rápidos são o caso típico. O segundo precisa encontrar o que o effect do primeiro deixou pronto.
+
+Então não conte com o `useEffect` para dar ao navegador uma chance de pintar, nem com ele para medir layout sem piscar. Para a segunda necessidade existe o `useLayoutEffect`.

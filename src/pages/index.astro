@@ -4,8 +4,10 @@ import Infinity from '~/home/Infinity.astro';
 import { PROJECTS } from '~/home/projects';
 import { V8_COMMIT } from '~/v8/source.mjs';
 import { getV8Parts } from '~/v8/track';
+import { REACT_COMMIT, getReactLessons } from '~/react/track';
 const mapped: Record<string, { total: number; commit: string }> = {
   v8: { total: (await getV8Parts()).reduce((n, p) => n + (p.track?.length ?? 1), 0), commit: V8_COMMIT },
+  react: { total: (await getReactLessons()).length, commit: REACT_COMMIT },
 };
 const ref = (name: string) => mapped[name] && `${name} @ ${mapped[name].commit.slice(0, 12)}`;
 const start = PROJECTS.findIndex((p) => p.href);

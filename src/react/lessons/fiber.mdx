@@ -1,0 +1,103 @@
+---
+title: "Por que existe o Fiber"
+part: 1
+order: 2
+description: "Percorrer a árvore com recursão é fácil. Difícil é parar no meio e voltar depois."
+quiz:
+  question: "Um `<ul>` tem três `<li>`. Quantos desses `<li>` o fiber do `<ul>` conhece diretamente?"
+  options:
+    - text: "Os três, num array de filhos."
+      correct: false
+      why: "Não existe array de filhos no fiber. O array pode existir nos elementos, dentro de `props.children`."
+    - text: "Só o primeiro."
+      correct: true
+      why: "`child` aponta para o primeiro `<li>`, e dele se chega aos outros por `sibling`."
+    - text: "Nenhum. Só os filhos conhecem o pai."
+      correct: false
+      why: "Os filhos de fato apontam para cima com `return`, mas o pai também tem um ponteiro para baixo, o `child`."
+---
+
+## O problema de uma recursão
+
+Com os elementos na mão, atualizar a tela parece simples: comece pelo topo, chame o componente, desça para os filhos, repita.
+
+```js
+function renderizar(elemento) {
+  const filhos = chamar(elemento);
+  filhos.forEach(renderizar);
+}
+```
+
+O React funcionou mais ou menos assim até a versão 15. O defeito aparece quando a árvore é grande. Uma recursão guarda o ponto em que está na pilha de chamadas do JavaScript, e essa pilha não tem botão de pausa: ou você termina, ou perde tudo. Se a árvore leva 200 ms, são 200 ms em que nenhuma tecla digitada aparece na tela.
+
+A versão 16 trocou a recursão por um laço. Para isso o "onde estou" precisou sair da pilha e ir para objetos comuns, que ficam na memória enquanto o React faz outra coisa. Cada um deles é um **fiber**.
+
+## Três ponteiros
+
+```ts react="react-reconciler/src/ReactFiber.js:142,143,144,145,146,0,149,150,151,152" {7,8,9}
+this.tag = tag;
+this.key = key;
+this.elementType = null;
+this.type = null;
+this.stateNode = null;
+// ...
+this.return = null;
+this.child = null;
+this.sibling = null;
+this.index = 0;
+```
+
+Há um fiber para cada componente, para cada tag e para alguns textos. `tag` é um número que diz de que espécie ele é (0 para componente de função, 5 para uma tag do HTML, 13 para Suspense). `stateNode`, no caso das tags, é o nó do DOM.
+
+O que substitui a recursão são os três do fim. Veja como ficam neste exemplo:
+
+```js
+function App() {
+  return (
+    <main>
+      <h1>Olá</h1>
+      <Lista />
+    </main>
+  );
+}
+```
+
+<Diagram id="r-ponteiros">
+A linha cheia desce ou anda para o lado, e a tracejada volta. Todo filho aponta para o pai, mas o pai só conhece o primeiro filho.
+</Diagram>
+
+<Terms>
+<Term name="child">O primeiro filho, e só ele.</Term>
+<Term name="sibling">O irmão da direita.</Term>
+<Term name="return">O pai, isto é, para onde voltar quando terminar aqui.</Term>
+</Terms>
+
+O nome `return` causa estranheza até você ler o comentário que o acompanha no código: conceitualmente, é o mesmo que o endereço de retorno de um stack frame. O React refez a pilha de chamadas com objetos dele.
+
+<Sources>
+<Src p="react-reconciler/src/ReactFiber.js#L134-L207">O construtor FiberNode</Src>
+<Src p="react-reconciler/src/ReactInternalTypes.js#L122-L131">return, child e sibling comentados</Src>
+<Src p="react-reconciler/src/ReactWorkTags.js#L44-L73">Todas as espécies de fiber</Src>
+</Sources>
+
+## Onde se guarda o que dura
+
+Os outros campos do fiber cuidam do que precisa sobreviver entre um render e outro:
+
+```ts react="react-reconciler/src/ReactFiber.js:157,158,159,160,0,166,167,168,0,170,171" {2,4}
+this.pendingProps = pendingProps;
+this.memoizedProps = null;
+this.updateQueue = null;
+this.memoizedState = null;
+// ...
+this.flags = NoFlags;
+this.subtreeFlags = NoFlags;
+this.deletions = null;
+// ...
+this.lanes = NoLanes;
+this.childLanes = NoLanes;
+```
+
+`memoizedProps` são as props usadas da última vez. `memoizedState` é o estado; num componente de função, é ali que ficam os hooks. `flags` anota o que fazer no DOM e `lanes` diz se há trabalho esperando. Cada um volta na sua hora.
+
+Com isso dá para explicar a diferença entre os dois objetos que as pessoas costumam misturar sob o nome de "virtual DOM". O elemento é o pedido, descartável. O fiber é o registro que o React mantém sobre aquele pedaço da tela, e continua lá enquanto o componente estiver montado.

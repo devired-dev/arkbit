@@ -1,0 +1,53 @@
+---
+import '~/lesson/lab.css';
+import { KEY_CASES } from './reconcile';
+---
+<ark-keys-lab class="lab">
+  <div class="lab-ops" role="group" aria-label="Mudança na lista">
+    {KEY_CASES.map((c, i) => <button type="button" data-case={i} aria-pressed={i === 3 ? 'true' : 'false'}>{c.label}</button>)}
+  </div>
+  <div class="lab-ops" role="group" aria-label="Tipo de key">
+    <button type="button" data-key="id" aria-pressed="true"><code>key={'{item.id}'}</code></button>
+    <button type="button" data-key="index" aria-pressed="false"><code>key={'{index}'}</code></button>
+  </div>
+  <div class="lab-run" data-run aria-live="polite"></div>
+</ark-keys-lab>
+<style is:global>
+  .keys-row { display: flex; flex-wrap: wrap; gap: 8px; margin: 8px 0 20px; }
+  .keys-row span { display: grid; min-width: 84px; padding: 8px 12px; background: #14265a; color: var(--head); text-align: center; line-height: 1.4; }
+  .keys-row small { color: var(--text); font-size: 14px; }
+  .keys-row .fica { background: var(--ivory); color: var(--ink); }
+  .keys-row .fica small { color: #24345c; }
+  .keys-row .move, .keys-row .novo { background: var(--blue); }
+  .keys-row .texto { background: #1d0c1c; box-shadow: inset 0 0 0 3px var(--hit); }
+  .prose ark-keys-lab .lab-run li { display: block; padding: 6px 14px; border-left-color: var(--accent); }
+  ark-keys-lab .lab-run { min-height: 27em; }
+</style>
+<script>
+  import { KEY_CASES, reconcile } from './reconcile';
+  const WORD = { fica: 'fica', move: 'move', novo: 'criado', texto: 'texto novo' };
+  customElements.define('ark-keys-lab', class extends HTMLElement {
+    i = 3;
+    key = 'id';
+    connectedCallback() {
+      this.addEventListener('click', (e) => {
+        const b = (e.target as HTMLElement).closest<HTMLElement>('button');
+        if (b?.dataset.case) this.i = Number(b.dataset.case);
+        if (b?.dataset.key) this.key = b.dataset.key;
+        if (b) this.draw();
+      });
+      this.draw();
+    }
+    draw() {
+      this.querySelectorAll<HTMLElement>('button').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.case === String(this.i) || b.dataset.key === this.key)));
+      const { next, ops } = reconcile('ABCD', KEY_CASES[this.i].to, this.key === 'index');
+      this.querySelector('[data-run]')!.innerHTML = `
+        <p>Antes</p>
+        <div class="keys-row">${[...'ABCD'].map((t, i) => `<span>${t}<small>índice ${i}</small></span>`).join('')}</div>
+        <p>Depois</p>
+        <div class="keys-row">${next.map((n) => `<span class="${n.state}">${n.text}<small>${WORD[n.state]}</small></span>`).join('')}</div>
+        <p>O que chega ao DOM: ${ops.length} ${ops.length === 1 ? 'operação' : 'operações'}</p>
+        <ol>${ops.map((o) => `<li><code>${o}</code></li>`).join('')}</ol>`;
+    }
+  });
+</script>

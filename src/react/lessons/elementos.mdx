@@ -1,0 +1,93 @@
+---
+title: "O que o JSX vira"
+part: 1
+order: 1
+description: "Uma tag no meio do JavaScript é uma chamada de função que devolve um objeto pequeno. Nada vai para a tela ainda."
+quiz:
+  question: "Você escreve `const aviso = <Alerta />` e nunca usa a variável. O que aconteceu com `Alerta`?"
+  options:
+    - text: "A função rodou uma vez e o resultado foi descartado."
+      correct: false
+      why: "Criar o elemento só guarda uma referência para a função. Ninguém a chamou."
+    - text: "Nada. Existe um objeto que aponta para `Alerta`, e a função não rodou."
+      correct: true
+      why: "O objeto tem `type: Alerta`. A chamada só acontece se o React encontrar esse elemento enquanto renderiza."
+    - text: "O DOM do alerta foi criado, mas ficou fora da página."
+      correct: false
+      why: "Nenhum nó do DOM nasce nessa etapa. Isso fica para bem mais tarde, quando o React completa a parte da árvore em que ele aparece."
+---
+
+## Um objeto com quatro campos que importam
+
+O navegador não entende JSX. Antes de o seu código chegar lá, um compilador (Babel, SWC, esbuild) troca cada tag por uma chamada:
+
+```js
+const t = <h1 className="azul">Olá</h1>;
+
+// depois do compilador
+const t = jsx("h1", { className: "azul", children: "Olá" });
+```
+
+Repare que o texto entre as tags entrou em `children`, junto com o resto das props. Para o React, filho é uma prop como outra qualquer.
+
+A função `jsx` quase não trabalha. Ela separa a `key`, deixa o resto em `props` e monta isto:
+
+```ts react="react/src/jsx/ReactJSXElement.js:227,229,0,232,233,234,0,236,237" {2,4,5,7}
+element = {
+  $$typeof: REACT_ELEMENT_TYPE,
+  // ...
+  type,
+  key,
+  ref,
+  // ...
+  props,
+};
+```
+
+`$$typeof` é um carimbo, e o React o confere antes de aceitar um objeto como filho. `type` guarda o que foi escrito na tag: uma string para `<h1>`, a própria função para `<App>`. O `ref` ficou ali por compatibilidade; desde a versão 19 ele viaja dentro de `props`.
+
+<Sources>
+<Src p="react/src/jsx/ReactJSXElement.js#L291-L348">A função jsx de produção</Src>
+<Src p="react/src/jsx/ReactJSXElement.js#L170-L283">ReactElement, que monta o objeto</Src>
+</Sources>
+
+## Maiúscula ou minúscula
+
+Já se perguntou por que componente precisa começar com letra maiúscula? O React não olha para isso. Quem olha é o compilador, que transforma `<app />` em `jsx("app")` e `<App />` em `jsx(App)`. Com a minúscula a sua função nem é mencionada no código gerado, e o React recebe o nome de uma tag que o HTML não tem.
+
+Mais adiante ele decide o que fazer com cada elemento olhando o tipo de `type`:
+
+```ts react="react-reconciler/src/ReactFiber.js:568,569,570,571,572" {1,5}
+if (typeof resolvedType === 'function') {
+  if (shouldConstruct(resolvedType)) {
+    fiberTag = ClassComponent;
+  }
+} else if (typeof resolvedType === 'string') {
+```
+
+## A key sai do grupo
+
+```ts react="react/src/jsx/ReactJSXElement.js:300,0,307,0,309" {3}
+if (maybeKey !== undefined) {
+    // ...
+    key = '' + maybeKey;
+    // ...
+}
+```
+
+Duas coisas acontecem aqui. A `key` vira string, então `key={1}` e `key="1"` dão no mesmo. E ela vai para um campo só dela, fora de `props`, motivo pelo qual um componente não consegue ler a própria key. Ela é um recado para o React, que só vai abri-lo na lição sobre [listas](/react/keys/).
+
+## Barato de propósito
+
+<Diagram id="r-jsx">
+O elemento é a ponte entre o que você escreve e a árvore que o React mantém. As lições seguintes cuidam das duas caixas da direita.
+</Diagram>
+
+Como é só um objeto, um elemento pode ir para uma variável, um array ou uma prop. Ele descreve a tela que você quer, e é refeito toda vez que o componente roda. Em desenvolvimento o React ainda o congela com `Object.freeze`, para que ninguém tente mudar uma descrição depois de entregue.
+
+O estado do seu contador e o nó do DOM onde ele aparece não cabem nesse objeto, que é jogado fora a cada render. Eles precisam de um lugar que dure, e esse lugar é o fiber.
+
+<Sources>
+<Src p="react-reconciler/src/ReactFiber.js#L554-L737">createFiberFromTypeAndProps</Src>
+<Src p="react/src/jsx/ReactJSXElement.js#L276-L279">O freeze em desenvolvimento</Src>
+</Sources>

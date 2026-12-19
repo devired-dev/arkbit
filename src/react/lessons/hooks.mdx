@@ -1,0 +1,133 @@
+---
+title: "Hooks são uma lista"
+part: 3
+order: 7
+description: "O React não sabe o nome do seu estado. Ele sabe que é o segundo da fila, e a regra dos hooks sai daí."
+quiz:
+  question: "Como o React sabe a qual `useState` pertence cada valor?"
+  options:
+    - text: "Pela ordem em que os hooks são chamados."
+      correct: true
+      why: "No render seguinte ele percorre a lista do começo, um nó por chamada. Mudou a ordem, mudou o dono."
+    - text: "Pelo nome da variável que recebe o valor."
+      correct: false
+      why: "`const [nome, setNome]` é só desestruturação de um array. O nome não chega ao React."
+    - text: "Pela linha do código onde a chamada está."
+      correct: false
+      why: "A função é chamada como outra qualquer e não informa de onde veio."
+---
+
+## De quem é este estado
+
+Olhe para `useState(0)` com olhos de quem nunca viu React. É uma função, recebe zero e devolve o valor atual do contador **deste** componente. Ninguém passou o componente como argumento. Como ela sabe?
+
+Porque o React anotou antes de chamar você. `renderWithHooks` guarda o fiber da vez numa variável do módulo, e os hooks a consultam:
+
+```ts react="react-reconciler/src/ReactFiberHooks.js:514,0,529,0,599,600,601" {1,7}
+currentlyRenderingFiber = workInProgress;
+// ...
+workInProgress.memoizedState = null;
+// ...
+let children = __DEV__
+  ? callComponentInDEV(Component, props, secondArg)
+  : Component(props, secondArg);
+```
+
+Chamar um hook depois, num `setTimeout` por exemplo, dá erro: naquela hora não há componente da vez, e o React já trocou os hooks por versões que só reclamam.
+
+## Um nó por chamada
+
+No primeiro render, cada chamada de hook cria um nó e o pendura no fim de uma lista ligada:
+
+```ts react="react-reconciler/src/ReactFiberHooks.js:983,984,985,987,988,989,991,992,994,996,997,999,1000,1001,1002" {3,10,12}
+function mountWorkInProgressHook(): Hook {
+  const hook: Hook = {
+    memoizedState: null,
+    baseState: null,
+    baseQueue: null,
+    queue: null,
+    next: null,
+  };
+  if (workInProgressHook === null) {
+    currentlyRenderingFiber.memoizedState = workInProgressHook = hook;
+  } else {
+    workInProgressHook = workInProgressHook.next = hook;
+  }
+  return workInProgressHook;
+}
+```
+
+O começo dela fica em `memoizedState`, no fiber.
+
+```js
+function Perfil() {
+  const [nome, setNome] = useState('Ana');
+  const [idade, setIdade] = useState(30);
+  const rotulo = useMemo(() => nome + ', ' + idade, [nome, idade]);
+  useEffect(() => { document.title = rotulo; }, [rotulo]);
+  return <p>{rotulo}</p>;
+}
+```
+
+<Diagram id="r-hooks">
+Quatro chamadas, quatro nós. O campo `memoizedState` de cada um guarda o que aquele tipo de hook precisa lembrar.
+</Diagram>
+
+Não há nome em lugar nenhum. O segundo nó é a idade porque foi o segundo a ser chamado.
+
+<Sources>
+<Src p="react-reconciler/src/ReactFiberHooks.js#L505-L634">renderWithHooks</Src>
+<Src p="react-reconciler/src/ReactFiberHooks.js#L983-L1002">mountWorkInProgressHook</Src>
+<Src p="react-reconciler/src/ReactFiberHooks.js#L197-L203">O tipo Hook</Src>
+</Sources>
+
+## No segundo render
+
+Agora a lista existe, e cada chamada avança um nó na lista antiga e copia o conteúdo para a nova:
+
+```ts react="react-reconciler/src/ReactFiberHooks.js:1018,0,1054,1055,1057,1058,1059,1061,1062" {1,4}
+nextCurrentHook = currentHook.next;
+// ...
+const newHook: Hook = {
+  memoizedState: currentHook.memoizedState,
+  baseState: currentHook.baseState,
+  baseQueue: currentHook.baseQueue,
+  queue: currentHook.queue,
+  next: null,
+};
+```
+
+Suponha que o `useState` do nome estivesse dentro de um `if` que desta vez não entrou. A primeira chamada agora seria a da idade, e receberia o nó do nome: `idade` valeria `'Ana'`. O React não tem como notar a confusão em produção, a não ser quando a contagem não fecha:
+
+```ts react="react-reconciler/src/ReactFiberHooks.js:1048"
+throw new Error('Rendered more hooks than during the previous render.');
+```
+
+Para o caso oposto, em que faltam chamadas, existe a mensagem "Rendered fewer hooks than expected". Em desenvolvimento o React também grava a ordem dos hooks de cada componente e avisa assim que ela muda.
+
+## Duas versões do mesmo hook
+
+O `useState` que você importa tem duas linhas. Ele repassa a chamada a um objeto, o dispatcher:
+
+```ts react="react/src/ReactHooks.js:69,70" {2}
+const dispatcher = resolveDispatcher();
+return dispatcher.useState(initialState);
+```
+
+E o React troca esse objeto antes de cada componente, conforme seja a primeira vez ou não:
+
+```ts react="react-reconciler/src/ReactFiberHooks.js:563,564,565,566" {3,4}
+ReactSharedInternals.H =
+  current === null || current.memoizedState === null
+    ? HooksDispatcherOnMount
+    : HooksDispatcherOnUpdate;
+```
+
+No primeiro render `useState` é `mountState`; nos outros, `updateState`. Quando o componente termina, entra um terceiro dispatcher em que todo hook é `throwInvalidHookError`, a função por trás do famoso "Invalid hook call".
+
+<Sources>
+<Src p="react-reconciler/src/ReactFiberHooks.js#L1004-L1073">updateWorkInProgressHook</Src>
+<Src p="react-reconciler/src/ReactFiberHooks.js#L3926-L3952">HooksDispatcherOnMount</Src>
+<Src p="react-reconciler/src/ReactFiberHooks.js#L3898-L3924">ContextOnlyDispatcher: fora do render</Src>
+<Src p="react-reconciler/src/ReactFiberHooks.js#L636-L753">finishRenderingHooks</Src>
+</Sources>

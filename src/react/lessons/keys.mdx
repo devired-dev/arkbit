@@ -1,0 +1,114 @@
+---
+title: "Keys e listas"
+part: 2
+order: 6
+description: "Comparar duas árvores pode sair caríssimo. O React faz uma passada só e, nas listas, confia no que você disse em `key`."
+quiz:
+  question: "A lista era `A B C D` e o `D` foi para a frente. Com keys estáveis, quantos nós do DOM se movem?"
+  options:
+    - text: "Um, o `D`."
+      correct: false
+      why: "Seria o mínimo, mas o algoritmo anda só para a frente. Ele aceita o `D` como referência e acha que os outros três ficaram para trás."
+    - text: "Três: `A`, `B` e `C`."
+      correct: true
+      why: "O `D` tinha índice 3, e todo mundo que vem depois dele tinha índice menor. Pela regra de `placeChild`, quem está atrás se move."
+    - text: "Nenhum. Só os textos são trocados."
+      correct: false
+      why: "Isso acontece quando a key é o índice. Com keys estáveis os nós são os mesmos e mudam de lugar."
+---
+
+## Duas apostas
+
+Achar a menor sequência de mudanças entre duas árvores quaisquer é um problema caro, cúbico nos algoritmos clássicos. O React abre mão do mínimo e aposta em duas coisas que quase sempre são verdade.
+
+A primeira é que, se o tipo mudou, o resto também mudou. Um `<div>` que virou `<section>` é demolido com tudo que havia dentro, inclusive o estado dos componentes. Se o tipo é o mesmo, o fiber é reaproveitado:
+
+```ts react="react-reconciler/src/ReactChildFiber.js:601,602,603,0,616,618,0,625,0,629" {3,6,10}
+if (current !== null) {
+  if (
+    current.elementType === elementType ||
+    // ...
+  ) {
+    const existing = useFiber(current, element.props);
+    // ...
+    return existing;
+    // ...
+const created = createFiberFromElement(element, returnFiber.mode, lanes);
+```
+
+A segunda é que você sabe quem é quem numa lista, e vai contar por meio da `key`.
+
+## Uma passada, e um Map se precisar
+
+`reconcileChildrenArray` anda pelas duas listas ao mesmo tempo, posição por posição. Enquanto as keys batem, vai reaproveitando. Na primeira que não bate, para:
+
+```ts react="react-reconciler/src/ReactChildFiber.js:1218,1219,1220,1221,1222,1223,1224,0,1232,1233" {1,7,9}
+const newFiber = updateSlot(
+  returnFiber,
+  oldFiber,
+  newChildren[newIdx],
+  lanes,
+);
+if (newFiber === null) {
+  // ...
+  break;
+}
+```
+
+Na maioria dos renders a lista não mudou de ordem, e o trabalho acaba aí. Quando muda, o que sobrou da lista antiga vai para um `Map` indexado pela key, e os itens novos são procurados nele:
+
+```ts react="react-reconciler/src/ReactChildFiber.js:1309,0,1312,1313,1314,1315,1316,1317,1318,1319" {1,4,5}
+const existingChildren = mapRemainingChildren(oldFiber);
+// ...
+for (; newIdx < newChildren.length; newIdx++) {
+  const newFiber = updateFromMap(
+    existingChildren,
+    returnFiber,
+    newIdx,
+    newChildren[newIdx],
+    lanes,
+  );
+```
+
+Quem ficar no `Map` no final não foi procurado por ninguém. Esses são removidos.
+
+## Quem se move
+
+Reaproveitar o fiber não diz onde o nó deve ficar. Isso se resolve com uma variável, `lastPlacedIndex`, que guarda o maior índice antigo visto até agora entre os itens que ficaram parados:
+
+```ts react="react-reconciler/src/ReactChildFiber.js:525,526,0,530,531,532,0,534,535" {2,4,7}
+const oldIndex = current.index;
+if (oldIndex < lastPlacedIndex) {
+  // ...
+  newFiber.flags |= Placement;
+  return lastPlacedIndex;
+} else {
+  // ...
+  return oldIndex;
+}
+```
+
+Se o item estava antes desse ponto, ele ficou para trás e precisa ser movido. Se estava depois, já está no lugar certo em relação aos anteriores.
+
+<Diagram id="r-keys">
+De `A B C D` para `D A B C`. O `D` é visto primeiro, com índice antigo 3, e fica parado. `A`, `B` e `C` tinham índices menores que 3, então são eles que se movem.
+</Diagram>
+
+Um humano moveria só o `D`. O comentário no topo da função admite a limitação e explica: os fibers só têm ponteiro para a frente, e buscar pelas duas pontas não compensou até hoje.
+
+<Sources>
+<Src p="react-reconciler/src/ReactChildFiber.js#L1177-L1369">reconcileChildrenArray</Src>
+<Src p="react-reconciler/src/ReactChildFiber.js#L511-L541">placeChild</Src>
+<Src p="react-reconciler/src/ReactChildFiber.js#L467-L500">mapRemainingChildren</Src>
+<Src p="react-reconciler/src/ReactChildFiber.js#L580-L636">updateElement</Src>
+</Sources>
+
+## Experimente
+
+A lista começa como `A B C D`. Escolha uma mudança e troque a key para ver o que vai para o DOM.
+
+<KeysLab />
+
+Com o índice como key, a posição 0 é sempre "o item 0". O React reaproveita o nó que estava ali e troca o texto. A tela fica certa, e por isso o problema demora a aparecer. Ele surge quando o item tem algo que não veio das props: um texto digitado num input, o foco, um `useState`. Tudo isso fica preso na posição enquanto o dado muda de lugar.
+
+O truque também serve ao contrário. Trocar a `key` de um componente de propósito faz o React tratá-lo como outro, e o estado recomeça do zero.

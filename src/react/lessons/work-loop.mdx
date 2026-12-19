@@ -1,0 +1,116 @@
+---
+title: "Descer e subir"
+part: 2
+order: 4
+description: "O laço no centro do React tem três linhas. Ele desce chamando componentes e sobe montando o DOM."
+quiz:
+  question: "Por que o `<ul>` do exemplo só é criado depois dos dois `<li>`?"
+  options:
+    - text: "Porque o `<ul>` só se completa quando não sobra nenhum filho por visitar."
+      correct: true
+      why: "O nó do DOM nasce em `completeWork`, e a subida só chega ao pai depois do último filho."
+    - text: "Porque o React cria os nós em ordem alfabética de profundidade."
+      correct: false
+      why: "A ordem sai do percurso: desce até a folha, completa, passa para o irmão, e só então sobe."
+    - text: "Porque `beginWork` cria os nós de baixo para cima."
+      correct: false
+      why: "`beginWork` anda de cima para baixo, e no caso das tags ele não cria nó nenhum."
+---
+
+## Três linhas
+
+```ts react="react-reconciler/src/ReactFiberWorkLoop.js:2772,2774,2775,2776,2777" {2,3}
+function workLoopSync() {
+  while (workInProgress !== null) {
+    performUnitOfWork(workInProgress);
+  }
+}
+```
+
+`workInProgress` é uma variável do módulo que aponta para o fiber da vez. Enquanto houver um, trabalhe nele. Como o ponto em que se está cabe numa variável, sair do laço e voltar mais tarde não custa nada, e foi para chegar aqui que o React trocou a recursão por ponteiros.
+
+Cada volta trata um fiber:
+
+```ts react="react-reconciler/src/ReactFiberWorkLoop.js:3085,0,3112,0,3116,3117,3119,3120,3121,3122" {3,7,9}
+const current = unitOfWork.alternate;
+    // ...
+    next = beginWork(current, unitOfWork, entangledRenderLanes);
+    // ...
+unitOfWork.memoizedProps = unitOfWork.pendingProps;
+if (next === null) {
+  completeUnitOfWork(unitOfWork);
+} else {
+  workInProgress = next;
+}
+```
+
+`beginWork` devolve o primeiro filho, se houver, e ele será o próximo. Quando devolve `null`, chegou-se a uma folha, e começa a subida.
+
+<Diagram id="r-unidade">
+A descida cria fibers. A subida cria nós do DOM e decide para onde ir: irmão, se houver; senão, o pai.
+</Diagram>
+
+## Na descida: beginWork
+
+É um `switch` enorme em cima de `tag`. Para um componente de função, o caminho leva à chamada do seu código, e o que ele devolve é comparado com os filhos anteriores em `reconcileChildren`. Para uma tag como `<main>` não há função a chamar; os filhos já estão nas props.
+
+Há um atalho de que pouca gente sabe. Uma tag cujo único filho é texto, como `<h1>Olá</h1>`, não ganha um fiber para o texto:
+
+```ts react="react-reconciler/src/ReactFiberBeginWork.js:1981,1982,0,1984,0,1989,1990" {2,6}
+let nextChildren = nextProps.children;
+const isDirectTextChild = shouldSetTextContent(type, nextProps);
+// ...
+if (isDirectTextChild) {
+  // ...
+  nextChildren = null;
+} else if (prevProps !== null && shouldSetTextContent(type, prevProps)) {
+```
+
+## Na subida: completeWork
+
+Aqui nascem os nós do DOM, ainda soltos, fora da página:
+
+```ts react="react-reconciler/src/ReactFiberCompleteWork.js:1426,1427,1428,1429,1430,1431,1432,0,1436,1437" {1,9,10}
+const instance = createInstance(
+  type,
+  newProps,
+  rootContainerInstance,
+  currentHostContext,
+  workInProgress,
+);
+// ...
+appendAllChildren(instance, workInProgress, false, false);
+workInProgress.stateNode = instance;
+```
+
+Como a subida vai dos filhos para o pai, quando chega a vez do `<ul>` os dois `<li>` já existem, e `appendAllChildren` pendura um por um. No fim sobra uma árvore de DOM inteira, montada em memória, que entra na página com uma única inserção.
+
+Na mesma passagem `bubbleProperties` junta os avisos dos filhos no pai:
+
+```ts react="react-reconciler/src/ReactFiberCompleteWork.js:844,845" {1,2}
+subtreeFlags |= child.subtreeFlags;
+subtreeFlags |= child.flags;
+```
+
+Se `subtreeFlags` estiver zerado num fiber, não há nada a fazer dali para baixo, e o commit nem entra.
+
+## Passo a passo
+
+É o primeiro render de `App`. Use os botões ou as setas do teclado.
+
+```js
+function App()   { return <main><h1>Olá</h1><Lista /></main>; }
+function Lista() { return <ul><li>a</li><li>b</li></ul>; }
+```
+
+<WorkLoop />
+
+Confira a ordem dos nós criados: `h1`, `li`, `li`, `ul`, `main`. Se você interceptar `document.createElement` num projeto de verdade, vai ver a mesma sequência.
+
+<Sources>
+<Src p="react-reconciler/src/ReactFiberWorkLoop.js#L3081-L3123">performUnitOfWork</Src>
+<Src p="react-reconciler/src/ReactFiberWorkLoop.js#L3368-L3431">completeUnitOfWork: irmão ou pai</Src>
+<Src p="react-reconciler/src/ReactFiberBeginWork.js#L4322-L4474">O switch de beginWork</Src>
+<Src p="react-reconciler/src/ReactFiberCompleteWork.js#L245-L352">appendAllChildren</Src>
+<Src p="react-reconciler/src/ReactFiberCompleteWork.js#L793-L914">bubbleProperties</Src>
+</Sources>

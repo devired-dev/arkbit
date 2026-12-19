@@ -1,0 +1,134 @@
+---
+title: "Pular trabalho"
+part: 2
+order: 5
+description: "Um `setState` no alto da árvore não precisa rodar tudo que está embaixo. Depende de uma comparação com `!==`."
+quiz:
+  question: "O pai rodou de novo e dentro dele há `<Grafico cor=\"azul\" />`, sem `memo`. `Grafico` roda?"
+  options:
+    - text: "Não, porque a prop `cor` tem o mesmo valor."
+      correct: false
+      why: "Ninguém olhou para `cor`. O objeto de props é outro, criado agora, e a comparação é entre os objetos."
+    - text: "Sim, porque o objeto de props é novo."
+      correct: true
+      why: "`oldProps !== newProps` dá verdadeiro. Com `memo`, a comparação passaria a ser campo a campo, e ele seria pulado."
+    - text: "Só se `Grafico` tiver estado."
+      correct: false
+      why: "Estado próprio é um motivo a mais para rodar, mas aqui as props novas já bastam."
+---
+
+## A pergunta de beginWork
+
+Antes de chamar um componente que já existia, `beginWork` tenta escapar:
+
+```ts react="react-reconciler/src/ReactFiberBeginWork.js:4251,4252,4254,4255,4256,0,4259,0,4262,4263,0,4266,4267,4268,4269,4270,4271,0,4275,0,4277,4278,4279,4280,4281,4282,4283" {4,9,12,20}
+const oldProps = current.memoizedProps;
+const newProps = workInProgress.pendingProps;
+if (
+  oldProps !== newProps ||
+  hasLegacyContextChanged() ||
+  // ...
+) {
+  // ...
+  didReceiveUpdate = true;
+} else {
+  // ...
+  const hasScheduledUpdateOrContext = checkScheduledUpdateOrContext(
+    current,
+    renderLanes,
+  );
+  if (
+    !hasScheduledUpdateOrContext &&
+    // ...
+  ) {
+    // ...
+    didReceiveUpdate = false;
+    return attemptEarlyBailoutIfNoScheduledUpdate(
+      current,
+      workInProgress,
+      renderLanes,
+    );
+  }
+```
+
+São duas perguntas. O objeto de props é outro? Se não, há uma atualização deste componente esperando, ou um contexto que ele lê mudou? Com dois "não", o componente é pulado.
+
+A primeira comparação é de identidade. Dois objetos `{ cor: "azul" }` são diferentes para `!==`, e cada execução do pai cria objetos novos para os elementos que escreve. Por isso um pai que roda arrasta os filhos junto, mesmo que nada neles tenha mudado.
+
+## Seguir a trilha
+
+Pular o componente não encerra a conversa. Talvez haja trabalho mais abaixo, e o React precisa saber disso sem sair procurando. Quem deixa a pista é o `setState`: ele marca `lanes` no próprio fiber e `childLanes` em todos os ancestrais.
+
+```ts react="react-reconciler/src/ReactFiberConcurrentUpdates.js:195,0,202,0,204,205" {1,6}
+sourceFiber.lanes = mergeLanes(sourceFiber.lanes, lane);
+// ...
+let parent = sourceFiber.return;
+// ...
+while (parent !== null) {
+  parent.childLanes = mergeLanes(parent.childLanes, lane);
+```
+
+Na hora de renderizar, basta ler a marca:
+
+```ts react="react-reconciler/src/ReactFiberBeginWork.js:3853,3854,3855,0,3863,3864" {1,2,5}
+    if (!includesSomeLane(renderLanes, workInProgress.childLanes)) {
+      return null;
+    }
+    // ...
+cloneChildFibers(current, workInProgress);
+return workInProgress.child;
+```
+
+Se `childLanes` não tem nada para este render, a função devolve `null` e a subárvore inteira fica para trás. Se tem, o React copia os filhos e continua descendo.
+
+<Diagram id="r-bailout">
+Clique em `Botão`. `App` e `Painel` são atravessados sem rodar, porque a marca está abaixo deles. `Menu` é conferido, não tem nada, e o que existe dentro dele nem é visitado.
+</Diagram>
+
+<Sources>
+<Src p="react-reconciler/src/ReactFiberBeginWork.js#L3826-L3865">bailoutOnAlreadyFinishedWork</Src>
+<Src p="react-reconciler/src/ReactFiberBeginWork.js#L3939-L3956">checkScheduledUpdateOrContext</Src>
+<Src p="react-reconciler/src/ReactFiberConcurrentUpdates.js#L189-L250">markUpdateLaneFromFiberToRoot</Src>
+</Sources>
+
+## Três jeitos de ajudar
+
+O mais simples dispensa API. Se o elemento vem de fora, por `children`, quem o criou foi outro componente, que não rodou. O objeto é o mesmo da última vez e passa no `===`:
+
+```js
+function Painel({ children }) {
+  const [aberto, setAberto] = useState(false);
+  return <div>{children}<Rodape /></div>;
+}
+```
+
+Quando `aberto` muda, `Rodape` roda de novo e o que veio em `children` não.
+
+O segundo é `memo`, que troca a identidade por uma comparação campo a campo:
+
+```ts react="react-reconciler/src/ReactFiberBeginWork.js:560,561,0,565" {1}
+shallowEqual(prevProps, nextProps) &&
+current.ref === workInProgress.ref &&
+// ...
+didReceiveUpdate = false;
+```
+
+O terceiro é o React Compiler, que faz isso por você em tempo de build. Para `<p>{moeda} {soma}</p>`, ele gera algo assim (nomes encurtados):
+
+```js
+const $ = _c(5);
+// ...
+if ($[2] !== moeda || $[3] !== soma) {
+  t = <p>{moeda} {soma}</p>;
+  $[2] = moeda; $[3] = soma; $[4] = t;
+} else {
+  t = $[4];
+}
+```
+
+Se os dois valores são os mesmos, o elemento devolvido é o mesmo objeto, e o `beginWork` do filho cai no atalho do começo da lição. O array `$` fica guardado no fiber, e quem o entrega é `useMemoCache`.
+
+<Sources>
+<Src p="react-reconciler/src/ReactFiberBeginWork.js#L547-L618">updateSimpleMemoComponent, o caminho do memo</Src>
+<Src p="react-reconciler/src/ReactFiberHooks.js#L1181-L1263">useMemoCache</Src>
+</Sources>

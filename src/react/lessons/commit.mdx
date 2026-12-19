@@ -1,0 +1,124 @@
+---
+title: "Commit: do rascunho à tela"
+part: 4
+order: 11
+description: "Até agora nada mudou para o usuário. No commit o React lê as anotações e mexe no DOM de uma vez, sem pausa."
+quiz:
+  question: "Em que momento a árvore nova passa a ser a `current`?"
+  options:
+    - text: "Antes de mexer no DOM."
+      correct: false
+      why: "Durante a mutação a antiga ainda é a atual, para que limpezas como `componentWillUnmount` enxerguem o mundo de antes."
+    - text: "Depois de mexer no DOM e antes dos layout effects."
+      correct: true
+      why: "A troca fica entre as duas fases, e assim um `useLayoutEffect` já encontra a árvore nova no lugar."
+    - text: "Depois que todos os effects rodam."
+      correct: false
+      why: "Os `useEffect` costumam rodar bem mais tarde, e a tela não pode ficar esperando por eles."
+---
+
+## Uma lista de tarefas espalhada
+
+Durante o render, cada fiber ganhou anotações em `flags`. São bits de novo:
+
+```ts react="react-reconciler/src/ReactFiberFlags.js:20,0,25,0,28,0,36"
+export const Placement = /*                    */ 0b0000000000000000000000000000010;
+// ...
+export const Update = /*                       */ 0b0000000000000000000000000000100;
+// ...
+export const ChildDeletion = /*                */ 0b0000000000000000000000000010000;
+// ...
+export const Passive = /*                      */ 0b0000000000000000000100000000000;
+```
+
+<Terms>
+<Term name="Placement">Inserir este nó, ou mudá-lo de lugar.</Term>
+<Term name="Update">Alguma prop mudou, ou há um layout effect para rodar.</Term>
+<Term name="ChildDeletion">Um filho saiu. Quem, exatamente, está em `deletions`.</Term>
+<Term name="Passive">Tem `useEffect` esperando.</Term>
+</Terms>
+
+O commit percorre a árvore atrás dessas marcas. Os `subtreeFlags` que subiram em `completeWork` evitam que ele visite ramos onde não há nenhuma.
+
+## Três fases
+
+```ts react="react-reconciler/src/ReactFiberWorkLoop.js:3917,3918,0,3920" {1,2}
+flushMutationEffects();
+flushLayoutEffects();
+// ...
+flushSpawnedWork();
+```
+
+<Diagram id="r-commit">
+Da mutação ao layout, a thread não é devolvida. O navegador não chega a mostrar um estado intermediário.
+</Diagram>
+
+Esta parte não pode ser fatiada. Uma inserção já feita aparece para o usuário, e parar no meio exibiria uma tela que nunca existiu em versão nenhuma do seu componente. Por isso o render pode ser longo e cheio de pausas, enquanto o commit é curto e corrido.
+
+Se a atualização veio de uma transição e há um `<ViewTransition>` envolvido, as mesmas funções são entregues ao navegador para rodar dentro da animação. No caso comum elas rodam ali, em sequência.
+
+## Mexer no DOM
+
+A fase de mutação desce pela árvore. Primeiro as remoções, depois os filhos, depois o próprio nó:
+
+```ts react="react-reconciler/src/ReactFiberCommitWork.js:2053,2054,2055,2056,2057,2058,2059,2061,2062,2063,2064,2065,2066,2067" {5,8,11}
+const deletions = parentFiber.deletions;
+if (deletions !== null) {
+  for (let i = 0; i < deletions.length; i++) {
+    const childToDelete = deletions[i];
+    commitDeletionEffects(root, parentFiber, childToDelete);
+  }
+}
+if (parentFiber.subtreeFlags & (MutationMask | Cloned)) {
+  let child = parentFiber.child;
+  while (child !== null) {
+    commitMutationEffectsOnFiber(child, root, lanes);
+    child = child.sibling;
+  }
+}
+```
+
+Para inserir ou mover, o React precisa responder uma pergunta chata: antes de quem? O irmão seguinte na árvore de fibers pode ser um componente, que não tem nó, ou um elemento que também vai se mover. `getHostSibling` anda até achar um nó firme, e o resto é DOM puro:
+
+```ts react="react-reconciler/src/ReactFiberCommitHostEffects.js:404,405,406,407,408" {2,4}
+if (before) {
+  insertBefore(parent, stateNode, before);
+} else {
+  appendChild(parent, stateNode);
+}
+```
+
+`insertBefore` num nó que já está na página o tira de onde estava. Mover e inserir são a mesma operação, e é por isso que existe uma marca só para os dois.
+
+<Sources>
+<Src p="react-reconciler/src/ReactFiberCommitWork.js#L2072-L2843">commitMutationEffectsOnFiber</Src>
+<Src p="react-reconciler/src/ReactFiberCommitWork.js#L2046-L2068">recursivelyTraverseMutationEffects</Src>
+<Src p="react-reconciler/src/ReactFiberCommitHostEffects.js#L271-L328">getHostSibling</Src>
+<Src p="react-reconciler/src/ReactFiberFlags.js#L120-L132">As máscaras de cada fase</Src>
+</Sources>
+
+## A troca, e o que vem depois
+
+Com o DOM pronto, o ponteiro da raiz muda de lado:
+
+```ts react="react-reconciler/src/ReactFiberWorkLoop.js:4051,4052" {1}
+root.current = finishedWork;
+pendingEffectsStatus = PENDING_LAYOUT_PHASE;
+```
+
+Em seguida vem a fase de layout, que roda os `useLayoutEffect` e os `componentDidMount`. O DOM já é o novo, mas o navegador ainda não pintou. É a hora de medir um elemento e, se preciso, corrigir a posição sem o usuário perceber. Pelo mesmo motivo, um layout effect demorado segura a tela.
+
+No fim, o React pede ao scheduler que ceda assim que possível, para que a pintura aconteça:
+
+```ts react="react-reconciler/src/ReactFiberWorkLoop.js:4189"
+requestPaint();
+```
+
+Os `useEffect` ficam para uma tarefa separada.
+
+<Sources>
+<Src p="react-reconciler/src/ReactFiberWorkLoop.js#L3725-L3922">commitRoot</Src>
+<Src p="react-reconciler/src/ReactFiberWorkLoop.js#L4009-L4053">flushMutationEffects</Src>
+<Src p="react-reconciler/src/ReactFiberWorkLoop.js#L4055-L4152">flushLayoutEffects</Src>
+<Src p="react-reconciler/src/ReactFiberWorkLoop.js#L4154-L4437">flushSpawnedWork</Src>
+</Sources>

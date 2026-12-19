@@ -1,0 +1,100 @@
+---
+import '~/lesson/lab.css';
+import Graph from '~/diagrams/Graph.astro';
+import { TREE, WALK } from './walk';
+import { sourceOf } from '~/lesson/source';
+const { link, symbols } = sourceOf(Astro.url.pathname);
+const src = Object.fromEntries([...new Set(WALK.map((s) => s.fn))].map((n) => [n, link(symbols[n])]));
+---
+<ark-work-loop class="sim" tabindex="0" role="group" aria-label="O laço do React, passo a passo" data-src={JSON.stringify(src)}>
+  <div class="sim-bar">
+    <button type="button" data-do="prev">Anterior</button>
+    <button type="button" data-do="next" class="primary">Próximo</button>
+    <button type="button" data-do="play">Reproduzir</button>
+    <progress max={WALK.length - 1} value="0" aria-label="Progresso"></progress>
+    <span data-count>1 / {WALK.length}</span>
+  </div>
+  <p class="sim-text" data-text aria-live="polite"></p>
+  <div class="sim-body">
+    <div class="sim-state">
+      <div><h3>DOM em memória</h3><ol class="bytecode" data-dom></ol></div>
+      <div><h3>Agora</h3>
+        <table class="frame"><tbody>
+          <tr><th scope="row">fiber</th><td data-at></td></tr>
+          <tr><th scope="row">direção</th><td data-dir></td></tr>
+          <tr><th scope="row">próximo</th><td data-next></td></tr>
+        </tbody></table>
+      </div>
+    </div>
+    <div class="sim-graph">
+      <h3>Árvore de fibers</h3>
+      <Graph id="walk" spec={TREE} label="Árvore de fibers construída até o passo atual" />
+      <ul class="legend"><li class="walk-now">fiber da vez</li><li class="walk-done">completo</li><li>à espera</li></ul>
+    </div>
+  </div>
+</ark-work-loop>
+<style is:global>
+  ark-work-loop .node.now { --c: var(--blue); --s: #e2ebff; }
+  ark-work-loop .node.done:not(.now) { --c: var(--ivory); --t: var(--ink); }
+  .legend .walk-done::before { background: var(--ivory); }
+  .legend .walk-now::before { background: var(--blue); }
+  ark-work-loop .sim-graph .graph { min-width: 0; max-width: 430px; }
+  ark-work-loop .bytecode { min-height: 5.6em; }
+  ark-work-loop .bytecode li { white-space: normal; overflow-wrap: anywhere; }
+  ark-work-loop .frame th { width: 92px; }
+  ark-work-loop .sim-text { min-height: 6.8em; }
+  @media (max-width: 640px) { ark-work-loop .sim-text { min-height: 10em; } }
+</style>
+<script>
+  import { TREE, WALK } from './walk';
+  const names = new Map(TREE.nodes.map((n) => [n.id, n.t]));
+  customElements.define('ark-work-loop', class extends HTMLElement {
+    i = 0;
+    timer = 0;
+    src: Record<string, string> = JSON.parse(this.dataset.src!);
+    connectedCallback() {
+      this.addEventListener('click', (e) => {
+        const what = (e.target as HTMLElement).closest<HTMLElement>('[data-do]')?.dataset.do;
+        if (what === 'play') return this.timer ? this.stop() : this.play();
+        if (what) { this.stop(); this.go(what === 'next' ? 1 : -1); }
+      });
+      this.addEventListener('keydown', (e) => {
+        if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') return;
+        e.preventDefault(); this.stop(); this.go(e.key === 'ArrowRight' ? 1 : -1);
+      });
+      this.draw();
+    }
+    disconnectedCallback() { this.stop(); }
+    go(d: number) { this.i = Math.min(WALK.length - 1, Math.max(0, this.i + d)); this.draw(); }
+    play() {
+      if (this.i === WALK.length - 1) this.i = -1;
+      this.go(1);
+      this.timer = window.setInterval(() => { this.go(1); if (this.i === WALK.length - 1) this.stop(); }, 3200);
+      this.querySelector('[data-do=play]')!.textContent = 'Pausar';
+    }
+    stop() { clearInterval(this.timer); this.timer = 0; this.querySelector('[data-do=play]')!.textContent = 'Reproduzir'; }
+    draw() {
+      const s = WALK[this.i], on = new Set(s.nodes), done = new Set(s.done), put = (k: string, v: string) => { this.querySelector(`[data-${k}]`)!.textContent = v; };
+      this.querySelectorAll<SVGGElement>('[data-node]').forEach((n) => {
+        const id = n.dataset.node!;
+        n.classList.toggle('off', !on.has(id));
+        n.classList.toggle('now', id === s.at);
+        n.classList.toggle('done', done.has(id));
+      });
+      this.querySelectorAll<SVGGElement>('[data-from]').forEach((e) => e.classList.toggle('off', !on.has(e.dataset.from!) || !on.has(e.dataset.to!)));
+      this.querySelector('[data-dom]')!.replaceChildren(...(s.dom.length ? s.dom : ['nada ainda']).map((t) => {
+        const li = document.createElement('li'), code = document.createElement('code');
+        code.textContent = t; li.append(code); li.classList.toggle('done', !s.dom.length);
+        return li;
+      }));
+      put('at', names.get(s.at)!);
+      put('dir', s.fn === 'completeWork' ? 'subindo' : 'descendo');
+      put('next', s.next);
+      put('count', `${this.i + 1} / ${WALK.length}`);
+      this.querySelector('[data-text]')!.innerHTML = `<span class="sim-where"><a href="${this.src[s.fn]}" target="_blank" rel="noopener">${s.fn}</a></span>${s.text}`;
+      this.querySelector('progress')!.value = this.i;
+      this.querySelector<HTMLButtonElement>('[data-do=prev]')!.disabled = this.i === 0;
+      this.querySelector<HTMLButtonElement>('[data-do=next]')!.disabled = this.i === WALK.length - 1;
+    }
+  });
+</script>

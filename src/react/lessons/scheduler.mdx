@@ -1,0 +1,117 @@
+---
+title: "Ceder a vez"
+part: 3
+order: 10
+description: "O React trabalha 5 ms, devolve a thread ao navegador e pede para continuar. Mas só quando ninguém está com pressa."
+quiz:
+  question: "Um `setState` comum, dentro de um clique, dispara um render de 80 ms. Ele é fatiado?"
+  options:
+    - text: "Sim, desde o React 18 todo render é fatiado."
+      correct: false
+      why: "O 18 trouxe a possibilidade. Quem a usa são transições, retentativas de Suspense e afins."
+    - text: "Não. O clique é uma faixa bloqueante e o render vai até o fim."
+      correct: true
+      why: "`includesBlockingLane` dá verdadeiro e o caminho é `renderRootSync`. Para fatiar, coloque a parte pesada em `startTransition`."
+    - text: "Só se o navegador estiver ocupado."
+      correct: false
+      why: "O estado do navegador não entra na decisão. O que conta é a lane."
+---
+
+## Uma thread para tudo
+
+JavaScript, cálculo de layout e resposta ao mouse dividem a mesma thread. Se um render ocupa 80 ms, o navegador passa 80 ms sem poder fazer mais nada. O laço da [lição 4](/react/work-loop/) já sabe parar entre um fiber e outro. Falta alguém dizer quando.
+
+```ts react="react-reconciler/src/ReactFiberWorkLoop.js:3073,3075,3077,3078,3079" {2}
+function workLoopConcurrentByScheduler() {
+  while (workInProgress !== null && !shouldYield()) {
+    performUnitOfWork(workInProgress);
+  }
+}
+```
+
+Compare com `workLoopSync`: a única novidade é o `shouldYield()`. A resposta vem de um pacote separado, o **scheduler**:
+
+```ts react="scheduler/src/forks/Scheduler.js:464,465,468,469,471" {1,2}
+const timeElapsed = getCurrentTime() - startTime;
+if (timeElapsed < frameInterval) {
+  return false;
+}
+return true;
+```
+
+`frameInterval` vale 5 ms. Passou disso, é hora de ceder.
+
+<Diagram id="r-fatias">
+Um render fatiado. Entre uma fatia e outra o navegador pode pintar a tela ou entregar um clique.
+</Diagram>
+
+## Parar e voltar
+
+Quando o laço sai antes do fim, `workInProgress` continua apontando para o próximo fiber. A tarefa então devolve uma função, e o scheduler entende que ainda há serviço:
+
+```ts react="react-reconciler/src/ReactFiberRootScheduler.js:600,0,603,604,605" {3}
+if (root.callbackNode != null && root.callbackNode === originalCallbackNode) {
+  // ...
+  return performWorkOnRootViaSchedulerTask.bind(null, root);
+}
+return null;
+```
+
+Para ser chamado de novo, o scheduler manda uma mensagem para si mesmo:
+
+```ts react="scheduler/src/forks/Scheduler.js:549,550,551,552,553,554" {3,5}
+const channel = new MessageChannel();
+const port = channel.port2;
+channel.port1.onmessage = performWorkUntilDeadline;
+schedulePerformWorkUntilDeadline = () => {
+  port.postMessage(null);
+};
+```
+
+`MessageChannel` parece uma escolha esquisita. `setTimeout(fn, 0)` seria o óbvio, mas os navegadores impõem um mínimo de 4 ms aos timeouts encadeados, e quase metade do tempo iria embora em espera. Uma microtask também não serve, porque todas elas rodam antes de o navegador retomar o controle.
+
+<Sources>
+<Src p="scheduler/src/forks/Scheduler.js#L459-L472">shouldYieldToHost</Src>
+<Src p="scheduler/src/forks/Scheduler.js#L498-L528">performWorkUntilDeadline</Src>
+<Src p="scheduler/src/forks/Scheduler.js#L193-L266">O laço do scheduler</Src>
+<Src p="react-reconciler/src/ReactFiberRootScheduler.js#L513-L606">performWorkOnRootViaSchedulerTask</Src>
+</Sources>
+
+## A fila por prazo
+
+O scheduler pode ter várias tarefas esperando. Ele não guarda números de prioridade, e sim um prazo para cada uma: agora mais 250 ms para o que é urgente, agora mais 5 segundos para o normal. As tarefas ficam num min-heap ordenado por esse prazo, então a primeira do array é sempre a que vence antes.
+
+Com isso uma tarefa velha e pouco urgente acaba passando na frente das novas, sem nenhuma regra extra. E quando o prazo estoura, o laço deixa de consultar o relógio:
+
+```ts react="scheduler/src/forks/Scheduler.js:199,201,202" {1}
+if (currentTask.expirationTime > currentTime && shouldYieldToHost()) {
+  break;
+}
+```
+
+## O que não é fatiado
+
+```ts react="react-reconciler/src/ReactFiberWorkLoop.js:1168,1169,1170,1171,0,1177,1179,1180,1181" {3,4,8,9}
+const shouldTimeSlice =
+  (!forceSync &&
+    !includesBlockingLane(lanes) &&
+    !includesExpiredLane(root, lanes)) ||
+    // ...
+  checkIfRootIsPrerendering(root, lanes);
+let exitStatus: RootExitStatus = shouldTimeSlice
+  ? renderRootConcurrent(root, lanes)
+  : renderRootSync(root, lanes, true);
+```
+
+Cliques, digitação e também as atualizações comuns são faixas bloqueantes, e o render delas vai do começo ao fim. O React parte do princípio de que, se alguém clicou, quer ver o resultado inteiro o quanto antes. As do clique nem chegam a virar tarefa do scheduler; saem numa microtask, logo depois do evento.
+
+Fatias, portanto, aparecem quando você usa `startTransition` ou `useDeferredValue`, e quando um Suspense tenta de novo. O trabalho total não diminui nem um pouco. O que muda é que dá para digitar enquanto ele acontece.
+
+E há um limite: a pausa só cabe entre fibers. Se um único componente leva 80 ms para rodar, são 80 ms travados de qualquer jeito.
+
+<Sources>
+<Src p="react-reconciler/src/ReactFiberWorkLoop.js#L1137-L1325">performWorkOnRoot</Src>
+<Src p="react-reconciler/src/ReactFiberLane.js#L684-L694">includesBlockingLane</Src>
+<Src p="react-reconciler/src/ReactFiberRootScheduler.js#L384-L509">scheduleTaskForRootDuringMicrotask</Src>
+<Src p="scheduler/src/SchedulerMinHeap.js#L91-L95">A ordem do heap</Src>
+</Sources>

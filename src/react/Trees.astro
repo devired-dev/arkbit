@@ -1,0 +1,101 @@
+---
+import '~/diagrams/graph.css';
+import '~/diagrams/scene.css';
+import { block, corners } from '~/diagrams/pixel';
+const rows = [['HostRoot', 24], ['App', 124], ['button', 224]] as const;
+const sides = [['L', 0], ['R', 698]] as const;
+---
+<ark-trees class="scene trees">
+  <div class="graph-scroll" tabindex="0" role="group" aria-label="As duas árvores de fibers e o ponteiro current">
+    <svg viewBox="0 0 958 310" role="img" aria-label="Duas árvores iguais. O ponteiro root.current escolhe uma delas, e as duas dividem o mesmo nó do DOM.">
+      <defs><pattern id="tree-dust" width="12" height="12" patternUnits="userSpaceOnUse"><path class="grain" d="M0,0h4v4h-4zM8,4h4v4h-4zM4,8h4v4h-4z" /></pattern></defs>
+      <g class="arm" data-arm="L"><path d="M390,54H278" /><path class="tip" d="M278,44h-4v4h-4v4h-4v4h4v4h4v4h4z" /></g>
+      <g class="arm" data-arm="R"><path d="M568,54H680" /><path class="tip" d="M680,44h4v4h4v4h4v4h-4v4h-4v4h-4z" /></g>
+      <path class="pivot" d={block(390, 30, 178, 48)} /><text class="px on-ink" x="479" y="61" text-anchor="middle">root.current</text>
+      <path class="pair-line" d="M268,154H690" /><text class="tag" x="479" y="159" text-anchor="middle">alternate</text>
+      <path class="pair-line" d="M268,254H380M578,254H690" /><text class="tag" x="324" y="244" text-anchor="middle">stateNode</text><text class="tag" x="634" y="244" text-anchor="middle">stateNode</text>
+      {sides.map(([s, x]) => rows.map(([t, y], i) => (
+        <g class="fiber" data-fiber={`${s}${i}`}>
+          {i < 2 && <path class="link" d={`M${x + 130},${y + 60}v40`} />}
+          <path class="ghost" d={corners(x + 1.5, y + 1.5, 257, 57)} /><path class="body" d={block(x, y, 260, 60)} /><path class="grainy" d={block(x, y, 260, 60)} />
+          <text class="px" x={x + 16} y={y + 28}>{t}</text><text class="small" x={x + 16} y={y + 48} data-val></text>
+        </g>
+      )))}
+      <g class="screen" data-click><path class="win" d={block(380, 198, 198, 104)} /><path class="bar" d="M384,202h190v20h-190z" /><path class="lights" d="M392,209h6v6h-6zM404,209h6v6h-6z" /><path class="press" d={block(429, 238, 100, 46)} /><text class="px on-ink" x="479" y="269" text-anchor="middle" data-dom>0</text></g>
+    </svg>
+  </div>
+  <div class="lanes-run"><button type="button" class="button" data-click>setN(n + 1)</button><p data-say aria-live="polite">A tela mostra 0, e a árvore da esquerda é a atual. Do outro lado só existe a raiz, que sobrou da montagem.</p></div>
+</ark-trees>
+<style is:global>
+  .trees .grain { fill: #04070f; }
+  .trees .body, .trees .grainy { opacity: 0; }
+  .trees .ghost { fill: none; stroke: var(--line-2); stroke-width: 3; }
+  .trees .link { stroke: var(--line-2); stroke-width: 3; }
+  .trees .fiber .px { fill: #7185b8; }
+  .trees .small { font-size: 14px; fill: #7185b8; }
+  .trees .is-current .body { opacity: 1; fill: var(--ivory); }
+  .trees .is-current .ghost, .trees .is-work .ghost, .trees .is-old .ghost { stroke: none; }
+  .trees .is-current :is(.px, .small) { fill: var(--ink); }
+  .trees .is-current .link { stroke: var(--ivory); }
+  .trees .is-work .body { opacity: 1; fill: var(--blue); }
+  .trees .is-work :is(.px, .small) { fill: #fff; }
+  .trees .is-work .link { stroke: var(--blue); }
+  .trees .is-old .body { opacity: 1; fill: #14265a; }
+  .trees .is-old .grainy { opacity: .55; fill: url(#tree-dust); }
+  .trees .is-old :is(.px, .small) { fill: #b9c8ee; paint-order: stroke; stroke: #14265a; stroke-width: 5px; }
+  .trees .arm path { fill: none; stroke: var(--line-2); stroke-width: 4; stroke-dasharray: 4 4; }
+  .trees .arm .tip { display: none; }
+  .trees .arm.on path { stroke: var(--accent); stroke-dasharray: none; }
+  .trees .arm.on .tip { display: block; fill: var(--accent); stroke: none; }
+  .trees .pivot { fill: var(--accent); }
+  .trees .on-ink { fill: var(--ink); }
+  .trees .pair-line { fill: none; stroke: #35539f; stroke-width: 2; stroke-dasharray: 2 6; }
+  .trees .tag { paint-order: stroke; stroke: var(--bg); stroke-width: 10px; }
+  .trees .win { fill: #0e1936; }
+  .trees .bar { fill: #1b2f66; }
+  .trees .lights { fill: var(--accent); }
+  .trees .press { fill: var(--ivory); }
+  .trees .screen { cursor: pointer; }
+  .trees .screen:hover .press { fill: #fff; }
+  .trees .flash .win { fill: var(--blue); }
+</style>
+<script>
+  customElements.define('ark-trees', class extends HTMLElement {
+    n = 0;
+    cur = 'L';
+    busy = false;
+    seen = false;
+    connectedCallback() {
+      this.mark('L', 'is-current', 0);
+      this.paint('R', 0, 'is-old');
+      this.arm();
+      this.addEventListener('click', (e) => { if ((e.target as Element).closest('[data-click]')) this.render(); });
+    }
+    fiber(s: string, i: number) { return this.querySelector<SVGGElement>(`[data-fiber="${s}${i}"]`)!; }
+    paint(s: string, i: number, cls: string, n?: number) {
+      const g = this.fiber(s, i);
+      g.classList.remove('is-current', 'is-work', 'is-old'); g.classList.add(cls);
+      if (n !== undefined) g.querySelector('[data-val]')!.textContent = ['', `n = ${n}`, `"${n}"`][i];
+    }
+    mark(s: string, cls: string, n?: number) { for (let i = 0; i < 3; i++) this.paint(s, i, cls, n); }
+    arm() { this.querySelectorAll<SVGGElement>('[data-arm]').forEach((a) => a.classList.toggle('on', a.dataset.arm === this.cur)); }
+    say(t: string) { this.querySelector('[data-say]')!.textContent = t; }
+    async render() {
+      if (this.busy) return;
+      this.busy = true;
+      const wait = (ms: number) => new Promise((r) => setTimeout(r, ms)), other = this.cur === 'L' ? 'R' : 'L', n = this.n + 1;
+      this.say(this.seen ? 'Render: os fibers que saíram da tela são reaproveitados como rascunho. O DOM não muda.' : 'Render: a raiz é reaproveitada, e App e button nascem do outro lado. O DOM não muda.');
+      for (let i = 0; i < 3; i++) { this.paint(other, i, 'is-work', n); await wait(650); }
+      const screen = this.querySelector('.screen')!;
+      this.say('Commit: o DOM recebe o texto novo.');
+      this.querySelector('[data-dom]')!.textContent = String(n); screen.classList.add('flash');
+      await wait(900);
+      screen.classList.remove('flash');
+      const last = this.cur;
+      this.cur = other; this.n = n; this.seen = true;
+      this.arm(); this.mark(other, 'is-current'); this.mark(last, 'is-old');
+      this.say(`root.current mudou de lado, e a árvore nova é a atual. A antiga, com n = ${n - 1}, fica guardada para o próximo render.`);
+      this.busy = false;
+    }
+  });
+</script>

@@ -1,0 +1,94 @@
+---
+title: "Duas árvores"
+part: 1
+order: 3
+description: "O React nunca mexe na árvore que está na tela. Ele rascunha em outra e troca as duas no fim."
+quiz:
+  question: "Um render foi abandonado na metade. O que o usuário vê?"
+  options:
+    - text: "A tela pela metade, até o próximo render corrigir."
+      correct: false
+      why: "O render só mexe na árvore de rascunho. O DOM não é tocado até ela ficar pronta."
+    - text: "A tela anterior, intacta."
+      correct: true
+      why: "`root.current` continua apontando para a árvore antiga, e o rascunho simplesmente não é usado."
+    - text: "Uma tela em branco."
+      correct: false
+      why: "Nada foi removido. Remoções também só acontecem no commit."
+---
+
+## Rascunho e versão final
+
+Se renderizar pode ser interrompido, surge uma dúvida: o que acontece com uma árvore que foi atualizada pela metade?
+
+Em vez de lidar com isso, o React evita a situação. Ele mantém duas árvores. A que descreve o que está na tela se chama **current**. A outra, em que ele trabalha, é a **workInProgress**. Todo fiber pode ter um par do outro lado, ligado pelo campo `alternate`.
+
+<Diagram id="r-arvores">
+Cada fiber aponta para o seu par. A raiz tem um ponteiro só, `current`, e trocá-lo de lado é o que publica a árvore nova.
+</Diagram>
+
+Quem já programou jogos reconhece a ideia de double buffering: desenhar o quadro seguinte fora da tela e exibi-lo de uma vez.
+
+## O par é reaproveitado
+
+```ts react="react-reconciler/src/ReactFiber.js:323,324,325,331,0,335,336,0,350,351,352,353,0,359" {2,3,8,9,11}
+export function createWorkInProgress(current: Fiber, pendingProps: any): Fiber {
+  let workInProgress = current.alternate;
+  if (workInProgress === null) {
+    workInProgress = createFiber(
+      // ...
+      current.mode,
+    );
+    // ...
+    workInProgress.alternate = current;
+    current.alternate = workInProgress;
+  } else {
+    workInProgress.pendingProps = pendingProps;
+    // ...
+    workInProgress.flags = NoFlags;
+```
+
+Na primeira atualização o par ainda não existe, e o React cria um fiber e liga os dois. Dali em diante `createWorkInProgress` só limpa o que já tinha. O fiber que estava na tela há dois renders vira o rascunho deste aqui, e assim a lista de objetos novos a cada atualização fica curta.
+
+O resto da função copia o que deve continuar igual:
+
+```ts react="react-reconciler/src/ReactFiber.js:387,388,389,390" {1,3}
+workInProgress.child = current.child;
+workInProgress.memoizedProps = current.memoizedProps;
+workInProgress.memoizedState = current.memoizedState;
+workInProgress.updateQueue = current.updateQueue;
+```
+
+Note a primeira linha. O rascunho começa apontando para os filhos **da árvore atual**. Se o React concluir que nada mudou dali para baixo, ele deixa o ponteiro onde está, e a subárvore inteira é aproveitada sem visita. É o assunto da lição sobre [pular trabalho](/react/pular-trabalho/).
+
+<Sources>
+<Src p="react-reconciler/src/ReactFiber.js#L323-L437">createWorkInProgress</Src>
+<Src p="react-reconciler/src/ReactFiber.js#L326-L330">O comentário sobre double buffering</Src>
+</Sources>
+
+## A troca
+
+Todo render começa do mesmo lugar, um rascunho da raiz:
+
+```ts react="react-reconciler/src/ReactFiberWorkLoop.js:2255,2256,2257,2258" {2,3}
+workInProgressRoot = root;
+const rootWorkInProgress = createWorkInProgress(root.current, null);
+workInProgress = rootWorkInProgress;
+workInProgressRootRenderLanes = lanes;
+```
+
+E termina com uma atribuição, já no commit, depois que o DOM foi alterado:
+
+```ts react="react-reconciler/src/ReactFiberWorkLoop.js:4051"
+root.current = finishedWork;
+```
+
+Essa linha promove o rascunho. A árvore antiga continua na memória e será o rascunho da próxima vez.
+
+Daí saem duas regras que você já conhece da documentação. O corpo do componente precisa ser puro, porque o React pode rodá-lo e descartar o resultado sem avisar. E ler o DOM durante o render não faz sentido, já que ele ainda mostra a árvore de antes.
+
+<Sources>
+<Src p="react-reconciler/src/ReactFiberWorkLoop.js#L2023-L2293">prepareFreshStack</Src>
+<Src p="react-reconciler/src/ReactFiberWorkLoop.js#L4009-L4053">flushMutationEffects, onde está a troca</Src>
+<Src p="react-reconciler/src/ReactFiberRoot.js#L157-L236">createFiberRoot: a primeira current</Src>
+</Sources>
