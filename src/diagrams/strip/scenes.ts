@@ -5,5 +5,6 @@ import { ANDROID_STRIPS } from '~/android/strips';
 import { POSTGRES_STRIPS } from '~/postgres/strips';
 import { PIX_STRIPS } from '~/pix/strips';
 import { MONGODB_STRIPS } from '~/mongodb/strips';
+import { LINUX_STRIPS } from '~/linux/strips';
 
-export const STRIPS = { ...TURBOSHAFT_STRIPS, ...JVM_STRIPS, ...RUST_STRIPS, ...ANDROID_STRIPS, ...POSTGRES_STRIPS, ...PIX_STRIPS, ...MONGODB_STRIPS };
+export const STRIPS = { ...TURBOSHAFT_STRIPS, ...JVM_STRIPS, ...RUST_STRIPS, ...ANDROID_STRIPS, ...POSTGRES_STRIPS, ...PIX_STRIPS, ...MONGODB_STRIPS, ...LINUX_STRIPS };
