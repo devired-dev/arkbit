@@ -1,0 +1,99 @@
+---
+title: "O oplog"
+part: 7
+order: 19
+description: "Os servidores de uma réplica copiam as mudanças a partir de uma coleção especial. Esta lição mostra o que é gravado nela e como os secundários aplicam tudo na ordem correta."
+quiz:
+  question: "Um `updateMany` altera 50 mil documentos. Quantas entradas ele produz no oplog, em geral?"
+  options:
+    - text: "Uma, com o filtro e a alteração."
+      correct: false
+      why: "Um secundário que aplicasse o filtro mais tarde poderia encontrar documentos diferentes."
+    - text: "Uma para cada documento alterado."
+      correct: true
+      why: "Cada entrada identifica o documento pelo `_id` e traz o valor final. O resultado não depende do momento em que ela é aplicada."
+    - text: "Nenhuma, porque os secundários executam o mesmo comando."
+      correct: false
+      why: "Os secundários nunca recebem o comando original. Eles só leem o oplog."
+---
+
+## Um primário e os secundários
+
+Um **replica set**, ou réplica, é um conjunto de servidores com os mesmos dados. Um deles é o **primário** e recebe todas as escritas. Os outros são os **secundários**, que copiam o que o primário fez. Se o primário parar, um secundário assume o lugar.
+
+A cópia é feita por meio do **oplog**, a coleção `oplog.rs` do banco `local`. Toda mudança em um documento é descrita nela, e a descrição é gravada na mesma transação da mudança. Não é possível uma existir sem a outra.
+
+## Uma entrada
+
+Este comando subtrai 10 do saldo da Ana:
+
+```js
+db.conta.updateOne({ _id: 1 }, { $inc: { saldo: -10 } })
+```
+
+A entrada correspondente, sem os campos de controle, é esta:
+
+```js
+{
+  op: 'u',
+  ns: 'loja.conta',
+  o: { $v: 2, diff: { u: { saldo: 90 } } },
+  o2: { _id: 1 },
+  ts: Timestamp({ t: 1797752223, i: 4 }),
+  t: 1,
+  wall: ISODate('2026-12-20T07:37:03.870Z')
+}
+```
+
+<Terms>
+<Term name="op">O tipo da mudança: `i` para inserção, `u` para atualização, `d` para remoção e `c` para comandos, como a criação de uma coleção.</Term>
+<Term name="o">O que mudou. Em uma atualização, só a diferença.</Term>
+<Term name="o2">O `_id` do documento alterado.</Term>
+<Term name="ts e t">O instante da mudança e o mandato do primário. Juntos, formam o **optime**, que define a posição da entrada.</Term>
+</Terms>
+
+O `$inc` desapareceu. No lugar dele está o resultado, 90. Aplicar essa entrada duas vezes deixa o saldo em 90, enquanto executar o `$inc` duas vezes daria 80. Essa propriedade, chamada de **idempotência**, permite repetir um trecho do oplog sem medo depois de uma falha.
+
+Pelo mesmo motivo, um `updateMany` é registrado como uma entrada por documento. O filtro poderia encontrar documentos diferentes em outro momento.
+
+Um `insertMany` é mais econômico. As inserções são reunidas em grupos de até 500, e cada grupo ocupa uma única entrada, do tipo `applyOps`, com os documentos dentro. As transações usam esse mesmo tipo.
+
+## A cópia
+
+<Diagram id="mg-oplog">
+O secundário busca as entradas novas e as distribui entre várias threads.
+</Diagram>
+
+É o secundário que pede os dados. Ele mantém um cursor aberto sobre o oplog de outro servidor e recebe as entradas conforme aparecem. As entradas recebidas são primeiro gravadas no próprio oplog e depois aplicadas às coleções.
+
+O primário executa muitas escritas ao mesmo tempo. Se o secundário as aplicasse uma a uma, ficaria para trás. Ele reúne as entradas em lotes e as divide entre 16 threads. Para não inverter a ordem de duas mudanças no mesmo documento, a thread é escolhida a partir do `_id`:
+
+```cpp mongo="mongo/db/repl/oplog_applier_utils.cpp:134,135,136,137,138,139" {2,6}
+BSONElement id = [&]() {
+    return op->getIdElement();
+}();
+BSONElementComparator elementHasher(BSONElementComparator::FieldNamesMode::kIgnore,
+                                    collProperties.collator);
+idHash.emplace(elementHasher.hash(id));
+```
+
+```cpp mongo="mongo/db/repl/oplog_applier_utils.cpp:166,167" {2}
+auto hash = OplogApplierUtils::getOplogEntryHash(opCtx, op, collPropertiesCache);
+return (forceWriterId ? *forceWriterId : hash) % numWriters;
+```
+
+Todas as mudanças de um documento caem na mesma thread, na ordem original. As de documentos diferentes podem ser aplicadas em qualquer ordem. Enquanto isso, as leituras no secundário usam o estado do lote anterior, e assim nunca enxergam um lote pela metade.
+
+## Um tamanho limitado
+
+O oplog é uma coleção de tamanho fixo. Quando ele enche, as entradas mais antigas são apagadas. O padrão é 5% do espaço livre no disco, entre 990 MB e 50 GB. No servidor desta trilha, ele tem 5,8 GB.
+
+O período coberto pelo oplog é o tempo máximo que um secundário pode ficar desligado. Se ele voltar e a entrada de que precisa já tiver sido apagada, não há como continuar, e todos os dados precisam ser copiados de novo. O método `rs.printReplicationInfo()` mostra esse período em horas.
+
+Um trabalho em massa, como atualizar todos os documentos de uma coleção, pode encher o oplog rapidamente. É melhor dividi-lo em partes e observar o atraso dos secundários com `rs.printSecondaryReplicationInfo()`.
+
+<Sources>
+<Src p="mongo/db/repl/oplog.cpp#L479-L523">A gravação das entradas</Src>
+<Src p="mongo/db/repl/oplog_applier_utils.cpp#L161-L168">A escolha da thread</Src>
+<Src p="mongo/db/repl/README.md">A documentação interna sobre a replicação</Src>
+</Sources>

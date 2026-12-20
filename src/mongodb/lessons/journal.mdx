@@ -1,0 +1,90 @@
+---
+title: "O journal"
+part: 4
+order: 10
+description: "Uma escrita é confirmada antes de chegar ao arquivo da coleção. Esta lição mostra o registro que garante que ela não se perca se o servidor for desligado."
+quiz:
+  question: "Uma escrita foi confirmada com `j: true`, e o servidor perdeu a energia um segundo depois. O que é verdade?"
+  options:
+    - text: "A escrita se perdeu, porque o checkpoint só roda a cada 60 segundos."
+      correct: false
+      why: "O arquivo da coleção de fato ainda não tem a mudança, mas ela está no journal."
+    - text: "A escrita será refeita a partir do journal quando o servidor voltar."
+      correct: true
+      why: "Com `j: true`, a resposta só é enviada depois que o journal está gravado no disco."
+    - text: "O arquivo da coleção ficou corrompido."
+      correct: false
+      why: "O WiredTiger não escreve por cima dos dados existentes. O arquivo continua no estado do último checkpoint."
+---
+
+## A escrita em dois lugares
+
+Gravar no disco cada página alterada no momento da alteração seria lento. São muitas páginas, espalhadas por vários arquivos. O WiredTiger mantém as mudanças na memória e grava as páginas de tempos em tempos.
+
+Para não perder o que aconteceu nesse intervalo, as mudanças também são escritas em um arquivo separado, em sequência. Esse arquivo é o **journal**, e fica no diretório `journal`. Escrever no final de um arquivo só é muito mais rápido do que atualizar páginas em vários.
+
+<Diagram id="mg-duravel">
+O caminho de uma escrita em uma réplica. A coleção chega ao disco no próximo checkpoint, e o journal, antes da resposta.
+</Diagram>
+
+## O que é registrado
+
+Em um servidor que faz parte de uma réplica, há uma particularidade. O journal não recebe as mudanças das coleções. A configuração das tabelas mostra isso:
+
+```text
+local.oplog.rs    log=(enabled=true)
+loja.conta        log=(enabled=false)
+```
+
+O **oplog** é uma coleção especial que contém a descrição de cada mudança, usada para alimentar as réplicas. Ele é suficiente para refazer todas as outras coleções, e registrar as duas coisas seria trabalho em dobro. Proteger só o oplog basta.
+
+## O momento da gravação
+
+Escrever em um arquivo não garante que os dados estão no disco, porque o sistema operacional os mantém na memória por algum tempo. É preciso pedir que ele termine, com uma operação demorada chamada `fsync`.
+
+Uma thread faz esse pedido a cada 100 milissegundos, e também sempre que alguma operação precisa de garantia. Se várias operações pedirem ao mesmo tempo, uma só gravação atende a todas:
+
+```cpp mongo="mongo/db/storage/wiredtiger/wiredtiger_kv_engine.cpp:2972,0,2975,2976,2977,0,2988,2989,2990,0,3000" {1,5,11}
+uint32_t start = _lastSyncTime.load();
+// ...
+stdx::unique_lock<stdx::mutex> lk(_lastSyncMutex);
+uint32_t current = _lastSyncTime.loadRelaxed();  // synchronized with writes through mutex
+if (current != start) {
+    // ...
+    return;
+}
+_lastSyncTime.store(current + 1);
+// ...
+invariantWTOK(_waitUntilDurableSession->log_flush("sync=on"), *_waitUntilDurableSession);
+```
+
+O número lido no início é comparado de novo depois da espera. Se ele mudou, alguém já gravou o que faltava, e a função termina.
+
+## As opções da aplicação
+
+O **write concern** é o parâmetro que define o que o servidor deve esperar antes de confirmar uma escrita:
+
+<Terms>
+<Term name="w: 1">Responde quando a mudança está na memória do primário. Uma queda pode apagar as escritas dos últimos 100 milissegundos, aproximadamente.</Term>
+<Term name="w: 1, j: true">Responde depois que o journal do primário está no disco.</Term>
+<Term name="w: &quot;majority&quot;">Responde depois que o journal está no disco da maioria dos servidores. É o padrão.</Term>
+</Terms>
+
+Estas são as medianas de 300 inserções em uma réplica de três servidores, todos na mesma máquina:
+
+```text
+w: 1                 0,58 ms
+w: 3                 0,86 ms
+w: 1, j: true        7,39 ms
+w: "majority"        8,33 ms
+```
+
+A segunda linha chama a atenção. Esperar por três servidores foi muito mais rápido do que esperar por um disco, porque `w: 3` exige que a mudança chegue aos três, mas não que seja gravada no journal deles. Em servidores distantes, o tempo da rede passaria a pesar mais.
+
+O custo é o de cada operação isolada. Com muitos clientes, várias escritas dividem a mesma gravação, e o total por segundo sofre menos.
+
+<Sources>
+<Src p="mongo/db/storage/wiredtiger/wiredtiger_kv_engine.cpp#L2882-L2893">A gravação do journal</Src>
+<Src p="mongo/db/repl/oplog.cpp#L479-L523">A escrita no oplog</Src>
+<Src p="mongo/db/storage/control/journal_flusher.cpp">A thread que grava periodicamente</Src>
+</Sources>

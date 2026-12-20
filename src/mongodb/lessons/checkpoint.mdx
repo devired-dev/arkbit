@@ -1,0 +1,83 @@
+---
+title: "Checkpoint e recuperação"
+part: 4
+order: 11
+description: "De tempos em tempos, o servidor grava um estado completo e consistente de todas as coleções. Esta lição mostra como ele é feito e o que acontece na volta depois de uma queda."
+quiz:
+  question: "Por que um checkpoint de uma réplica não inclui as escritas mais recentes?"
+  options:
+    - text: "Porque elas ainda podem ser desfeitas, se a maioria dos servidores não as tiver."
+      correct: true
+      why: "O checkpoint usa um instante que a maioria já confirmou. Assim, o que está no arquivo nunca precisa ser desfeito."
+    - text: "Porque gravar tudo demoraria mais do que 60 segundos."
+      correct: false
+      why: "O motivo não é a duração. As escritas recentes ficam de fora mesmo quando são poucas."
+    - text: "Porque elas estão no journal e não precisam ir para a coleção."
+      correct: false
+      why: "Elas irão para a coleção em um checkpoint seguinte. O journal não guarda os dados para sempre."
+---
+
+## Um estado completo
+
+Um **checkpoint** é uma versão dos arquivos em que todas as coleções e índices correspondem ao mesmo instante. Uma thread cria um novo 60 segundos depois que o anterior termina:
+
+```cpp mongo="mongo/db/storage/checkpointer.cpp:105,106,107,108,0,136,137" {3,7}
+    _sleepCV.wait_for(lock,
+                      stdx::chrono::seconds(
+                          static_cast<std::int64_t>(storageGlobalParams.syncdelay.load())),
+                      [&] { return _shuttingDown || _triggerCheckpoint; });
+                      // ...
+const Date_t startTime = Date_t::now();
+opCtx->getServiceContext()->getStorageEngine()->checkpoint();
+```
+
+O WiredTiger percorre as páginas alteradas, faz a reconciliação de cada uma e grava o resultado em espaços livres dos arquivos. No final, atualiza a raiz de cada árvore. Até esse último passo, o checkpoint anterior continua intacto. Se a energia acabar no meio, ele ainda vale.
+
+As operações continuam normalmente durante o processo. Um disco lento, porém, sente a concentração de gravações, e um pico de demora a cada minuto costuma ter essa origem.
+
+## Qual instante
+
+O checkpoint não grava o que há de mais novo. Ele usa o **timestamp estável**, que em uma réplica é um instante já confirmado pela maioria dos servidores:
+
+```cpp mongo="mongo/db/storage/wiredtiger/wiredtiger_kv_engine.cpp:2139,2140,2141,0,2143,2144" {2}
+if (useTimestamp) {
+    wtRet = session.checkpoint("use_timestamp=true");
+} else {
+    // ...
+    wtRet = session.checkpoint("use_timestamp=false");
+}
+```
+
+Se uma escrita recente for desfeita depois, como pode acontecer em uma [troca de primário](/mongodb/rollback/), o arquivo no disco não precisa ser corrigido. Ele nunca chegou a contê-la.
+
+## Depois de uma queda
+
+Para ver a recuperação, inserimos mil documentos com `j: true` e matamos o processo com `SIGKILL`, que não dá chance de salvar nada. Ao voltar, o servidor registrou estas mensagens, aqui encurtadas:
+
+```text
+Detected unclean shutdown - Lock file is not empty
+Recovering data from the last clean checkpoint.
+WiredTiger recoveryTimestamp          t: 1797752222
+Recovering from stable timestamp      topOfOplog  t: 1797752239
+Replaying stored operations from startPoint to endPoint
+```
+
+<Diagram id="mg-recuperacao">
+A recuperação do teste. As coleções voltam ao checkpoint, e o oplog guardado no journal completa o que falta.
+</Diagram>
+
+São duas fases. Na primeira, o WiredTiger abre os arquivos no último checkpoint e usa o journal para completar o oplog. Na segunda, o MongoDB lê o oplog a partir daquele instante e executa de novo cada operação. Neste caso, foram 17 segundos de mudanças. Os mil documentos estavam lá.
+
+Se uma operação já estiver refletida nos dados, executá-la outra vez não muda nada. É por isso que o oplog guarda `saldo: 90`, e não a instrução de subtrair 10.
+
+## O tempo de volta
+
+A recuperação demora mais quanto mais distante estiver o checkpoint. Com o intervalo normal, há em torno de um minuto de mudanças para refazer.
+
+Em uma réplica que perdeu contato com a maioria, o timestamp estável para de avançar, e os checkpoints passam a gravar sempre o mesmo instante. O cache acumula versões que não podem ser descartadas, e uma queda nesse estado exige refazer todo o período. É uma razão para tratar com urgência um servidor fora do ar, mesmo que o conjunto continue atendendo.
+
+<Sources>
+<Src p="mongo/db/storage/checkpointer.cpp#L86-L150">A thread que cria os checkpoints</Src>
+<Src p="third_party/wiredtiger/src/checkpoint/README.md">A documentação interna do WiredTiger</Src>
+<Src p="mongo/db/repl/replication_recovery.cpp">A leitura do oplog na volta</Src>
+</Sources>

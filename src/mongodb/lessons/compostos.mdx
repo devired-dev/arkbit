@@ -1,0 +1,94 @@
+---
+title: "A ordem dos campos no índice"
+part: 5
+order: 13
+description: "Um índice sobre três campos pode ser criado em seis ordens diferentes, e o desempenho muda muito entre elas. Esta lição compara todas para a mesma consulta."
+quiz:
+  question: "Qual índice atende melhor `find({ loja: 7, total: { $gt: 100 } }).sort({ data: -1 }).limit(20)`?"
+  options:
+    - text: "`{ total: 1, loja: 1, data: -1 }`"
+      correct: false
+      why: "A faixa de `total` vem primeiro e espalha os pedidos da loja 7 por todo o intervalo. Ainda seria preciso ordenar."
+    - text: "`{ loja: 1, total: 1, data: -1 }`"
+      correct: false
+      why: "O índice acharia os documentos, mas na ordem do total. Todos teriam de ser lidos e ordenados antes de escolher os 20."
+    - text: "`{ loja: 1, data: -1, total: 1 }`"
+      correct: true
+      why: "Os pedidos da loja 7 ficam juntos e na ordem pedida. A leitura para assim que encontra 20 com o total acima de 100."
+---
+
+## Uma lista ordenada
+
+Um índice composto é uma lista ordenada pelo primeiro campo. Os empates são ordenados pelo segundo, e assim por diante, como em uma lista telefônica organizada por sobrenome e depois por nome. Quem sabe só o nome precisa ler a lista inteira.
+
+Por isso, um índice sobre `{ situacao, criado_em, valor }` também serve para buscas só por `situacao`, ou por `situacao` e `criado_em`. Ele não ajuda quem procura só por `valor`.
+
+## Seis índices, uma consulta
+
+A consulta desta lição pede os pedidos abertos acima de 50.000, dos mais antigos para os mais novos:
+
+```js
+db.pedido.find({ situacao: 'aberto', valor: { $gt: 50000 } }).sort({ criado_em: 1 })
+```
+
+Cada campo tem um papel. `situacao` é comparado com um valor exato, `criado_em` define a ordem e `valor` é limitado a uma faixa. No laboratório, cada quadrado é uma chave de um índice com 120 pedidos, na ordem em que ela está gravada. Experimente as seis ordens:
+
+<EsrLab />
+
+Na coleção `pedido`, com 200 mil documentos, a mesma consulta produziu estes números:
+
+```text
+ordem dos campos                chaves    documentos   ordena   tempo
+situacao, criado_em, valor         969           467   não       2 ms
+situacao, valor, criado_em         467           467   sim       2 ms
+valor, situacao, criado_em      43.633           467   sim      51 ms
+valor, criado_em, situacao     100.037           467   sim     110 ms
+criado_em, situacao, valor     200.000       200.000   não     175 ms
+criado_em, valor, situacao     200.000       200.000   não     164 ms
+```
+
+## A regra
+
+A ordem que costuma funcionar é: primeiro os campos comparados com um valor exato, depois os da ordenação e por último os de faixa. Em inglês ela é lembrada pela sigla **ESR**, de *equality, sort, range*.
+
+Os campos de igualdade vêm primeiro porque reúnem em um trecho contínuo tudo o que interessa. O campo da ordenação vem em seguida porque, com a igualdade fixada, as chaves já estão na ordem dele. Um campo de faixa antes disso quebraria essa ordem.
+
+Os dois primeiros índices da tabela parecem equivalentes, e o segundo até lê menos chaves. A diferença aparece com um limite. Para devolver apenas os 10 primeiros:
+
+```text
+                                chaves    documentos
+situacao, criado_em, valor          17            10
+situacao, valor, criado_em         467            10
+```
+
+O primeiro para na décima resposta. O segundo precisa ler as 467 chaves e ordená-las para saber quais são as 10 mais antigas. Com milhões de pedidos, é a diferença entre uma resposta imediata e uma espera.
+
+## A ordenação em memória
+
+Quando nenhum índice fornece a ordem, o plano tem um estágio `SORT`. Ele só devolve o primeiro resultado depois de receber o último do estágio anterior:
+
+```cpp mongo="mongo/db/exec/classic/sort.cpp:64,65,66,0,68,0,71,72,73,0,76,77" {3,7,12}
+if (!_populated) {
+    WorkingSetID id = WorkingSet::INVALID_ID;
+    const StageState code = child()->work(&id);
+    // ...
+    if (code == PlanStage::ADVANCED) {
+        // ...
+        spool(id);
+        return PlanStage::NEED_TIME;
+    } else if (code == PlanStage::IS_EOF) {
+        // ...
+        _populated = true;
+        loadingDone();
+```
+
+Cada ordenação pode usar até 100 MB de memória. Acima disso, ela passa a usar arquivos temporários no disco. Com um limite, o estágio guarda só os melhores resultados encontrados até o momento.
+
+## Menos índices
+
+Cada índice é atualizado em toda inserção e remoção, e nas atualizações que mudam um dos seus campos. Ele também ocupa espaço no cache. Antes de criar um, vale verificar se um existente pode ser estendido. Um índice sobre `{ situacao: 1 }` é desnecessário quando já existe `{ situacao: 1, criado_em: 1, valor: 1 }`.
+
+<Sources>
+<Src p="mongo/db/exec/classic/index_scan.cpp">A leitura de um índice e os saltos entre faixas</Src>
+<Src p="mongo/db/exec/classic/sort.cpp#L59-L87">A ordenação em memória</Src>
+</Sources>

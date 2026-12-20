@@ -1,0 +1,86 @@
+---
+title: "O caminho de uma consulta no cluster"
+part: 8
+order: 25
+description: "O mongos decide a quais shards cada consulta precisa ser enviada. Esta lição mostra essa decisão e o que acontece quando o mapa que ele usa está desatualizado."
+quiz:
+  question: "A chave é `{ cliente: 1, _id: 1 }`. Qual consulta é enviada a todos os shards?"
+  options:
+    - text: "`find({ cliente: 77 })`"
+      correct: false
+      why: "O primeiro campo da chave está presente. Isso basta para determinar as faixas."
+    - text: "`find({ _id: 4821 })`"
+      correct: true
+      why: "O `_id` é o segundo campo da chave. Sem o cliente, o documento pode estar em qualquer faixa."
+    - text: "`find({ cliente: 77, valor: { $gt: 100 } })`"
+      correct: false
+      why: "A condição sobre o valor é aplicada dentro do shard. O cliente já determina para onde ir."
+---
+
+## Escolher os shards
+
+O `mongos` não guarda documentos. Ele mantém na memória uma cópia do mapa de faixas e compara o filtro com a chave. Se o filtro tiver um valor exato para toda a chave, há uma única faixa possível:
+
+```cpp mongo="mongo/s/query/shard_key_pattern_query_util.cpp:535,536,537,0,541,542,543" {2,5,7}
+// Fast path for targeting equalities on the shard key.
+auto shardKeyToFind = extractShardKeyFromQuery(cm.getShardKeyPattern(), query);
+if (!shardKeyToFind.isEmpty()) {
+        // ...
+        auto chunk = cm.findIntersectingChunk(
+            shardKeyToFind, commandCollation, bypassIsFieldHashedCheck);
+        shardIds->insert(chunk.getShardId());
+```
+
+Nos outros casos, ele calcula os intervalos da chave que o filtro permite, da mesma forma que o planejador faz com um índice, e reúne os shards que têm alguma faixa nesses intervalos. Sem nenhuma condição sobre o primeiro campo da chave, o intervalo é tudo.
+
+## Três consultas
+
+O `explain` em um cluster mostra quais shards participaram. A coleção está dividida por `{ cliente: 1, _id: 1 }`, como na lição anterior:
+
+```text
+find({ cliente: 77 })                          SINGLE_SHARD
+  s1    3 documentos
+
+find({ cliente: { $gt: 4900, $lt: 5100 } })    SHARD_MERGE
+  s1    297 documentos
+  s2    300 documentos
+
+find({ valor: 77 })                            SHARD_MERGE
+  s1    15 documentos
+  s2    6 documentos
+  s3    9 documentos
+```
+
+A primeira é chamada de consulta **direcionada**. A última, de consulta **espalhada**. Nela, todos os shards trabalham para cada pedido, e o tempo de resposta é o do mais lento. Acrescentar shards não melhora esse tipo de consulta e pode até piorá-la.
+
+Quando há ordenação, cada shard devolve os seus resultados já ordenados, e o `mongos` só os intercala. Em uma agregação, o pipeline é dividido. Os shards fazem os filtros e somas parciais, e um servidor combina as partes.
+
+## Escritas e unicidade
+
+Uma inserção sempre vai para um shard, porque o documento contém a chave. Um `updateMany` ou `deleteMany` sem a chave no filtro é enviado a todos.
+
+Cada shard mantém os próprios índices e não consulta os outros. Por isso, um índice único só é possível quando a chave de sharding faz parte dele, o que garante que valores iguais estejam no mesmo shard. O servidor recusa os demais:
+
+```text
+cannot create index with 'unique' or 'prepareUnique' option
+over { valor: 1 } with shard key pattern { cliente: 1, _id: 1 }
+```
+
+O caso do `_id` merece atenção. Se ele não for a chave, cada shard garante a unicidade só entre os seus documentos. Com ObjectIds isso não causa problema, mas uma aplicação que escolhe os próprios `_id` pode criar dois iguais.
+
+## Um mapa antigo
+
+O mapa muda quando uma faixa é movida, e os `mongos` não são avisados. Cada pedido enviado a um shard leva a versão do mapa que foi usada. Se o shard souber de uma versão mais nova, ele recusa o pedido com o erro `StaleConfig`. O `mongos` busca as mudanças nos config servers e tenta de novo, sem que a aplicação perceba.
+
+Com isso, o mapa é atualizado só quando faz falta, e um `mongos` desatualizado nunca lê do lugar errado.
+
+## Transações entre shards
+
+Uma [transação](/mongodb/transacoes/) pode alterar documentos de vários shards. A confirmação passa a ter duas fases. Na primeira, cada shard grava que está pronto para confirmar. Na segunda, depois que todos responderam, um deles coordena a confirmação.
+
+São várias idas e voltas na rede, cada uma esperando a maioria de um shard. Documentos que costumam mudar juntos devem, sempre que possível, ter a mesma chave e ficar no mesmo shard.
+
+<Sources>
+<Src p="mongo/s/query/shard_key_pattern_query_util.cpp#L526-L631">A escolha dos shards</Src>
+<Src p="mongo/db/global_catalog/chunk_manager.cpp#L725-L749">A faixa de um valor</Src>
+</Sources>

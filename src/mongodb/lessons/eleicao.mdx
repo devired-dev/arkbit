@@ -1,0 +1,92 @@
+---
+title: "A eleição do primário"
+part: 7
+order: 20
+description: "Quando o primário para de responder, os outros servidores escolhem um substituto por votação. Esta lição acompanha uma eleição de verdade, com os horários de cada etapa."
+quiz:
+  question: "Uma réplica tem cinco servidores, e uma falha de rede os separa em um grupo de três e um de dois. O primário está no grupo de dois. O que acontece?"
+  options:
+    - text: "Cada grupo fica com um primário."
+      correct: false
+      why: "O grupo de dois não tem como reunir três votos, e o primário dele deixa o cargo quando percebe que perdeu a maioria."
+    - text: "O grupo de três elege um primário, e o antigo vira secundário."
+      correct: true
+      why: "Três de cinco é maioria. Como só um grupo pode ter a maioria, nunca há dois primários no mesmo mandato."
+    - text: "Os dois grupos param de aceitar escritas."
+      correct: false
+      why: "Só o grupo menor para. O maior continua funcionando depois da eleição."
+---
+
+## Saber que o primário caiu
+
+Os servidores trocam mensagens curtas a cada 2 segundos, chamadas de *heartbeats*. Elas informam o estado de cada um e até que ponto do oplog ele chegou. Quando um secundário passa 10 segundos sem notícia de um primário, ele se candidata.
+
+Cada eleição abre um novo **mandato**, identificado por um número que só cresce. O protocolo é parecido com o Raft, um algoritmo conhecido para esse tipo de decisão. Para vencer, o candidato precisa dos votos de mais da metade dos servidores que votam.
+
+## A votação
+
+Antes da eleição de verdade, o candidato faz uma consulta sem compromisso, para saber se venceria. Isso evita abrir um mandato novo à toa quando o problema está na rede dele.
+
+Quem recebe o pedido verifica várias condições. A mais importante compara os oplogs:
+
+```cpp mongo="mongo/db/repl/topology_coordinator.cpp:3771,3772,3773,3774,3775,3776,3777" {1}
+} else if (args.getLastWrittenOpTime() < getMyLastWrittenOpTime()) {
+    response->setVoteGranted(false);
+    response->setReason(fmt::format(
+        "candidate's data is staler than mine. candidate's last written OpTime: {}, "
+        "my last written OpTime: {}",
+        args.getLastWrittenOpTime().toString(),
+        getMyLastWrittenOpTime().toString()));
+```
+
+Um servidor não vota em quem está mais atrasado do que ele. A condição seguinte garante um único voto por mandato:
+
+```cpp mongo="mongo/db/repl/topology_coordinator.cpp:3778,3779,3780,3781" {1}
+} else if (!args.isADryRun() && _lastVote.getTerm() >= args.getTerm()) {
+    response->setVoteGranted(false);
+    response->setReason(
+        fmt::format("already voted for another candidate ({}) this term ({})",
+```
+
+Juntas, elas produzem uma garantia importante. Uma escrita que chegou à maioria dos servidores está em pelo menos um dos que votaram no vencedor. Como ele só vota em alguém com um oplog igual ou mais novo, o vencedor também tem essa escrita.
+
+## Uma eleição acompanhada
+
+Para observar o processo, isolamos da rede o primário de uma réplica de três servidores. Estas são as mensagens registradas, com os horários reais:
+
+```text
+07:37:56.6   o servidor A é desligado da rede
+
+07:38:05.261 B  Starting an election, since we've seen no PRIMARY
+07:38:05.261 B  Conducting a dry run election          currentTerm: 1
+07:38:05.261 B  Dry election run succeeded             newTerm: 2
+07:38:05.270 B  Election succeeded, assuming primary role
+
+07:38:06.196 A  Stepping down from primary
+07:38:07.198 B  Logging transition to primary to oplog on stepup
+```
+
+<Diagram id="mg-eleicao">
+Os 12 segundos depois da falha. Por um instante, o A e o B se consideram primários ao mesmo tempo.
+</Diagram>
+
+A votação levou 9 milissegundos. Quase todo o tempo foi gasto esperando para ter certeza de que o primário tinha sumido. O B só passou a aceitar escritas na última mensagem, dez segundos e meio depois da falha.
+
+Entre a eleição do B e a desistência do A passou quase um segundo. Nesse intervalo, o A ainda aceitava escritas com `w: 1`, mas nenhuma com `w: "majority"` poderia ser confirmada por ele. O destino dessas escritas é o assunto da lição sobre [rollback](/mongodb/rollback/).
+
+## O que a aplicação percebe
+
+O driver acompanha o estado de todos os servidores e descobre sozinho o novo primário. Durante a eleição, as escritas esperam. O driver também repete uma vez a escrita que falhou por causa da troca. Cada escrita leva um identificador, e o servidor reconhece uma que já foi executada e não a aplica de novo.
+
+É preciso, portanto, que os limites de tempo da aplicação sejam maiores do que os 10 ou 12 segundos de uma eleição. Em uma manutenção planejada, o comando `rs.stepDown()` avisa os secundários, e a troca leva bem menos tempo.
+
+## Quantos servidores
+
+Com três servidores, a perda de um é tolerada. Com quatro, também só um, porque a maioria de quatro é três. O quarto servidor não aumenta a tolerância a falhas, e por isso se recomenda um número ímpar.
+
+É possível incluir um **árbitro**, um servidor que vota e não guarda dados. Ele é barato, mas não ajuda a confirmar escritas. Com um primário, um secundário e um árbitro, a perda do secundário faz toda escrita com `w: "majority"` esperar indefinidamente. Três servidores com dados são uma configuração mais segura.
+
+<Sources>
+<Src p="mongo/db/repl/topology_coordinator.cpp#L3729-L3814">As condições para votar</Src>
+<Src p="mongo/db/repl/vote_requester.cpp">O pedido de votos</Src>
+</Sources>

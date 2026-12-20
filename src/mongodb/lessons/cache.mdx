@@ -1,0 +1,83 @@
+---
+title: "O cache do WiredTiger"
+part: 2
+order: 6
+description: "As páginas em uso ficam em uma área de memória de tamanho fixo. Esta lição explica como o espaço é liberado e por que um cache cheio deixa todas as operações lentas."
+quiz:
+  question: "O cache está com metade do espaço livre, mas as consultas ficaram lentas e o servidor grava sem parar. Qual é uma causa provável?"
+  options:
+    - text: "Mais de 20% do cache tem páginas alteradas que ainda não foram gravadas."
+      correct: true
+      why: "Há um limite próprio para as páginas alteradas. Acima dele, as threads que atendem os clientes também precisam ajudar a gravar."
+    - text: "O cache precisa estar cheio para ter um bom desempenho."
+      correct: false
+      why: "Espaço livre não atrapalha. O problema está nas páginas alteradas, que têm um limite separado."
+    - text: "Há índices demais carregados."
+      correct: false
+      why: "Índices ocupam espaço no cache, mas aqui há espaço sobrando."
+---
+
+## O tamanho
+
+Por padrão, o cache ocupa metade da memória da máquina, descontado 1 GB. No servidor desta trilha, que tem 15 GB, são 7 GB. O valor é definido por `cacheSizeGB`.
+
+As páginas ficam descomprimidas no cache. Uma coleção com 10 GB no disco pode precisar de 30 GB para caber inteira na memória. Os índices ficam mais próximos do tamanho que têm no disco.
+
+O restante da memória não fica sem uso. O sistema operacional guarda nela os arquivos lidos recentemente, ainda comprimidos. As conexões, as ordenações e os agrupamentos também precisam de memória fora do cache.
+
+## Retirar páginas
+
+Quando falta espaço, o WiredTiger retira as páginas usadas há mais tempo. O processo é conhecido como **evicção**. Uma página que está igual à do disco é simplesmente descartada. Uma página alterada precisa antes passar pela reconciliação e ser gravada.
+
+A decisão de começar depende de duas medidas: o total ocupado e a parte alterada.
+
+```c mongo="third_party/wiredtiger/src/evict/evict_lru.c:752,753,754,0,756,757,758,0,760,761" {1,6,9}
+} else if (bytes_inuse > (target * bytes_max) / 100) {
+    LF_SET(WT_EVICT_CACHE_CLEAN);
+}
+// ...
+bytes_dirty = __wt_cache_dirty_leaf_inuse(cache);
+if (__wt_evict_dirty_needed(session, NULL)) {
+    LF_SET(WT_EVICT_CACHE_DIRTY | WT_EVICT_CACHE_DIRTY_HARD);
+    // ...
+} else if (bytes_dirty > (uint64_t)(dirty_target * bytes_max) / 100) {
+    LF_SET(WT_EVICT_CACHE_DIRTY);
+```
+
+Cada medida tem dois limites. O primeiro faz as threads internas trabalharem. O segundo indica que elas não estão dando conta:
+
+<Terms>
+<Term name="80% ocupado">As threads internas começam a retirar páginas.</Term>
+<Term name="95% ocupado">As threads que atendem os clientes também precisam retirar páginas antes de continuar.</Term>
+<Term name="5% alterado">As threads internas começam a gravar páginas alteradas.</Term>
+<Term name="20% alterado">As threads que atendem os clientes passam a ajudar.</Term>
+</Terms>
+
+<Diagram id="mg-cache">
+Quatro situações do cache. Nas duas últimas, as operações dos clientes ficam mais lentas.
+</Diagram>
+
+Depois do segundo limite, uma consulta que só precisava ler um documento pode ter de gravar páginas de outra coleção. O efeito é percebido em todas as operações ao mesmo tempo.
+
+## Quantas operações por vez
+
+O servidor limita quantas operações usam o WiredTiger ao mesmo tempo. Cada uma precisa obter uma permissão, chamada de *ticket*, e há um conjunto para leituras e outro para escritas. O número é ajustado sozinho: o servidor experimenta valores um pouco maiores ou menores e mantém o que produz mais resultado. No servidor destes exemplos, que tem 12 núcleos, havia 12 tickets de cada tipo.
+
+Operações que esperam por um ticket aparecem em `db.serverStatus().queues.execution`. Uma fila constante raramente é resolvida com mais tickets. Ela costuma indicar consultas sem índice ou um disco lento.
+
+## O que observar
+
+```text
+db.serverStatus().wiredTiger.cache
+
+maximum bytes configured: 7504658432
+bytes currently in the cache: 160454314
+tracked dirty bytes in the cache: 3382935
+```
+
+Um cache próximo de 80% é normal em um servidor com muitos dados. O sinal de problema é o campo `pages read into cache` crescer o tempo todo. Ele indica que as páginas usadas com frequência, incluindo as dos índices, não cabem na memória. Nesse caso, remover índices sem uso ou evitar leituras completas de coleções pode resolver sem trocar a máquina.
+
+<Sources>
+<Src p="third_party/wiredtiger/src/evict/evict_lru.c#L666-L843">A decisão de retirar páginas</Src>
+<Src p="third_party/wiredtiger/src/evict/README.md">A documentação interna sobre a evicção</Src>
+</Sources>

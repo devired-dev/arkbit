@@ -1,0 +1,105 @@
+---
+title: "Os arquivos de uma coleção"
+part: 2
+order: 4
+description: "Cada coleção e cada índice ficam em um arquivo próprio. Esta lição mostra o que há no diretório de dados e como um índice leva até o documento."
+quiz:
+  question: "Uma consulta usa o índice de `cliente` e devolve 19 documentos. Quantas buscas em árvore acontecem, no mínimo?"
+  options:
+    - text: "Uma, no índice."
+      correct: false
+      why: "O índice de `cliente` não contém o documento. Ele contém o número que permite achá-lo na coleção."
+    - text: "Vinte: uma no índice e uma na coleção para cada documento."
+      correct: true
+      why: "O índice fornece 19 números, chamados RecordId. Cada um precisa ser procurado na árvore da coleção."
+    - text: "Dezenove, uma para cada documento."
+      correct: false
+      why: "Essas são as buscas na coleção. Antes delas é preciso percorrer o índice."
+---
+
+## O diretório de dados
+
+O `mongod` guarda tudo em um diretório. Nele há um arquivo para cada coleção e um para cada índice:
+
+```text
+WiredTiger.wt                                          a lista das tabelas
+_mdb_catalog.wt                                        as coleções e os índices
+collection-39d9c20b-a794-45fd-b901-bcc26c3664dd.wt     loja.conta
+collection-cb8cb999-da3c-4939-80d1-bb8d2c51d475.wt     loja.pedido
+index-1d9b9b19-87e3-46c7-99ea-e778d1b75edc.wt          um índice
+journal/WiredTigerLog.0000000001                       o journal
+diagnostic.data/                                       estatísticas do servidor
+```
+
+Os nomes não dizem a que coleção cada arquivo pertence. Essa informação fica em uma tabela interna, o catálogo. Para descobrir o arquivo de uma coleção, use `db.conta.stats().wiredTiger.uri`.
+
+Quem cria e lê esses arquivos é o **WiredTiger**, o motor de armazenamento. Ele não sabe o que é um documento. Para ele, cada arquivo é uma tabela com chaves e valores, mantida em ordem de chave.
+
+## O RecordId
+
+Em uma coleção, a chave é um inteiro de 64 bits chamado **RecordId**, e o valor é o documento em BSON. O número é dado em ordem de chegada, no momento da inserção:
+
+```cpp mongo="mongo/db/storage/wiredtiger/wiredtiger_record_store.cpp:805,0,809,810,0,816,0,826" {1,6}
+long long nextId = areRecordIdsProvided ? 0 : _reserveIdBlock(opCtx, ru, nRecords);
+// ...
+for (size_t i = 0; i < nRecords; i++) {
+    auto& record = (*records)[i];
+        // ...
+        record.id = RecordId(nextId++);
+        // ...
+}
+```
+
+É possível vê-lo com o método `showRecordId`:
+
+```text
+db.conta.find().showRecordId()
+
+{ _id: 1, dono: 'ana', saldo: 100, '$recordId': Long('1') }
+{ _id: 2, dono: 'bia', saldo: 50, '$recordId': Long('2') }
+{ _id: 3, dono: 'caio', saldo: 80, '$recordId': Long('3') }
+```
+
+O `_id` não é a chave da coleção. Ele tem um índice separado, que associa cada `_id` a um RecordId. Todos os índices funcionam dessa forma.
+
+<Diagram id="mg-colecao">
+O caminho de uma busca. Qualquer índice fornece um RecordId, e com ele o documento é procurado na coleção.
+</Diagram>
+
+Uma busca por índice tem, portanto, duas partes. Primeiro vem o índice, e depois a coleção, uma vez para cada resultado. No `explain` elas aparecem como `IXSCAN` e `FETCH`.
+
+## A ordem dos documentos
+
+Uma consulta sem ordenação costuma devolver os documentos na ordem de inserção, porque a coleção é percorrida na ordem do RecordId. Isso não é garantido. Se a consulta usar um índice, a ordem passa a ser a dele. Quem precisa de uma ordem deve pedir por ela com `sort`.
+
+## Uma coleção organizada pelo _id
+
+É possível criar uma coleção em que o próprio `_id` faz o papel da chave:
+
+```js
+db.createCollection('evento', { clusteredIndex: { key: { _id: 1 }, unique: true } });
+```
+
+Essa forma é chamada de coleção agrupada, ou *clustered*. Ela não tem um índice de `_id` separado, o que economiza espaço e uma busca por leitura. Em troca, os outros índices passam a guardar o `_id` no lugar do RecordId, e ficam maiores se ele for longo.
+
+## O espaço ocupado
+
+```text
+db.pedido.stats()
+
+count: 200000
+avgObjSize: 153
+size: 30704922             os documentos em BSON
+storageSize: 9617408       o arquivo, já comprimido
+totalIndexSize: 12619776   a soma dos índices
+```
+
+Os documentos são comprimidos com um algoritmo chamado Snappy, que é rápido e reduz moderadamente o tamanho. Nesta coleção, os quatro índices somados ocupam mais espaço do que os dados. Um índice que nenhuma consulta usa tem esse custo, além de tornar cada escrita mais lenta. O estágio `$indexStats` mostra quantas vezes cada um foi usado.
+
+Apagar documentos não diminui o arquivo. O espaço fica livre para documentos novos da mesma coleção, e o comando `compact` tenta devolver ao sistema operacional o que sobrou.
+
+<Sources>
+<Src p="mongo/db/storage/wiredtiger/wiredtiger_record_store.cpp#L783-L858">A gravação dos documentos e o RecordId</Src>
+<Src p="mongo/db/collection_crud/collection_write_path.cpp#L230-L443">A inserção, com os índices</Src>
+<Src p="mongo/db/storage/README.md">A documentação interna sobre o armazenamento</Src>
+</Sources>

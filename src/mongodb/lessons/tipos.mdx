@@ -1,0 +1,108 @@
+---
+title: "Comparar tipos diferentes"
+part: 1
+order: 3
+description: "Dois documentos podem ter tipos diferentes no mesmo campo. Esta lição mostra como o MongoDB ordena esses valores e por que algumas consultas deixam documentos de fora."
+quiz:
+  question: "Parte dos documentos guarda `idade` como número e parte como texto. O que `find({ idade: { $gt: 18 } })` devolve?"
+  options:
+    - text: "Todos os maiores de 18, convertendo os textos."
+      correct: false
+      why: "Não há conversão automática em um filtro. O texto `'30'` e o número 30 são valores diferentes."
+    - text: "Só os documentos em que `idade` é um número maior que 18."
+      correct: true
+      why: "Uma comparação com um número considera apenas números. Os documentos com texto ficam de fora sem nenhum aviso."
+    - text: "Um erro, por causa dos tipos misturados."
+      correct: false
+      why: "A mistura é permitida. É justamente por não haver erro que esse problema costuma ser descoberto tarde."
+---
+
+## A ordem entre os tipos
+
+Um banco que aceita qualquer tipo em qualquer campo precisa saber se um texto vem antes ou depois de um número. Sem uma resposta fixa, não haveria como ordenar um resultado nem como organizar um índice.
+
+O MongoDB dá um número a cada família de tipos. Para comparar dois valores de famílias diferentes, ele compara esses números:
+
+```cpp mongo="mongo/bson/bsontypes.h:253,254,0,257,258,259,260,261,262,263,264,265,266,0,271,272,273,274" {2,6,9,11,13,16,18}
+case BSONType::null:
+    return 5;
+    // ...
+case BSONType::numberInt:
+case BSONType::numberLong:
+    return 10;
+case BSONType::string:
+case BSONType::symbol:
+    return 15;
+case BSONType::object:
+    return 20;
+case BSONType::array:
+    return 25;
+    // ...
+case BSONType::boolean:
+    return 40;
+case BSONType::date:
+    return 45;
+```
+
+Uma ordenação com todos esses tipos no mesmo campo mostra o efeito:
+
+```text
+db.ord.find({}, { _id: 0 }).sort({ v: 1 })
+
+{ v: MinKey() }
+{ v: null }
+{ }
+{ v: [ 1 ] }
+{ v: 2 }
+{ v: 'b' }
+{ v: { a: 1 } }
+{ v: true }
+{ v: ISODate('1970-01-01T00:00:00.000Z') }
+```
+
+Primeiro vêm os nulos, depois os números, os textos, os objetos, os booleanos e as datas. A lista `[1]` aparece entre os números porque, em uma ordenação crescente, uma lista é representada pelo seu menor elemento.
+
+Todos os tipos numéricos pertencem à mesma família. O inteiro 1, o `double` 1.0 e o `decimal` 1 são iguais em uma comparação, e uma busca por qualquer um deles encontra os três.
+
+## Campos ausentes
+
+O terceiro documento da lista não tem o campo `v`, e ficou junto do `null`. A maior parte do MongoDB trata um campo ausente como nulo, inclusive em um filtro:
+
+```text
+db.ord.countDocuments({ v: null })
+2
+```
+
+A consulta contou o documento com `null` e o que não tem o campo. Para separar os dois casos, é preciso pedir por `{ v: { $exists: false } }` ou `{ v: { $type: 'null' } }`.
+
+## Comparações dentro de um tipo
+
+Em um filtro, os operadores `$gt` e `$lt` só consideram valores da mesma família do valor informado. A consulta `{ v: { $gt: 1 } }` sobre a coleção acima devolve apenas `{ v: 2 }`. O texto, o objeto e a data não aparecem, embora na ordenação venham depois do número.
+
+Esse comportamento evita resultados estranhos e esconde um erro comum. Se uma importação gravar preços como texto, os filtros numéricos passam a ignorar esses documentos, e nada indica que eles foram deixados de lado.
+
+## Exigir um formato
+
+A coleção pode recusar documentos fora do esperado. As regras são definidas com `$jsonSchema`:
+
+```js
+db.createCollection('pagamento', {
+  validator: {
+    $jsonSchema: {
+      required: ['valor', 'criado_em'],
+      properties: {
+        valor: { bsonType: 'int', minimum: 1 },
+        criado_em: { bsonType: 'date' },
+      },
+    },
+  },
+});
+```
+
+A verificação acontece em cada inserção e atualização. Os documentos que já estavam na coleção não são conferidos, e o comando `validate` ajuda a encontrá-los. Os campos que não foram mencionados continuam livres, de modo que é possível proteger só o que importa.
+
+<Sources>
+<Src p="mongo/bson/bsontypes.h#L239-L296">O número de cada família de tipos</Src>
+<Src p="mongo/bson/bsonelement.cpp#L457-L471">A comparação entre dois valores</Src>
+<Src p="mongo/db/shard_role/shard_catalog/document_validation.cpp">A validação de documentos</Src>
+</Sources>

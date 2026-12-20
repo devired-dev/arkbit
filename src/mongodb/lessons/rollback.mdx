@@ -1,0 +1,93 @@
+---
+title: "Rollback"
+part: 7
+order: 22
+description: "Um primário que ficou isolado volta com escritas que os outros não conhecem. Esta lição mostra como elas são desfeitas e onde é possível encontrá-las depois."
+quiz:
+  question: "O que acontece com as escritas desfeitas em um rollback?"
+  options:
+    - text: "Elas são aplicadas de novo no primário atual."
+      correct: false
+      why: "Elas podem contradizer escritas mais novas. O MongoDB não tenta resolver essa contradição sozinho."
+    - text: "Os documentos afetados são salvos em arquivos BSON, e cabe a alguém decidir o que fazer."
+      correct: true
+      why: "Os arquivos ficam no diretório `rollback`. Nada os aplica automaticamente, e nenhuma aplicação é avisada."
+    - text: "Elas são apagadas sem deixar vestígio."
+      correct: false
+      why: "Por padrão, os documentos são guardados em arquivos antes de serem desfeitos."
+---
+
+## Dois oplogs diferentes
+
+A lição sobre a [eleição](/mongodb/eleicao/) terminou com um primário antigo isolado. Antes de perceber a troca, ele tinha aceitado duas escritas com `w: 1` e uma com `w: "majority"`, que ficou sem confirmação. O primário novo, enquanto isso, recebeu outra escrita.
+
+Quando a rede volta, os dois oplogs têm um começo igual e finais diferentes:
+
+<Diagram id="mg-rollback">
+O oplog do antigo primário e o do novo. O que só existe no antigo é desfeito e salvo em um arquivo.
+</Diagram>
+
+Só pode haver uma história. Vale a do primário eleito pela maioria, e o servidor que voltou precisa descartar a parte que não existe nela. Esse processo é o **rollback**.
+
+## As etapas
+
+```cpp mongo="mongo/db/repl/rollback_impl.cpp:282,0,685,0,700,0,750,0,757" {1,3,5,7,9}
+auto commonPointSW = _findCommonPoint(opCtx);
+    // ...
+    status = _writeRollbackFiles(opCtx);
+    // ...
+auto stableTimestamp = _recoverToStableTimestamp(opCtx);
+// ...
+_replicationProcess->getConsistencyMarkers()->setOplogTruncateAfterPoint(opCtx, truncatePoint);
+// ...
+_replicationProcess->getReplicationRecovery()->recoverFromOplog(opCtx, stableTimestamp);
+```
+
+Primeiro, o servidor lê os dois oplogs do fim para o começo, até achar a última entrada em comum. Em seguida, grava em arquivos os documentos que serão afetados.
+
+Depois ele faz os dados voltarem ao timestamp estável, aquele usado nos [checkpoints](/mongodb/checkpoint/). Como esse instante já tinha sido confirmado pela maioria, é certo que ele está na parte comum. O WiredTiger consegue voltar porque ainda guarda as versões daquele momento.
+
+Por fim, o oplog é cortado no ponto comum, e as entradas entre o timestamp estável e esse ponto são aplicadas de novo. O servidor passa a secundário e copia o que falta do primário novo.
+
+## No teste
+
+```text
+07:38:15.689  Transition to ROLLBACK
+07:38:15.690  Finding common point
+07:38:15.693  Rollback common point          t: 1
+07:38:16.042  Transition to SECONDARY
+```
+
+O processo todo levou menos de meio segundo. Antes e depois dele, a coleção neste servidor era:
+
+```text
+antes    { _id: 1, saldo: 0 }    { _id: 2, saldo: 50 }    { _id: 3 }
+depois   { _id: 1, saldo: 100 }  { _id: 9, saldo: 900 }
+```
+
+As três escritas sumiram. As duas primeiras tinham sido confirmadas à aplicação, porque usavam `w: 1`. A terceira pediu `majority` e recebeu um erro, o que ao menos indicava a incerteza.
+
+## Os arquivos
+
+Os documentos perdidos foram para o diretório de dados, em uma pasta com o identificador da coleção:
+
+```text
+/data/db/rollback/1c67b8d1-54dd-4c1a-9891-12850a8e27a9/removed.2026-12-20T07-38-15.1.bson
+
+{ _id: 1, saldo: 0 }
+{ _id: 3 }
+{ _id: 2, saldo: 50 }
+```
+
+O comando `bsondump` mostra o conteúdo, e o `mongorestore` permite inseri-lo em uma coleção separada para análise. O documento com saldo 0 é um bom exemplo de por que isso não é automático. Aplicá-lo sobre o estado atual poderia apagar mudanças feitas no primário novo.
+
+## Evitar
+
+Escritas com `w: "majority"`, que são o padrão, não sofrem rollback depois de confirmadas. Um projeto antigo pode ter `w=1` na string de conexão, e vale a pena procurar. O `w: 1` continua adequado para dados que podem se perder, como métricas e registros de acesso.
+
+Um rollback muito longo é recusado. Se o período a desfazer passar de 24 horas, o servidor para e precisa ser sincronizado do zero.
+
+<Sources>
+<Src p="mongo/db/repl/rollback_impl.cpp#L245-L337">As etapas do rollback</Src>
+<Src p="mongo/db/repl/roll_back_local_operations.cpp#L168-L213">A procura do ponto comum</Src>
+</Sources>

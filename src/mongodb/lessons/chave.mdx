@@ -1,0 +1,85 @@
+---
+title: "A chave de sharding"
+part: 8
+order: 24
+description: "Uma coleção pode ser dividida entre vários servidores de acordo com o valor de um campo. Esta lição compara três escolhas para esse campo e mostra por que algumas não resolvem nada."
+quiz:
+  question: "Uma coleção de eventos é dividida pelo `_id`, do tipo ObjectId. Foram usados quatro shards para aumentar a capacidade de escrita. O que acontece?"
+  options:
+    - text: "As escritas são divididas igualmente entre os quatro."
+      correct: false
+      why: "Isso exigiria valores espalhados. Os ObjectIds começam com a data e crescem com o tempo."
+    - text: "Todas as inserções vão para o mesmo shard."
+      correct: true
+      why: "Um ObjectId novo é sempre maior que os anteriores e cai na última faixa. Os outros shards só recebem dados movidos depois."
+    - text: "O servidor recusa, porque o `_id` não pode ser a chave."
+      correct: false
+      why: "É permitido. O resultado é que não ajuda nas inserções, a menos que se use a versão em hash."
+---
+
+## Dividir uma coleção
+
+Uma réplica guarda os mesmos dados em todos os servidores. Ela protege contra falhas e não aumenta o espaço nem a capacidade de escrita. Para isso existe o **sharding**, ou fragmentação: cada servidor fica com uma parte dos documentos. Cada parte é um **shard**, e cada shard é uma réplica completa, com primário e secundários.
+
+<Diagram id="mg-cluster">
+Um cluster com três shards. A coleção de pedidos foi dividida pelo número do cliente.
+</Diagram>
+
+A aplicação se conecta ao `mongos`, um programa que conhece a divisão e encaminha cada operação. O mapa da divisão fica nos *config servers*, que são uma réplica dedicada a isso.
+
+## As faixas
+
+Quem decide onde cada documento fica é a **chave de sharding**, um ou mais campos escolhidos para a coleção. Os valores possíveis são divididos em faixas contínuas, chamadas de *chunks*, e cada faixa pertence a um shard.
+
+```js
+sh.shardCollection('loja.pedido', { cliente: 1, _id: 1 })
+```
+
+Uma coleção nova tem uma faixa só, do menor ao maior valor possível. Com o crescimento dos dados, ela é cortada, e os pedaços são movidos. Depois de alguns cortes, o mapa da coleção `pedido` ficou assim:
+
+```text
+de                                   até                                  shard
+{ cliente: MinKey, _id: MinKey }     { cliente: 2500, _id: MinKey }       s1
+{ cliente: 2500, _id: MinKey }       { cliente: 5000, _id: MinKey }       s1
+{ cliente: 5000, _id: MinKey }       { cliente: 7500, _id: MinKey }       s2
+{ cliente: 7500, _id: MinKey }       { cliente: MaxKey, _id: MaxKey }     s3
+```
+
+## Três escolhas
+
+No laboratório, cada quadrado é um documento, e cada bloco, uma faixa. Insira documentos com cada chave, balanceie e insira de novo. Depois compare as duas buscas:
+
+<ShardLab />
+
+Com uma chave crescente, todas as inserções vão para a última faixa. O balanceador move os dados depois, mas isso só acrescenta trabalho: cada documento é gravado em um shard e copiado para outro.
+
+Com o **hash** da chave, valores vizinhos ficam em faixas distantes, e as inserções são divididas. No teste com 30 mil documentos no cluster de verdade, a diferença foi esta:
+
+```text
+chave { _id: 1 }          s1: 30.000    s2: 0        s3: 0
+chave { _id: 'hashed' }   s1: 10.012    s2: 9.780    s3: 10.208
+```
+
+O hash tem um preço. Uma busca por uma faixa de valores, como os `_id` de 6 a 8, precisa perguntar a todos os shards, porque os vizinhos foram separados.
+
+## O que torna uma chave boa
+
+<Terms>
+<Term name="muitos valores">Uma faixa não pode ser cortada no meio de um valor. Uma chave com três valores permite no máximo três faixas, e o quarto shard fica vazio.</Term>
+<Term name="sem valores dominantes">Se metade dos pedidos for de um cliente, metade dos dados fica em um shard. Acrescentar outro campo à chave, como o `_id`, permite dividir esse cliente.</Term>
+<Term name="não crescente">Uma data ou um ObjectId no início da chave concentra as inserções.</Term>
+<Term name="presente nas consultas">Uma consulta que informa a chave vai a um shard só. Sem ela, vai a todos.</Term>
+</Terms>
+
+A última condição costuma ser a decisiva. A chave `{ cliente: 1, _id: 1 }` atende bem a um sistema em que cada pessoa consulta os próprios pedidos. O comando `analyzeShardKey` avalia uma candidata sobre os dados existentes, e informa o número de valores, os mais frequentes e se a chave é crescente.
+
+É possível trocar a chave depois, com `reshardCollection`, mas a coleção inteira é copiada.
+
+## Antes de dividir
+
+Um cluster tem mais partes para administrar e mais formas de falhar. Muitos sistemas são divididos antes de precisar. Um índice que falta, documentos grandes demais ou pouca memória têm soluções mais simples. A divisão é necessária quando os dados não cabem em uma máquina, quando as escritas passam do que um primário suporta ou quando os dados precisam ficar em regiões diferentes.
+
+<Sources>
+<Src p="mongo/db/global_catalog/shard_key_pattern.cpp">A chave e a versão em hash</Src>
+<Src p="mongo/db/s/README_analyze_shard_key.md">A documentação interna sobre a análise de chaves</Src>
+</Sources>

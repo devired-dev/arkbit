@@ -1,0 +1,113 @@
+---
+title: "Como uma chave é gravada"
+part: 5
+order: 12
+description: "Antes de entrar em um índice, os valores são convertidos em uma sequência de bytes que pode ser comparada diretamente. Esta lição mostra essa conversão e o que ela permite."
+quiz:
+  question: "Por que o índice não guarda os valores em BSON, como a coleção?"
+  options:
+    - text: "Porque comparar dois valores em BSON exige interpretar os tipos, e na forma convertida basta comparar bytes."
+      correct: true
+      why: "A conversão é feita uma vez, na escrita. Todas as comparações seguintes são simples."
+    - text: "Porque o BSON não aceita textos longos."
+      correct: false
+      why: "Ele aceita textos de vários megabytes. O motivo está na comparação."
+    - text: "Porque o índice só guarda números."
+      correct: false
+      why: "Um índice pode ter qualquer tipo do BSON, inclusive misturados."
+---
+
+## Milhares de comparações
+
+Um índice é uma B-tree em que as chaves estão em ordem. Encontrar uma chave entre 200 mil exige cerca de 18 comparações, e inserir exige outras tantas. Se cada uma precisasse descobrir o tipo de cada campo e aplicar a regra correspondente, o índice seria lento.
+
+O MongoDB resolve isso convertendo a chave em uma sequência de bytes, chamada internamente de **KeyString**. A conversão é feita de modo que, se um valor vem antes de outro, os bytes dele também vêm antes. O WiredTiger pode então comparar as chaves byte a byte, sem saber o que significam.
+
+## Os valores convertidos
+
+O servidor tem um operador interno que mostra o resultado da conversão:
+
+```text
+null      14 04
+-5        27 f5 04
+1         2b 02 04
+1.5       2b 03 80 00 00 00 00 00 00 04
+2         2b 04 04
+100       2b c8 04
+'ana'     3c 61 6e 61 00 04
+'anb'     3c 61 6e 62 00 04
+true      6f 04
+```
+
+A lista está em ordem crescente, tanto dos valores quanto dos bytes. O primeiro byte identifica a família do tipo, e os valores desses bytes seguem a [ordem entre os tipos](/mongodb/tipos/):
+
+```cpp mongo="mongo/db/storage/key_string/key_string.cpp:82,83,84,85,86,0,89,90" {1,2,3}
+const uint8_t kNullish = 20;
+const uint8_t kNumeric = 30;
+const uint8_t kStringLike = 60;
+const uint8_t kObject = 70;
+const uint8_t kArray = 80;
+// ...
+const uint8_t kBool = 110;
+const uint8_t kDate = 120;
+```
+
+Nos números, o primeiro byte também informa o sinal e o tamanho. Um inteiro maior, que precisa de mais bytes, recebe um primeiro byte maior:
+
+```cpp mongo="mongo/db/storage/key_string/key_string.cpp:112,113,114,115,116"
+const uint8_t kNumericZero = kNumeric + 11;
+const uint8_t kNumericPositiveSmallMagnitude = kNumeric + 12;  // between 0 and 1 exclusive
+const uint8_t kNumericPositive1ByteInt = kNumeric + 13;
+const uint8_t kNumericPositive2ByteInt = kNumeric + 14;
+const uint8_t kNumericPositive3ByteInt = kNumeric + 15;
+```
+
+O valor 1 é gravado como `02` porque o último bit é reservado para indicar casas decimais. Assim, 1.5 pode ficar entre 1 e 2.
+
+<Diagram id="mg-chave">
+Uma chave com dois campos. Os valores são gravados um depois do outro, na ordem definida pelo índice.
+</Diagram>
+
+Um campo em ordem decrescente, declarado com `-1`, tem todos os bits invertidos. A comparação continua a mesma, e o resultado sai ao contrário.
+
+## Ler só o índice
+
+A maior parte das buscas usa o índice para achar o RecordId e depois abre o documento. Se todos os campos pedidos estiverem no índice, a segunda parte não é necessária:
+
+```text
+db.pedido.find({ situacao: 'aberto' }, { _id: 0, situacao: 1, valor: 1 })
+
+PROJECTION_COVERED
+  IXSCAN situacao_1_criado_em_1_valor_1
+nReturned: 968    totalKeysExamined: 968    totalDocsExamined: 0
+```
+
+Isso é chamado de consulta coberta. É preciso excluir o `_id` do resultado, já que ele é incluído por padrão e não faz parte deste índice. Os valores são convertidos de volta de KeyString para BSON. Como números iguais de tipos diferentes produzem a mesma chave, o índice guarda alguns bits extras que permitem recuperar o tipo original.
+
+## Índices com condição
+
+Um índice pode conter só uma parte dos documentos:
+
+```js
+db.pedido.createIndex(
+  { criado_em: 1 },
+  { partialFilterExpression: { situacao: 'aberto' } },
+);
+```
+
+Os pedidos abertos são 968 entre 200 mil, e o índice fica proporcionalmente pequeno. Ele só é considerado quando a consulta inclui a mesma condição. Um índice parcial também pode ser único, o que permite regras como "um cliente só pode ter um pedido aberto".
+
+## Índices que apagam
+
+Um índice de **TTL** sobre uma data faz o servidor remover documentos antigos:
+
+```js
+db.sessao.createIndex({ criada_em: 1 }, { expireAfterSeconds: 3600 });
+```
+
+Uma thread procura documentos vencidos a cada 60 segundos. A remoção não é imediata, e com muitos documentos pode atrasar mais do que isso. A aplicação não deve contar com ela para decidir se uma sessão ainda vale.
+
+<Sources>
+<Src p="mongo/db/storage/key_string/key_string.cpp">A conversão dos valores</Src>
+<Src p="mongo/db/ttl/ttl_monitor.cpp#L301-L360">A remoção de documentos vencidos</Src>
+</Sources>

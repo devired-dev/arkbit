@@ -1,0 +1,78 @@
+---
+title: "O cache de planos"
+part: 6
+order: 16
+description: "Testar planos a cada consulta seria um desperdício. Esta lição mostra como o vencedor é guardado, quando ele é reaproveitado e o que acontece quando deixa de ser uma boa escolha."
+quiz:
+  question: "Um plano guardado precisou de 20 passos quando venceu. Agora a mesma forma de consulta já passou de 200 passos sem terminar. O que o servidor faz?"
+  options:
+    - text: "Continua até o fim, porque o plano está no cache."
+      correct: false
+      why: "O plano guardado é acompanhado no início de cada execução, justamente para evitar isso."
+    - text: "Abandona o plano e faz uma nova disputa entre os candidatos."
+      correct: true
+      why: "Dez vezes o trabalho original é o sinal de que a escolha não serve para estes valores."
+    - text: "Cancela a consulta com um erro."
+      correct: false
+      why: "A aplicação não percebe a troca, a não ser pelo tempo."
+---
+
+## A forma da consulta
+
+Duas consultas que diferem só nos valores têm a mesma forma. Buscar o cliente 77 ou o cliente 500 usa os mesmos campos, com os mesmos operadores, e provavelmente o mesmo índice. O cache guarda um plano para cada forma de consulta.
+
+O estágio `$planCacheStats` e o método `getPlanCache().list()` mostram o conteúdo. Depois de uma execução da consulta da lição anterior:
+
+```text
+createdFromQuery: { cliente: 77, valor: { $gt: 50000 } }
+isActive: false
+works: 20
+```
+
+O campo `works` é o número de passos que o vencedor deu no teste. O plano foi guardado, mas ainda não está ativo.
+
+## Duas vezes para valer
+
+Uma única consulta pode ter valores incomuns, e o plano escolhido para ela talvez não sirva às demais. Por isso a primeira execução só registra a entrada como inativa. A segunda faz a disputa de novo. Se o vencedor não precisar de mais passos do que o valor registrado, a entrada é ativada:
+
+```text
+primeira execução    isActive: false    works: 20
+segunda execução     isActive: true     works: 20
+terceira execução    usa o plano guardado, sem disputa
+```
+
+Se a segunda precisar de mais passos, a entrada continua inativa, e o valor registrado é dobrado. Depois de algumas execuções, ele chega a um número que representa o uso normal.
+
+## Desconfiar do plano guardado
+
+Mesmo ativo, o plano é vigiado no começo de cada execução. Ele tem direito a dez vezes o número de passos registrado:
+
+```cpp mongo="mongo/db/exec/classic/cached_plan.cpp:103,104,0,109,0,144,145,146,147,148" {2,4,8}
+size_t maxWorksBeforeReplan =
+    static_cast<size_t>(internalQueryCacheEvictionRatio.load() * _decisionWorks);
+    // ...
+for (size_t i = 0; i < maxWorksBeforeReplan; ++i) {
+        // ...
+        if (_results.size() >= numResults) {
+            // Once a plan returns enough results, stop working. There is no need to replan.
+            _bestPlanChosen = true;
+            return Status::OK();
+        }
+```
+
+Se produzir 101 resultados ou chegar ao fim dentro desse prazo, a consulta continua normalmente. Caso contrário, o plano é abandonado e a disputa recomeça. O nome desse processo é *replanning*. Ele fica registrado no log de consultas lentas, no campo `replanned`.
+
+O problema aparece quando duas situações se alternam. Um cliente com 20 pedidos e outro com 500 mil têm a mesma forma de consulta, mas podem precisar de planos diferentes. O cache troca de um para o outro, e a aplicação percebe uma demora que vai e vem.
+
+## Quando o cache é esvaziado
+
+Criar ou remover um índice descarta os planos daquela coleção. Reiniciar o servidor descarta todos, já que o cache só existe na memória. É normal que o servidor trabalhe mais nos primeiros minutos depois de uma reinicialização.
+
+Cada servidor de uma réplica tem o próprio cache. A mesma consulta pode usar planos diferentes no primário e em um secundário.
+
+Para limpar manualmente, use `db.pedido.getPlanCache().clear()`. Isso resolve um plano ruim por algum tempo. Se o problema voltar, a causa está nos índices ou na grande diferença entre os valores.
+
+<Sources>
+<Src p="mongo/db/exec/classic/cached_plan.cpp#L87-L190">A vigilância do plano guardado</Src>
+<Src p="mongo/db/query/plan_cache/plan_cache.h">As entradas ativas e inativas</Src>
+</Sources>

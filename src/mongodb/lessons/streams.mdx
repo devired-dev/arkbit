@@ -1,0 +1,99 @@
+---
+title: "Change streams"
+part: 7
+order: 23
+description: "Uma aplicação pode acompanhar as mudanças de uma coleção conforme elas acontecem. Esta lição mostra de onde vêm os eventos e como retomar a leitura sem perder nenhum."
+quiz:
+  question: "Um programa que acompanha um change stream ficou desligado por uma hora. Como ele continua sem perder eventos?"
+  options:
+    - text: "Abrindo o stream de novo, que recomeça sozinho de onde parou."
+      correct: false
+      why: "O servidor não guarda a posição de cada leitor. Sem uma indicação, o stream começa do momento atual."
+    - text: "Informando o token do último evento processado, se o oplog ainda cobrir esse período."
+      correct: true
+      why: "O token indica a posição no oplog. Se as entradas daquela hora já foram apagadas, a retomada falha com um erro."
+    - text: "Lendo a coleção inteira e comparando com uma cópia."
+      correct: false
+      why: "Isso só é necessário quando o oplog já não tem mais o período perdido."
+---
+
+## Uma leitura do oplog
+
+O oplog já contém todas as mudanças, em ordem. Um **change stream** é uma forma organizada de lê-lo:
+
+```js
+const stream = db.collection('conta').watch();
+for await (const evento of stream) {
+  await processar(evento);
+}
+```
+
+O método `watch` executa uma agregação sobre o oplog. O primeiro estágio filtra as entradas da coleção, os seguintes transformam cada uma em um evento, e o cursor fica aberto esperando as próximas.
+
+<Diagram id="mg-stream">
+Do oplog até a aplicação. A aplicação guarda o token do último evento que terminou de processar.
+</Diagram>
+
+Só aparecem as mudanças já confirmadas pela maioria. Um evento entregue nunca corresponde a uma escrita que será desfeita depois. Por isso um change stream exige uma réplica e para de entregar eventos quando a maioria dos servidores está fora do ar.
+
+## Os eventos
+
+Um documento inserido, atualizado e apagado produz três eventos. O da atualização é este, sem alguns campos:
+
+```js
+{
+  _id: { _data: '826B278608000000022B042C0100296E5A1004…' },
+  operationType: 'update',
+  clusterTime: Timestamp({ t: 1797752328, i: 2 }),
+  ns: { db: 'loja', coll: 'cs' },
+  documentKey: { _id: 1 },
+  updateDescription: { updatedFields: { saldo: 90 }, removedFields: [], truncatedArrays: [] }
+}
+```
+
+A descrição da mudança vem do formato do [oplog](/mongodb/oplog/). O servidor lê a diferença gravada ali e a separa em campos alterados, removidos e listas encurtadas:
+
+```cpp mongo="mongo/db/pipeline/change_stream_event_transform.cpp:410,0,412,413,0,423,424" {4,6}
+if (isUpdateEntry) {
+    // ...
+    operationType = DocumentSourceChangeStream::kUpdateOpType;
+    Value diffObj = oField[update_oplog_entry::kDiffObjectFieldName];
+        // ...
+        auto deltaDesc = change_stream_document_diff_parser::parseDiff(
+            diffObj.getDocument().toBson());
+```
+
+## O documento inteiro
+
+Uma atualização não traz o documento completo, porque o oplog não o tem. A opção `fullDocument: 'updateLookup'` faz o servidor buscá-lo na coleção. A busca acontece quando o evento é lido, e não quando a mudança ocorreu. No teste, o documento já tinha sido apagado quando o evento da atualização foi lido:
+
+```text
+operationType: 'update'
+updatedFields: { saldo: 90 }
+fullDocument: null
+```
+
+Para receber o documento exatamente como era antes ou depois de cada mudança, a coleção precisa ser configurada com `changeStreamPreAndPostImages`. O servidor passa a guardar uma cópia anterior a cada alteração, o que custa espaço e uma gravação a mais. Com ela, o mesmo evento trouxe `fullDocumentBeforeChange: { _id: 1, saldo: 100 }`.
+
+## Retomar
+
+O `_id` de cada evento é um **token** que indica a posição no oplog. A aplicação deve guardá-lo depois de processar o evento e informá-lo ao abrir o stream outra vez:
+
+```js
+collection.watch([], { resumeAfter: ultimoToken });
+```
+
+O driver já faz isso sozinho quando a conexão cai por um instante. O token guardado pela aplicação serve para quando ela mesma é reiniciada.
+
+Se o programa parar entre processar um evento e guardar o token, o evento será entregue de novo. O processamento precisa tolerar repetições. Uma solução é gravar o resultado e o token na mesma transação.
+
+## Quando usar
+
+Change streams servem bem para atualizar um índice de busca, limpar um cache ou avisar outro sistema. Eles não são uma fila: todo leitor recebe todos os eventos, e não há como dividir o trabalho entre vários programas sem combinar isso na aplicação.
+
+Cada stream aberto lê o oplog por conta própria. Centenas deles, um para cada usuário conectado, sobrecarregam o servidor. É melhor abrir um só e distribuir os eventos dentro da aplicação.
+
+<Sources>
+<Src p="mongo/db/pipeline/change_stream_event_transform.cpp">A conversão de uma entrada em evento</Src>
+<Src p="mongo/db/pipeline/document_source_change_stream.cpp">A montagem do pipeline</Src>
+</Sources>

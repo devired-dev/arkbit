@@ -1,0 +1,78 @@
+---
+title: "As páginas do WiredTiger"
+part: 2
+order: 5
+description: "Uma página na memória é diferente da mesma página no disco. Esta lição mostra onde uma alteração é guardada primeiro e como ela chega ao arquivo."
+quiz:
+  question: "Um `updateOne` acabou de terminar. Onde está o valor novo do documento?"
+  options:
+    - text: "No arquivo da coleção, no lugar do valor antigo."
+      correct: false
+      why: "O WiredTiger nunca escreve sobre o que já está no arquivo, e o arquivo da coleção só recebe a mudança mais tarde."
+    - text: "Na memória, em uma lista ligada à página."
+      correct: true
+      why: "A página continua como veio do disco. A mudança fica em uma lista separada até a página ser gravada de novo."
+    - text: "Em nenhum lugar, até o próximo checkpoint."
+      correct: false
+      why: "As leituras já enxergam o valor novo. O checkpoint só define quando ele chega ao arquivo."
+---
+
+## Uma árvore de páginas
+
+Cada tabela do WiredTiger é uma **B-tree**. Trata-se de uma árvore cujos nós, as páginas, guardam muitas chaves em ordem. As páginas de cima só indicam em qual página continuar a busca, e as de baixo, chamadas de folhas, guardam os valores.
+
+Nas coleções, uma folha ocupa em geral até 32 kB no arquivo, já comprimida, e pode chegar a 128 kB na memória. Um documento de 153 bytes divide a página com centenas de outros, e ler um deles traz todos para a memória.
+
+## Duas formas da mesma página
+
+Quando uma página é lida, ela é descomprimida e fica na memória como estava no disco. Ela não é alterada depois disso. Cada mudança é guardada em uma estrutura separada, chamada de atualização:
+
+```c mongo="third_party/wiredtiger/src/include/btmem.h:1485,0,1493,0,1498,0,1530,0,1532" {3,5,7}
+struct __wt_update {
+    // ...
+    wt_shared volatile uint64_t txnid; /* transaction ID */
+            // ...
+            wt_timestamp_t start_ts;
+            // ...
+    wt_shared WT_UPDATE *next; /* forward-linked list */
+    // ...
+    uint32_t size; /* data length */
+```
+
+Uma atualização tem o número da transação que a criou, o instante da confirmação e o valor. O campo `next` aponta para a atualização anterior do mesmo documento, formando uma lista que começa na mais recente.
+
+<Diagram id="mg-pagina">
+Um documento atualizado duas vezes. A leitura começa pela atualização mais nova, e a reconciliação decide o que vai para o disco.
+</Diagram>
+
+Ao alterar um documento, o WiredTiger encontra o início dessa lista, verifica se a mudança é permitida e acrescenta um elemento:
+
+```c mongo="third_party/wiredtiger/src/btree/row_modify.c:137,138,139,0,142,0,144" {3,5,7}
+/* Make sure the modify can proceed. */
+WT_ERR(
+  __wt_txn_modify_check(session, cbt, old_upd = *upd_entry, &prev_upd_ts, modify_type));
+  // ...
+WT_ERR(__wt_upd_alloc(session, value, modify_type, &upd, &upd_size));
+// ...
+WT_ERR(__wt_txn_modify(session, upd));
+```
+
+Nenhuma leitura em andamento é perturbada, porque o que ela está lendo não sai do lugar.
+
+## A volta para o disco
+
+Para gravar uma página alterada, o WiredTiger percorre as listas, escolhe uma versão de cada documento e monta uma página nova. Essa operação é chamada de **reconciliação**. Se o resultado for maior do que o permitido, ele é dividido em duas ou mais páginas.
+
+A página nova é comprimida e gravada em outro lugar do arquivo. O lugar antigo só é liberado depois que nenhum checkpoint depender dele. Como nada é sobrescrito, uma queda de energia no meio da gravação não estraga os dados anteriores. Quem cuida disso é o [checkpoint](/mongodb/checkpoint/).
+
+## O custo de uma alteração
+
+Para o WiredTiger, alterar um campo produz uma versão nova do documento. Quando a mudança é pequena, ele guarda na memória só a diferença, mas a página inteira é reescrita no disco mais cedo ou mais tarde. Mudar um contador de 4 bytes pode resultar na gravação de uma página de 32 kB.
+
+Várias alterações na mesma página antes da gravação custam uma gravação só. É por isso que escritas concentradas em poucos documentos são mais baratas para o disco do que a mesma quantidade espalhada por toda a coleção.
+
+<Sources>
+<Src p="third_party/wiredtiger/src/btree/row_modify.c#L72-L359">A criação de uma atualização</Src>
+<Src p="third_party/wiredtiger/src/include/btmem.h">As estruturas de uma página na memória</Src>
+<Src p="third_party/wiredtiger/src/reconcile/rec_visibility.c#L731-L1045">A escolha da versão que vai para o disco</Src>
+</Sources>

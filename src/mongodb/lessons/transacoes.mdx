@@ -1,0 +1,104 @@
+---
+title: "Transações"
+part: 3
+order: 9
+description: "Uma transação agrupa mudanças em vários documentos, que são confirmadas todas juntas ou nenhuma. Esta lição mostra o que elas garantem, o que não garantem e por que precisam ser curtas."
+quiz:
+  question: "Duas transações contam os médicos de plantão, encontram dois e cada uma retira um médico diferente. O que o MongoDB faz?"
+  options:
+    - text: "Confirma as duas, e o plantão fica sem ninguém."
+      correct: true
+      why: "Elas alteraram documentos diferentes, e por isso não há conflito. O MongoDB não verifica o que cada uma leu."
+    - text: "Aborta a segunda com `WriteConflict`."
+      correct: false
+      why: "O conflito só existe quando as duas alteram o mesmo documento."
+    - text: "Faz a segunda esperar pela primeira."
+      correct: false
+      why: "Uma transação nunca espera por outra por causa de um documento que só foi lido."
+---
+
+## Quando são necessárias
+
+Uma transferência entre duas contas altera dois documentos. Se o servidor parar entre as duas escritas, o dinheiro some. Nesse caso é preciso uma transação:
+
+```js
+await session.withTransaction(async () => {
+  await contas.updateOne({ _id: 1 }, { $inc: { saldo: -10 } }, { session });
+  await contas.updateOne({ _id: 2 }, { $inc: { saldo: 10 } }, { session });
+});
+```
+
+O parâmetro `session` precisa ir em cada operação. Uma que o esqueça é executada fora da transação, sem nenhum aviso, e continua valendo mesmo que as outras sejam canceladas.
+
+Transações exigem uma réplica ou um cluster. Um servidor isolado não as aceita.
+
+## Durante a transação
+
+Antes da confirmação, as mudanças só são visíveis para quem as fez:
+
+```text
+updateOne({ _id: 1 }, { $inc: { saldo: -10 } })    na sessão 1
+
+sessão 1 lê   { _id: 1, dono: 'ana', saldo: 80 }
+os outros     { _id: 1, dono: 'ana', saldo: 90 }
+```
+
+Se outra transação tentar alterar o mesmo documento, ela é recusada na hora:
+
+```text
+code: 112, WriteConflict
+Please retry your operation or multi-document transaction.
+errorLabels: [ 'TransientTransactionError' ]
+```
+
+Aqui o servidor não pode tentar de novo sozinho, porque não sabe o que a aplicação fez entre uma operação e outra. Ele coloca na resposta a etiqueta `TransientTransactionError`, e a função `withTransaction` do driver reconhece essa etiqueta e executa tudo outra vez. A função passada a ela pode, portanto, rodar mais de uma vez. Enviar um e-mail ali dentro é um erro.
+
+## A confirmação
+
+No momento de confirmar, o servidor reúne todas as mudanças, grava uma descrição delas no [oplog](/mongodb/oplog/) e confirma a transação do WiredTiger:
+
+```cpp mongo="mongo/db/transaction/transaction_participant.cpp:2254,0,2273,2274,0,2292" {1,3,6}
+auto* txnOps = retrieveCompletedTransactionOperations(opCtx);
+// ...
+opObserver->onUnpreparedTransactionCommit(
+    opCtx, reservedSlots, *txnOps, applyOpsOplogSlotAndOperationAssignment, &opAccumulator);
+    // ...
+_commitStorageTransaction(opCtx);
+```
+
+A transferência acima aparece no oplog como uma única entrada, com as duas alterações dentro. Uma réplica aplica as duas ou nenhuma:
+
+```js
+{ op: 'c', ns: 'admin.$cmd', o: { applyOps: [
+  { op: 'u', ns: 'loja.conta', o: { $v: 2, diff: { u: { saldo: 80 } } }, o2: { _id: 1 } },
+  { op: 'u', ns: 'loja.conta', o: { $v: 2, diff: { u: { saldo: 61 } } }, o2: { _id: 2 } },
+] } }
+```
+
+## O que não é garantido
+
+Uma transação lê de um snapshot, e o MongoDB só compara o que foi escrito. Duas transações que leem os mesmos dados e alteram documentos diferentes são confirmadas, mesmo que a decisão de uma dependesse do que a outra mudou. Um teste com dois médicos de plantão mostra o problema:
+
+```text
+as duas transações contam os ativos       2 e 2
+a primeira desativa a ana                 commit: ok
+a segunda desativa a bia                  commit: ok
+
+{ _id: 'ana', ativo: false }
+{ _id: 'bia', ativo: false }
+```
+
+Cada uma achou que sobraria um médico. Esse resultado é conhecido como *write skew*. Alguns bancos relacionais têm um nível de isolamento que o detecta, e o MongoDB não tem.
+
+Para evitá-lo, faça as duas escreverem no mesmo documento. Pode ser um documento da escala, com um contador de ativos, atualizado por quem entra ou sai. A segunda transação encontra o conflito e precisa recomeçar, já com o número correto.
+
+## Transações curtas
+
+Uma transação é cancelada depois de 60 segundos, conforme `transactionLifetimeLimitSeconds`. Enquanto está aberta, ela obriga o WiredTiger a manter versões antigas de todos os documentos, e todo documento que ela alterou fica indisponível para escritas de outros.
+
+Uma chamada a um serviço externo no meio de uma transação costuma ser a causa desses problemas. É melhor fazer a chamada antes e abrir a transação só para gravar o resultado.
+
+<Sources>
+<Src p="mongo/db/transaction/transaction_participant.cpp#L2249-L2303">A confirmação</Src>
+<Src p="mongo/db/s/README_sessions_and_transactions.md">A documentação interna sobre sessões e transações</Src>
+</Sources>

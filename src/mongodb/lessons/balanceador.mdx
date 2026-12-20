@@ -1,0 +1,91 @@
+---
+title: "O balanceador"
+part: 8
+order: 26
+description: "Um processo move faixas entre os shards para manter os dados divididos. Esta lição acompanha um desses movimentos e mostra por que os documentos continuam no shard antigo por algum tempo."
+quiz:
+  question: "Uma faixa acabou de ser movida do shard 1 para o 2, mas o shard 1 ainda mostra os mesmos 30 mil documentos. Por quê?"
+  options:
+    - text: "A migração falhou no meio."
+      correct: false
+      why: "Se tivesse falhado, o shard 2 não seria o dono da faixa. Aqui a troca foi concluída."
+    - text: "Os documentos movidos ainda não foram apagados, e as consultas os ignoram."
+      correct: true
+      why: "Eles são chamados de órfãos. A remoção espera, para não atrapalhar consultas que já estavam em andamento."
+    - text: "O balanceador mantém uma cópia de segurança no shard antigo."
+      correct: false
+      why: "As cópias de segurança ficam nos secundários de cada shard. Esses documentos serão apagados."
+---
+
+## Quando mover
+
+O **balanceador** roda nos config servers e compara quanto espaço cada coleção ocupa em cada shard. Ele escolhe o shard com mais dados e o que tem menos, e só age se a diferença for grande:
+
+```cpp mongo="mongo/db/s/balancer/balancer_policy.cpp:801,802,803,804" {1}
+if (fromSize - toSize < 3 * collDataSizeInfo.maxChunkSizeBytes) {
+    // Do not balance if the collection's size differs too few between the chosen shards
+    return false;
+}
+```
+
+O tamanho padrão de uma faixa é 128 MB, e o limite é três vezes isso. Uma diferença menor que 384 MB é aceita. Coleções pequenas ficam, portanto, em um shard só, o que costuma surpreender quem faz um teste com poucos dados.
+
+O critério é o tamanho dos dados, e não a quantidade de acessos. Dois shards com o mesmo espaço ocupado podem ter cargas muito diferentes, e o balanceador não corrige isso. Só uma chave melhor corrige.
+
+## Um movimento
+
+A migração passa por estados bem definidos:
+
+```cpp mongo="mongo/db/s/migration_source_manager.h:214,215,216,217,218,219,220,221,222" {3,5,7}
+enum State {
+    kCreated,
+    kCloning,
+    kCloneCaughtUp,
+    kCriticalSection,
+    kCloneCompleted,
+    kCommittingOnConfig,
+    kDone
+};
+```
+
+O shard de destino copia os documentos da faixa enquanto a aplicação continua lendo e escrevendo no de origem. As mudanças feitas durante a cópia são registradas e enviadas em seguida.
+
+Quando falta pouco, o shard de origem entra na **seção crítica** e para de aceitar escritas naquela coleção. As últimas mudanças são enviadas, e os config servers registram o novo dono. Essa pausa costuma durar uma fração de segundo, e as escritas que chegam nela esperam.
+
+<Diagram id="mg-migracao">
+As fases de uma migração. As escritas só param no final, enquanto o mapa é trocado.
+</Diagram>
+
+## Os documentos que ficam
+
+Depois da troca, os documentos da faixa existem nos dois shards. A cópia do shard antigo não vale mais, e esses documentos são chamados de **órfãos**. Eles não são apagados na hora, porque uma consulta iniciada antes da troca ainda pode estar lendo.
+
+No teste, duas faixas saíram do shard 1. Logo depois, os números eram estes:
+
+```text
+documentos no shard 1     30.000
+dos quais são órfãos      15.003
+documentos no shard 2      7.500
+documentos no shard 3      7.503
+```
+
+A espera padrão é de uma hora nesta versão, conforme `orphanCleanupDelaySecs`. Depois dela, os órfãos são apagados em lotes pequenos.
+
+Enquanto existem, as consultas comuns os descartam com um estágio chamado `SHARDING_FILTER`, que aparece no `explain`. O método `estimatedDocumentCount` não faz essa verificação e pode devolver um número maior. O `countDocuments` está sempre certo.
+
+## Faixas que não se movem
+
+Se todos os documentos de uma faixa tiverem o mesmo valor da chave, não há onde cortá-la. Ela cresce além do tamanho máximo e é marcada como *jumbo*. O balanceador desiste de movê-la. A solução é acrescentar um campo à chave com `refineCollectionShardKey`, o que permite cortar dentro daquele valor sem copiar a coleção.
+
+## Controlar o movimento
+
+Migrações usam a rede, o disco e o cache dos dois shards. É possível limitá-las a um período do dia, com uma janela definida nas configurações, ou suspendê-las com `sh.stopBalancer()` antes de uma operação delicada. O balanceador parado é fácil de esquecer, e `sh.status()` informa o estado atual.
+
+Em uma carga inicial grande, é melhor criar as faixas com antecedência. Assim os dados já chegam divididos, e nada precisa ser movido depois. Com uma chave em hash, isso acontece sozinho: a coleção vazia já começa com uma faixa em cada shard.
+
+<Sources>
+<Src p="mongo/db/s/balancer/balancer_policy.cpp#L750-L847">A decisão de mover</Src>
+<Src p="mongo/db/s/migration_source_manager.cpp#L550-L593">A seção crítica</Src>
+<Src p="mongo/db/s/README_migrations.md">A documentação interna sobre migrações</Src>
+<Src p="mongo/db/s/README_range_deleter.md">A remoção dos órfãos</Src>
+</Sources>

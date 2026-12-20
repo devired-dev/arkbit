@@ -1,0 +1,107 @@
+---
+title: "Do find à resposta"
+part: 1
+order: 1
+description: "Um resumo do que o MongoDB faz entre receber um comando e devolver os documentos. Cada etapa deste resumo é explicada em detalhe nas lições seguintes."
+quiz:
+  question: "Uma consulta busca um documento pelo `_id`. Como o servidor escolhe o plano?"
+  options:
+    - text: "Ele testa o índice do `_id` e a leitura completa, e fica com o mais rápido."
+      correct: false
+      why: "Testar planos só vale a pena quando há dúvida. Um valor de `_id` leva a no máximo um documento."
+    - text: "Ele reconhece esse caso e vai direto ao índice, sem passar pelo planejador."
+      correct: true
+      why: "Esse caminho aparece como `EXPRESS_IXSCAN` no `explain`. Ele existe porque a busca por `_id` é a mais comum de todas."
+    - text: "Ele lê a coleção inteira, porque o `_id` não é um campo comum."
+      correct: false
+      why: "Toda coleção comum tem um índice sobre o `_id`, criado automaticamente."
+---
+
+## Os dados desta trilha
+
+As saídas mostradas aqui foram obtidas em um MongoDB 8.3.18. Os exemplos usam três coleções: `conta`, com três documentos, `cliente`, com 10 mil, e `pedido`, com 200 mil. Um pedido tem esta forma:
+
+```js
+{
+  _id: 1,
+  cliente: 5199,
+  valor: 91493,
+  situacao: 'entregue',
+  criado_em: ISODate('2026-01-01T00:00:15Z'),
+  itens: [{ sku: 'p349', qtd: 3 }, { sku: 'p344', qtd: 1 }]
+}
+```
+
+Uma coleção é o equivalente a uma tabela, e um documento, a uma linha. A diferença é que os documentos de uma mesma coleção podem ter campos diferentes, e um campo pode conter uma lista ou outro documento.
+
+## O comando
+
+O programa do banco se chama `mongod`. A aplicação conversa com ele por uma conexão de rede, com a ajuda de um **driver**, que é a biblioteca do MongoDB para cada linguagem. Quando a aplicação chama `find`, o driver monta um documento com o nome do comando e os parâmetros:
+
+```js
+{ find: 'pedido', filter: { cliente: 77 }, $db: 'loja' }
+```
+
+Não há um texto a ser interpretado, como no SQL. O comando já é um documento, no mesmo formato em que os dados são guardados. O servidor lê o nome do primeiro campo e procura o comando correspondente em um registro:
+
+```cpp mongo="mongo/db/service_entry_point_shard_role.cpp:2261,2262,0,2266,2267,2268" {1,4}
+if (execContext.setCommand(CommandHelpers::findCommand(opCtx, request.getCommandName()));
+    !execContext.getCommand()) {
+    // ...
+    iasserted(Status(ErrorCodes::CommandNotFound,
+                     fmt::format("no such command: '{}'", request.getCommandName())));
+}
+```
+
+<Diagram id="mg-caminho">
+As etapas de uma consulta. O planejador consulta um cache antes de escolher um plano, e só o WiredTiger abre os arquivos.
+</Diagram>
+
+## As etapas
+
+<Terms>
+<Term name="comando">Verifica os parâmetros e as permissões. Um operador que não existe, como `$maior`, é recusado aqui.</Term>
+<Term name="planejador">Descobre quais índices servem para o filtro. Se mais de um servir, os candidatos são testados por um curto período.</Term>
+<Term name="executor">Segue o plano escolhido e produz os documentos.</Term>
+<Term name="WiredTiger">É o motor de armazenamento, a parte que organiza os arquivos, o cache e o controle de versões. O restante do servidor pede a ele um documento ou uma chave de índice.</Term>
+</Terms>
+
+O comando `explain` mostra o plano escolhido. Para os pedidos do cliente 77, sem nenhum índice além do `_id`:
+
+```text
+db.pedido.find({ cliente: 77 }).explain('executionStats')
+
+COLLSCAN              nReturned: 19
+totalKeysExamined: 0
+totalDocsExamined: 200000
+executionTimeMillis: 58
+```
+
+`COLLSCAN` é a leitura completa da coleção. O servidor abriu 200 mil documentos para devolver 19. Com um índice sobre `cliente`, ele abre só os 19:
+
+```text
+FETCH
+  IXSCAN cliente_1    cliente: [77, 77]
+totalKeysExamined: 19
+totalDocsExamined: 19
+executionTimeMillis: 1
+```
+
+Comparar esses três números é a primeira verificação a fazer em uma consulta lenta. Quando `totalDocsExamined` é muito maior que `nReturned`, o servidor está lendo documentos que não fazem parte da resposta.
+
+## O caminho curto
+
+Nem toda consulta passa por todas as etapas. Uma busca por um único valor de `_id` só pode usar um índice e só pode devolver um documento. O servidor reconhece esse formato e o executa por um caminho separado, que aparece no `explain` como `EXPRESS_IXSCAN`.
+
+## A resposta
+
+O servidor não envia todos os resultados de uma vez. A primeira resposta traz até 101 documentos e o identificador de um **cursor**, que representa a posição em que a leitura parou. O driver pede os próximos com o comando `getMore`, e cada resposta tem no máximo 16 MB. Na aplicação isso fica escondido atrás de um laço comum.
+
+Um cursor abandonado ocupa recursos no servidor. Por isso ele é encerrado depois de 10 minutos sem uso.
+
+<Sources>
+<Src p="mongo/db/service_entry_point_shard_role.cpp#L2252-L2296">A busca do comando pelo nome</Src>
+<Src p="mongo/db/query/query_utils.h#L122-L153">O teste que decide pelo caminho curto</Src>
+<Src p="mongo/db/exec/express/plan_executor_express.cpp#L560-L587">A busca por `_id`</Src>
+<Src p="mongo/db/query/README.md">A documentação interna sobre consultas</Src>
+</Sources>

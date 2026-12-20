@@ -1,0 +1,93 @@
+---
+title: "A corrida entre os planos"
+part: 6
+order: 15
+description: "Quando mais de um índice serve para uma consulta, o MongoDB executa todos os planos candidatos por um curto período e fica com o que for melhor. Esta lição acompanha uma dessas disputas."
+quiz:
+  question: "Como o MongoDB decide entre dois índices possíveis?"
+  options:
+    - text: "Executa um pouco de cada plano e compara quantos resultados cada um produziu."
+      correct: true
+      why: "A comparação usa trabalho de verdade, sobre os dados reais. Os resultados do vencedor são aproveitados."
+    - text: "Compara estimativas baseadas em estatísticas sobre os dados."
+      correct: false
+      why: "É o que fazem os bancos relacionais em geral. Na configuração padrão, o MongoDB testa os planos."
+    - text: "Usa sempre o índice criado por último."
+      correct: false
+      why: "A data de criação não é levada em conta."
+---
+
+## Os candidatos
+
+Para cada consulta, o planejador compara o filtro com os índices da coleção. Um índice é candidato quando o filtro usa o seu primeiro campo, ou quando ele fornece a ordem pedida. Se nenhum servir, resta a leitura completa.
+
+Com um único candidato, não há o que decidir. A disputa acontece quando há mais de um. Esta consulta tem dois, porque existem índices sobre `cliente` e sobre `valor`:
+
+```js
+db.pedido.find({ cliente: 77, valor: { $gt: 50000 } })
+```
+
+Um ser humano percebe que o cliente 77 tem poucos pedidos e que metade dos pedidos vale mais de 50.000. O servidor não sabe disso de antemão.
+
+## O teste
+
+Cada plano avança um passo por vez, em rodízio. Um passo é uma unidade pequena de trabalho, como ler uma chave do índice e o documento correspondente:
+
+```cpp mongo="mongo/db/exec/classic/multi_plan.cpp:505,506,0,517,0,538,0,544,545,546,547,548,549" {1,4,11}
+for (size_t ix = 0; ix < _children.size(); ++ix) {
+    auto& candidate = _candidates[ix];
+        // ...
+        state = candidate.root->work(&id);
+        // ...
+    if (PlanStage::ADVANCED == state) {
+        // ...
+        candidate.results.push_back(id);
+
+        // Once a plan returns enough results, stop working.
+        if (candidate.results.size() >= numResults || candidate.root->isEOF()) {
+            candidate.exitedEarly = true;
+            doneWorking = true;
+```
+
+O teste termina quando algum plano chega ao fim, quando algum produz 101 resultados ou quando se esgota o limite de passos. O limite é o maior entre 10 mil e 30% do número de documentos da coleção.
+
+<Diagram id="mg-corrida">
+A disputa entre os dois índices. O de cliente terminou em 20 passos, sem que o outro encontrasse nenhum resultado.
+</Diagram>
+
+## A nota
+
+A nota de cada plano é calculada a partir do que ele produziu. O valor principal é a produtividade, que é o número de resultados dividido pelo número de passos. Pequenos acréscimos desempatam a favor de planos que não abrem documentos e não ordenam em memória:
+
+```cpp mongo="mongo/db/query/plan_ranker.h:80,0,82,0,89,0,112,0,136" {3,9}
+const double baseScore = 1;
+// ...
+const auto productivity = calculateProductivity(stats);
+// ...
+const double noFetchBonus = hasFetch(stats) ? 0 : epsilon;
+// ...
+const double tieBreakers = noFetchBonus + noSortBonus + noIxisectBonus;
+// ...
+double score = baseScore + productivity + tieBreakers + groupByDistinctBonus.value_or(0.0);
+```
+
+O comando `explain('allPlansExecution')` mostra as notas:
+
+```text
+índice cliente_1    20 passos    19 documentos    9 resultados    2,4502
+índice valor_1      20 passos    20 documentos    0 resultados    1,0002
+```
+
+Para o primeiro, a conta é 1 de base, mais 9/20, mais 0,0002 de acréscimos e mais 1 por ter chegado ao fim. O trabalho do vencedor não se perde: os nove resultados já encontrados são devolvidos à aplicação.
+
+## Quando a corrida engana
+
+O teste observa só o começo de cada plano. Se os primeiros documentos de um índice não representarem os demais, a escolha pode ser ruim. Um caso conhecido é o de uma consulta com `sort` e `limit`. Um plano que percorre o índice da ordenação e filtra pelo caminho parece ótimo quando os primeiros documentos satisfazem o filtro, e péssimo quando os que interessam estão no final.
+
+É possível forçar um índice com `hint`, mas a decisão fica fixa no código da aplicação. Em geral é melhor criar um índice que atenda à consulta inteira, como na lição sobre a [ordem dos campos](/mongodb/compostos/). Com ele, a disputa deixa de ser apertada.
+
+<Sources>
+<Src p="mongo/db/exec/classic/multi_plan.cpp#L501-L583">O rodízio entre os planos</Src>
+<Src p="mongo/db/query/plan_ranker.h#L77-L167">O cálculo da nota</Src>
+<Src p="mongo/db/exec/trial_period_utils.cpp#L50-L61">O limite de passos</Src>
+</Sources>

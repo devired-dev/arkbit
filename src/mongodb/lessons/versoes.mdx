@@ -1,0 +1,76 @@
+---
+title: "Versões e snapshots"
+part: 3
+order: 7
+description: "Uma leitura não espera por uma escrita no mesmo documento. Esta lição mostra como o WiredTiger escolhe a versão que cada leitura enxerga e por quanto tempo guarda as antigas."
+quiz:
+  question: "Uma operação está no meio de um `updateOne` ainda não confirmado. Outra lê o mesmo documento. O que acontece?"
+  options:
+    - text: "A leitura espera a escrita terminar."
+      correct: false
+      why: "As duas não disputam nada. O valor antigo continua disponível na lista de versões."
+    - text: "A leitura devolve o valor anterior, sem esperar."
+      correct: true
+      why: "A versão nova pertence a uma transação em andamento, e a leitura passa para a seguinte da lista."
+    - text: "A leitura devolve o valor novo, que já está na memória."
+      correct: false
+      why: "Esse valor ainda pode ser cancelado. Uma leitura nunca recebe dados de uma transação de outro cliente antes da confirmação."
+---
+
+## Uma lista de versões
+
+Como visto na lição sobre [páginas](/mongodb/pagina/), cada alteração acrescenta um elemento no começo de uma lista. Enquanto houver quem precise delas, as versões antigas permanecem. Essa técnica, chamada de controle de concorrência por múltiplas versões, ou MVCC, é usada também por bancos relacionais.
+
+<Diagram id="mg-versoes">
+A lista de um documento. Uma leitura feita no instante 1:20 ignora a primeira versão, que não foi confirmada, e para na segunda.
+</Diagram>
+
+## O que é visível
+
+Uma operação começa registrando quais transações estão em andamento. Esse registro é o **snapshot**. Para cada versão, o WiredTiger pergunta se a transação que a criou já estava confirmada naquele momento:
+
+```c mongo="third_party/wiredtiger/src/include/txn_inline.h:1233,1234,1235,1236,1237,1238,1239" {1,3,6}
+if (snap_max <= id)
+    return (false);
+if (snapshot_count == 0 || id < snap_min)
+    return (true);
+
+WT_BINARY_SEARCH(id, snapshot, snapshot_count, found);
+return (!found);
+```
+
+Um número maior ou igual a `snap_max` é de uma transação que começou depois, e a versão é ignorada. Um número menor que `snap_min` é de uma transação que já tinha terminado. Entre os dois, é preciso procurar na lista das que estavam em andamento.
+
+## O relógio
+
+Só o número da transação não basta para o MongoDB. Com réplicas, todos os servidores precisam concordar sobre a ordem das mudanças, e o número da transação é diferente em cada um.
+
+Por isso cada mudança também recebe um **timestamp**, formado pelos segundos e por um contador. Ele aparece como `{ t: 1797752223, i: 4 }`, que é a quarta mudança daquele segundo. Uma versão precisa passar nos dois testes para ser visível:
+
+```c mongo="third_party/wiredtiger/src/include/txn_inline.h:1342,1343,0,1350,1351" {1,5}
+if (!__txn_visible_id(session, id))
+    return (false);
+    // ...
+/* Timestamp check. */
+return (__wt_txn_timestamp_visible(session, timestamp, durable_timestamp));
+```
+
+Com o timestamp, uma leitura pode pedir os dados como estavam em um instante do passado, e qualquer réplica responde a mesma coisa.
+
+## Consultas longas
+
+Uma consulta que lê milhões de documentos não mantém um snapshot só. O servidor a interrompe com frequência, libera o snapshot e depois continua do ponto em que parou com um novo. Essa pausa é chamada de *yield*, e nesta versão acontece a cada 10 milissegundos, aproximadamente.
+
+A consequência é que uma leitura comum não é uma fotografia da coleção. Um documento alterado durante a consulta pode aparecer com o valor novo, e um documento pode até aparecer duas vezes se a alteração mudar a posição dele no índice que está sendo percorrido. Quando isso importa, a leitura deve usar `readConcern: 'snapshot'`, que fixa um instante.
+
+## Por quanto tempo
+
+As versões antigas que ainda podem ser pedidas são movidas para uma tabela interna, o **history store**, quando a página é gravada. O arquivo se chama `WiredTigerHS.wt`.
+
+O servidor guarda no mínimo 5 minutos de história, conforme o parâmetro `minSnapshotHistoryWindowInSeconds`. Uma operação que use um instante mais antigo recebe o erro `SnapshotTooOld`. Por outro lado, uma transação aberta por muito tempo impede a remoção das versões de toda a base. É uma das razões do limite de 60 segundos para [transações](/mongodb/transacoes/).
+
+<Sources>
+<Src p="third_party/wiredtiger/src/include/txn_inline.h#L1216-L1240">O teste pelo número da transação</Src>
+<Src p="third_party/wiredtiger/src/include/txn_inline.h#L1339-L1352">O teste completo, com o timestamp</Src>
+<Src p="mongo/db/exec/README.md">A documentação interna sobre as pausas</Src>
+</Sources>

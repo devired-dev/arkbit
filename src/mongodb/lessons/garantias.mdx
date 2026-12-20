@@ -1,0 +1,95 @@
+---
+title: "Quando uma escrita está segura"
+part: 7
+order: 21
+description: "Uma escrita confirmada pelo primário ainda pode desaparecer. Esta lição explica o ponto a partir do qual ela é definitiva e como escolher entre rapidez e segurança em cada operação."
+quiz:
+  question: "Uma aplicação grava com `w: \"majority\"` e em seguida lê de um secundário, com as opções padrão. O documento novo aparece?"
+  options:
+    - text: "Sempre, porque a maioria já tem a escrita."
+      correct: false
+      why: "O secundário consultado pode ser justamente o que ainda não a recebeu."
+    - text: "Não necessariamente, porque o secundário consultado pode estar atrasado."
+      correct: true
+      why: "Para ter essa garantia, é preciso ler dentro de uma sessão com consistência causal ou ler do primário."
+    - text: "Nunca, porque secundários só mostram dados antigos."
+      correct: false
+      why: "Na maior parte do tempo o atraso é de milissegundos, e o documento aparece. O que falta é a garantia."
+---
+
+## O ponto confirmado
+
+O primário sabe, pelas mensagens que recebe, até onde cada servidor chegou no oplog. Com isso ele calcula o **ponto de confirmação da maioria**: a posição mais avançada que mais da metade dos servidores já gravou.
+
+```cpp mongo="mongo/db/repl/topology_coordinator.cpp:3151,0,3173,0,3176,3177,3178" {3,6}
+const bool useDurableOpTime = _rsConfig.getWriteConcernMajorityShouldJournal();
+// ...
+std::sort(votingNodesOpTimesAndWallTimes.begin(), votingNodesOpTimesAndWallTimes.end());
+// ...
+OpTimeAndWallTime committedOpTime =
+    votingNodesOpTimesAndWallTimes[votingNodesOpTimesAndWallTimes.size() -
+                                   _rsConfig.getWriteMajority()];
+```
+
+As posições são colocadas em ordem, e a escolhida é a que tem um número suficiente de servidores nela ou à frente. Em uma réplica de três, é a do meio.
+
+Tudo o que está até esse ponto é definitivo. A eleição garante que qualquer primário futuro terá essas escritas. O que está depois dele pode ser desfeito.
+
+## Experimentar
+
+O laboratório tem três servidores, e cada quadrado é uma escrita no oplog. Grave algumas, replique e isole o primário. Depois grave no servidor isolado, espere a eleição e reconecte:
+
+<ReplicaLab />
+
+## Escolher na escrita
+
+O **write concern** define quando a aplicação recebe a confirmação. A diferença entre as opções é o que pode acontecer com a escrita depois:
+
+<Terms>
+<Term name="w: &quot;majority&quot;">A confirmação só chega quando a escrita é definitiva. É o padrão desde a versão 5.0.</Term>
+<Term name="w: 1">A confirmação chega quando o primário gravou na memória. Se ele cair antes de replicar, a escrita desaparece, embora a aplicação tenha recebido um sucesso.</Term>
+<Term name="w: 0">A aplicação não espera resposta nenhuma e não fica sabendo nem de erros.</Term>
+</Terms>
+
+Um limite de tempo é recomendável. Com `wtimeout: 1500`, uma escrita feita no primário isolado respondeu assim:
+
+```text
+code: 64, WriteConcernTimeout
+waiting for replication timed out
+n: 1
+```
+
+Esse erro é fácil de interpretar mal. O `n: 1` mostra que o documento *foi* gravado no primário. O que não se sabe é se a maioria irá recebê-lo. Repetir a operação às cegas pode inserir duas vezes, a menos que o `_id` seja escolhido pela aplicação.
+
+## Escolher na leitura
+
+O **read concern** define que dados uma leitura pode devolver:
+
+<Terms>
+<Term name="local">O valor mais recente daquele servidor, mesmo que ainda possa ser desfeito. É o padrão.</Term>
+<Term name="majority">Só o que está até o ponto confirmado. O valor pode ser um pouco mais antigo, mas não será desfeito.</Term>
+<Term name="linearizable">O primário confirma com a maioria que ainda é o primário antes de responder. É a opção mais lenta.</Term>
+<Term name="snapshot">Todas as leituras usam o mesmo instante.</Term>
+</Terms>
+
+No servidor isolado do teste, depois de alterar o saldo de 100 para 0 e inserir outro documento com `w: 1`, as duas primeiras opções discordaram:
+
+```text
+local      [ { _id: 1, saldo: 0 }, { _id: 2, saldo: 50 } ]
+majority   [ { _id: 1, saldo: 100 } ]
+```
+
+Alguns segundos depois, as duas escritas foram desfeitas. A leitura com `majority` era a única que mostrava o que de fato permaneceu.
+
+## Ler dos secundários
+
+Por padrão, as leituras também vão para o primário. A opção `readPreference` permite enviá-las aos secundários, e isso traz um problema: a aplicação pode gravar algo e não o encontrar logo depois.
+
+Uma sessão com **consistência causal** resolve esse caso. O driver guarda o instante da última operação e o envia junto com a leitura, e o secundário espera até chegar a ele antes de responder. Para que a garantia sobreviva a uma troca de primário, as operações precisam usar `majority` tanto na escrita quanto na leitura.
+
+Enviar leituras aos secundários raramente aumenta a capacidade do conjunto. Cada um deles já aplica todas as escritas do primário, e se um falhar os outros precisam absorver a carga dele. O uso mais adequado é para relatórios, que aceitam dados um pouco atrasados e não devem competir com a aplicação.
+
+<Sources>
+<Src p="mongo/db/repl/topology_coordinator.cpp#L3141-L3182">O cálculo do ponto confirmado</Src>
+<Src p="mongo/db/repl/replication_coordinator_impl.cpp#L2251-L2321">A espera de uma escrita</Src>
+</Sources>

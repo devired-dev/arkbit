@@ -1,0 +1,114 @@
+---
+title: "Juntar coleções com $lookup"
+part: 6
+order: 18
+description: "O estágio $lookup busca, para cada documento, os correspondentes em outra coleção. Esta lição mostra o que ele executa e quando é melhor guardar os dados juntos."
+quiz:
+  question: "Um `$lookup` recebe 968 pedidos e busca o cliente de cada um pelo campo `email`, que não tem índice. A coleção tem 1 milhão de clientes. O que acontece?"
+  options:
+    - text: "O servidor cria um índice em `email` e o mantém para as próximas consultas."
+      correct: false
+      why: "O servidor nunca cria índices por conta própria. No máximo, ele monta uma tabela na memória para aquela consulta."
+    - text: "Cada pedido exige a leitura completa da coleção de clientes."
+      correct: true
+      why: "São 968 leituras de 1 milhão de documentos. A alternativa, uma tabela na memória, só é usada com coleções pequenas."
+    - text: "A agregação é recusada com um erro."
+      correct: false
+      why: "Ela é executada sem nenhum aviso, e por isso o problema costuma aparecer só quando a coleção cresce."
+---
+
+## Uma busca por documento
+
+O `$lookup` é o equivalente a uma junção. Ele acrescenta a cada documento uma lista com os correspondentes de outra coleção:
+
+```js
+db.pedido.aggregate([
+  { $match: { situacao: 'aberto' } },
+  { $lookup: { from: 'cliente', localField: 'cliente', foreignField: '_id', as: 'c' } },
+])
+```
+
+Um pedido passa a ter um campo `c` como este. O resultado é sempre uma lista, mesmo quando há um só correspondente ou nenhum:
+
+```js
+c: [ { _id: 5199, nome: 'cliente 5199', cidade: 'Recife' } ]
+```
+
+Há mais de uma forma de executar isso. Na mais simples, o estágio pega um documento de entrada, monta uma consulta para a outra coleção, executa essa consulta até o fim e guarda os resultados na lista:
+
+```cpp mongo="mongo/db/exec/agg/lookup_stage.cpp:247,0,252,0,258,0,280,0,290,291,0,297,298" {1,5,7,12}
+auto nextInput = pSource->getNext();
+// ...
+auto inputDoc = nextInput.releaseDocument();
+    // ...
+    pipeline = buildPipeline(_fromExpCtx, inputDoc);
+    // ...
+while (auto result = execPipeline->getNext()) {
+    // ...
+    results.emplace_back(std::move(*result));
+}
+// ...
+output.setNestedField(_as, Value(std::move(results)));
+return output.freeze();
+```
+
+O custo é o de uma busca vezes o número de documentos que chegam. Duas coisas decidem o desempenho: filtrar antes, para que cheguem poucos, e ter um índice no campo indicado em `foreignField`.
+
+## Com e sem índice
+
+O [SBE](/mongodb/agregacao/) também executa o `$lookup`, quando ele vem logo no começo do pipeline ou depois de um filtro. Nesse caso, o `explain` informa a estratégia escolhida. Para os 968 pedidos abertos, medimos três situações:
+
+```text
+                               estratégia          documentos lidos    tempo
+índice em foreignField         IndexedLoopJoin                1.936      9 ms
+sem índice, 10 mil clientes    HashJoin                      10.968     11 ms
+sem índice, 30 mil clientes    NestedLoopJoin            29.040.968   6620 ms
+```
+
+<Terms>
+<Term name="IndexedLoopJoin">Faz uma busca no índice para cada pedido.</Term>
+<Term name="HashJoin">Lê a outra coleção uma vez, monta com ela uma tabela na memória e consulta essa tabela para cada pedido.</Term>
+<Term name="NestedLoopJoin">Lê a outra coleção inteira para cada pedido.</Term>
+</Terms>
+
+O `HashJoin` dispensa o índice, mas só é escolhido quando a outra coleção é pequena. O limite padrão é de 10 mil documentos. Ao passar dele, a mesma consulta ficou 600 vezes mais lenta, sem que nada mudasse no código. É um problema que não aparece em um ambiente de testes com poucos dados, e a solução é criar o índice.
+
+## O que o servidor melhora
+
+Em geral, o `$lookup` é seguido de um `$unwind`, que troca a lista por um documento para cada elemento, e às vezes de um filtro sobre o resultado:
+
+```js
+{ $lookup: { from: 'cliente', localField: 'cliente', foreignField: '_id', as: 'c' } },
+{ $unwind: '$c' },
+{ $match: { 'c.cidade': 'Manaus', situacao: 'aberto' } },
+```
+
+O `explain` mostra que os três viraram quase um só:
+
+```text
+IXSCAN situacao_1_criado_em_1_valor_1    situacao: ['aberto', 'aberto']
+$lookup
+  from: 'cliente'
+  pipeline: [ { $match: { cidade: { $eq: 'Manaus' } } } ]
+  unwinding: { preserveNullAndEmptyArrays: false }
+nReturned: 189
+```
+
+O filtro foi dividido. A parte sobre `situacao` foi para o começo e usou o índice. A parte sobre a cidade foi colocada dentro da busca de cada cliente. O `$unwind` foi absorvido, e assim a lista nem chega a ser montada, o que evita o limite de 16 MB.
+
+## Juntar ou guardar junto
+
+Um banco relacional parte do princípio de que cada informação fica em um lugar só e é reunida na leitura. O MongoDB permite guardar junto o que é lido junto, e na maioria das vezes essa é a escolha mais eficiente.
+
+Os itens de um pedido são um bom exemplo. Eles só existem dentro do pedido, são poucos e são sempre lidos com ele. Guardá-los em outra coleção obrigaria a fazer um `$lookup` em toda leitura.
+
+O cliente é diferente. Ele é compartilhado por muitos pedidos e muda por conta própria. Copiar todos os seus dados em cada pedido obrigaria a atualizar todos os pedidos quando ele mudasse de cidade.
+
+Há um meio-termo. O pedido pode guardar o identificador e o nome do cliente, que são mostrados em toda listagem, e deixar o restante na coleção `cliente`. A cópia do nome pode ficar desatualizada, o que muitas vezes é aceitável. Em uma nota fiscal, é até o desejado, já que ela deve mostrar o nome da época.
+
+Se quase toda consulta de um sistema precisa de vários `$lookup`, os dados são relacionais. Nesse caso, vale considerar outra organização das coleções ou um banco relacional.
+
+<Sources>
+<Src p="mongo/db/exec/agg/lookup_stage.cpp#L242-L299">A execução do estágio</Src>
+<Src p="mongo/db/pipeline/optimization/lookup_rules.cpp">As regras de otimização</Src>
+</Sources>

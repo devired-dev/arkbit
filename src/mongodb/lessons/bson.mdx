@@ -1,0 +1,76 @@
+---
+title: "BSON, o formato dos documentos"
+part: 1
+order: 2
+description: "Os documentos são gravados e enviados em um formato binário chamado BSON. Esta lição mostra cada byte de um documento pequeno e o que isso significa para o tamanho de uma coleção."
+quiz:
+  question: "Uma coleção tem 100 milhões de documentos com o campo `identificador_do_cliente`. O que muda se ele se chamar `cliente`?"
+  options:
+    - text: "Cada documento fica 17 bytes menor."
+      correct: true
+      why: "O nome faz parte de cada documento. A compressão no disco reduz a diferença, mas na memória e na rede ela existe por inteiro."
+    - text: "Nada, porque o nome é guardado uma vez só, na definição da coleção."
+      correct: false
+      why: "É assim em uma tabela relacional. Uma coleção não tem uma lista fixa de campos, e cada documento precisa dizer os nomes dos seus."
+    - text: "As buscas por esse campo deixam de usar o índice."
+      correct: false
+      why: "O índice precisaria ser criado de novo com o nome novo, mas o comprimento do nome não impede o uso dele."
+---
+
+## Por que não JSON
+
+JSON é um texto. Para achar o terceiro campo de um objeto, um programa precisa ler todos os caracteres anteriores e interpretar aspas e chaves. Além disso, JSON tem só um tipo de número e nenhum tipo para datas.
+
+O MongoDB usa o **BSON**, um formato binário com a mesma estrutura de campos e valores. Cada valor vem acompanhado do seu tipo, e os valores de tamanho variável informam quantos bytes ocupam. Com isso, um programa pode saltar um campo inteiro sem olhar o conteúdo.
+
+## Um documento byte a byte
+
+O documento `{ _id: 1, dono: 'ana', saldo: 100 }` ocupa 39 bytes. Este é o conteúdo exato, obtido de um arquivo gerado pelo `mongodump`:
+
+```text
+27 00 00 00 10 5f 69 64 00 01 00 00 00 02 64 6f
+6e 6f 00 04 00 00 00 61 6e 61 00 10 73 61 6c 64
+6f 00 64 00 00 00 00
+```
+
+<Diagram id="mg-bson">
+O documento da Ana. Cada campo é formado por um byte de tipo, o nome e o valor.
+</Diagram>
+
+Os números são gravados com o byte menos significativo primeiro. É por isso que 39, ou `27` em hexadecimal, aparece como `27 00 00 00`.
+
+## O nome em cada documento
+
+Uma tabela relacional guarda os nomes das colunas uma vez. Em uma coleção, dois documentos vizinhos podem ter campos diferentes, e cada um precisa trazer os próprios nomes. No documento acima, 12 dos 39 bytes são letras de nomes de campos.
+
+No disco, a compressão elimina quase toda a repetição. A coleção `pedido` tem 30,7 MB de documentos e ocupa 9,6 MB no arquivo. Na memória e na rede os nomes contam por inteiro. Nomes curtos ajudam em coleções com muitos documentos pequenos, mas raramente compensam um nome difícil de entender.
+
+## Os tipos
+
+<Terms>
+<Term name="int, long, double">Inteiros de 32 e de 64 bits, e números com casas decimais aproximadas. No `mongosh`, um número inteiro pequeno é gravado como `int`.</Term>
+<Term name="decimal">Um número decimal exato, de 128 bits. É o indicado para valores em dinheiro que não possam ser guardados em centavos.</Term>
+<Term name="date">Os milissegundos desde 1970, em 64 bits. Não guarda o fuso horário.</Term>
+<Term name="objectId">Um identificador de 12 bytes, usado como `_id` quando a aplicação não fornece outro.</Term>
+<Term name="binData">Bytes quaisquer, como um UUID ou uma imagem pequena.</Term>
+</Terms>
+
+O ObjectId normalmente é criado pelo driver, sem consultar o servidor. Os 12 bytes se dividem em três partes, que aparecem nesta definição:
+
+```cpp mongo="mongo/bson/oid.h:89" {1}
+enum { kOIDSize = 12, kTimestampSize = 4, kInstanceUniqueSize = 5, kIncrementSize = 3 };
+```
+
+São 4 bytes com a data em segundos, 5 bytes sorteados para cada processo e 3 bytes de um contador. Como a data vem primeiro, ObjectIds criados mais tarde são quase sempre maiores. Essa propriedade facilita a paginação, mas tem um custo quando a coleção é [dividida entre servidores](/mongodb/chave/).
+
+## O limite de 16 MB
+
+Um documento pode ter no máximo 16 MB. O limite protege o servidor, porque ler ou alterar qualquer parte de um documento exige trazê-lo inteiro para a memória.
+
+Na prática os problemas começam muito antes. Um exemplo comum é uma lista que cresce sem parar, como os comentários de uma publicação guardados dentro dela. Cada comentário novo faz o servidor processar o documento inteiro. Quando uma lista não tem um tamanho máximo conhecido, é melhor guardar os itens em outra coleção.
+
+<Sources>
+<Src p="mongo/bson/bsonelement.h">A leitura de um campo</Src>
+<Src p="mongo/bson/oid.h">O ObjectId</Src>
+<Src p="mongo/bson/util/builder.h">O limite de 16 MB</Src>
+</Sources>

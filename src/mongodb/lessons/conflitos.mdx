@@ -1,0 +1,103 @@
+---
+title: "Dois updates no mesmo documento"
+part: 3
+order: 8
+description: "Quando duas operações alteram o mesmo documento ao mesmo tempo, uma delas perde e precisa recomeçar. Esta lição mostra como o conflito é detectado e quando a aplicação precisa se preocupar com ele."
+quiz:
+  question: "Dois clientes executam `updateOne({ _id: 1 }, { $inc: { saldo: -10 } })` ao mesmo tempo. O saldo era 100. Qual é o resultado?"
+  options:
+    - text: "90, porque uma das duas é descartada."
+      correct: false
+      why: "A que perde a disputa não é descartada. O servidor a executa de novo sobre o valor atual."
+    - text: "80, sem que a aplicação precise fazer nada."
+      correct: true
+      why: "O conflito é resolvido dentro do servidor. A segunda tentativa encontra 90 e grava 80."
+    - text: "Um erro de conflito em um dos clientes."
+      correct: false
+      why: "Isso só acontece dentro de uma transação iniciada pela aplicação."
+---
+
+## Um documento por vez
+
+Uma operação sobre um único documento é sempre completa ou não acontece. Um `updateOne` que muda cinco campos e acrescenta um item a uma lista nunca deixa o documento pela metade, e nenhuma leitura enxerga só parte da mudança. Isso vale sem usar transações.
+
+Guardar no mesmo documento o que precisa mudar junto é, por isso, a forma mais simples de manter os dados corretos no MongoDB.
+
+## A detecção
+
+O WiredTiger não coloca uma trava no documento antes de alterá-lo. Ele supõe que ninguém mais está mexendo nele e verifica no momento de gravar. A verificação percorre a lista de versões: se a mais recente não for visível para esta operação, outra mudou o documento depois que ela começou.
+
+```c mongo="third_party/wiredtiger/src/include/txn_inline.h:2187,2188,0,2196,2197,2198,2199" {1,4}
+for (; upd != NULL && !__wt_txn_upd_visible(session, upd); upd = upd->next) {
+    if (__wt_tsan_suppress_load_uint64_v(&upd->txnid) != WT_TXN_ABORTED) {
+        // ...
+        rollback = true;
+        break;
+    }
+}
+```
+
+```c mongo="third_party/wiredtiger/src/include/txn_inline.h:2266,2267,2268" {1,3}
+ret = WT_ROLLBACK;
+__wt_session_set_last_error(
+  session, ret, WT_WRITE_CONFLICT, WT_TXN_ROLLBACK_REASON_CONFLICT);
+```
+
+Essa abordagem é chamada de controle otimista. Quando os conflitos são raros, ela evita o custo das travas. Quem chega depois não espera: recebe a recusa na mesma hora.
+
+## A nova tentativa
+
+Em uma operação comum, a recusa não chega à aplicação. O servidor envolve cada escrita em um laço que descarta o trabalho e tenta de novo, com um snapshot novo:
+
+```cpp mongo="mongo/db/shard_role/lock_manager/exception_util.h:187,188,189,190,191,192,193" {3,4,5}
+while (true) {
+    try {
+        return f();
+    } catch (const StorageUnavailableException& e) {
+        _handleStorageUnavailable(e.toStatus());
+    }
+}
+```
+
+O laço não tem um número máximo de voltas. Em um teste, uma transação ficou com o documento 1 alterado e não confirmado. Um `updateOne` comum sobre o mesmo documento, com limite de 800 ms, tentou 132 vezes até o tempo acabar:
+
+```text
+metrics.operation.writeConflicts    antes: 1    depois: 133
+MaxTimeMSExpired: operation exceeded time limit
+```
+
+<Diagram id="mg-conflito">
+A transação A altera o documento primeiro. Outra transação é abortada, e uma escrita comum repete a tentativa até conseguir.
+</Diagram>
+
+## Calcule no servidor
+
+A proteção vale para uma operação, e não para uma leitura seguida de uma escrita. Este código perde atualizações:
+
+```js
+const conta = await contas.findOne({ _id: 1 });
+await contas.updateOne({ _id: 1 }, { $set: { saldo: conta.saldo - 10 } });
+```
+
+Se dois clientes lerem 100, os dois gravarão 90. A correção é deixar a conta com o servidor e colocar a condição no filtro:
+
+```js
+const r = await contas.updateOne(
+  { _id: 1, saldo: { $gte: 10 } },
+  { $inc: { saldo: -10 } },
+);
+if (r.modifiedCount === 0) throw new Error('saldo insuficiente');
+```
+
+Na nova tentativa, o filtro é avaliado outra vez. Se o saldo não for mais suficiente, nada é alterado, e `modifiedCount` informa isso. Quando é preciso receber o documento, `findOneAndUpdate` faz o mesmo e devolve a versão anterior ou a nova.
+
+## Documentos muito disputados
+
+Um documento alterado por todos, como um contador geral de visitas, transforma o servidor em uma fila. Cada tentativa perdida gasta processamento sem produzir nada. O campo `writeConflicts` da saída anterior mostra quantas foram.
+
+A solução usual é dividir o contador em vários documentos, sortear um deles a cada incremento e somar todos na leitura.
+
+<Sources>
+<Src p="third_party/wiredtiger/src/include/txn_inline.h#L2167-L2290">A detecção do conflito</Src>
+<Src p="mongo/db/shard_role/lock_manager/exception_util.h">O laço de novas tentativas</Src>
+</Sources>

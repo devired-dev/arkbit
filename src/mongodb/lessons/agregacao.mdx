@@ -1,0 +1,103 @@
+---
+title: "O pipeline de agregação"
+part: 6
+order: 17
+description: "Uma agregação é uma sequência de estágios, e cada um transforma os documentos que recebe do anterior. Esta lição mostra como o servidor reorganiza essa sequência antes de executá-la."
+quiz:
+  question: "Um pipeline tem `$unwind`, depois `$group` e por último um `$match` sobre o total calculado no grupo. O `$match` pode ser movido para o começo?"
+  options:
+    - text: "Sim, filtros sempre são movidos para o começo."
+      correct: false
+      why: "Um filtro só pode passar por um estágio que não altere os campos que ele usa."
+    - text: "Não, porque o campo que ele usa só existe depois do `$group`."
+      correct: true
+      why: "Antes do agrupamento não há total para comparar. O filtro precisa ficar onde está."
+    - text: "Sim, desde que exista um índice sobre o total."
+      correct: false
+      why: "Não é possível criar um índice sobre um valor calculado durante a consulta."
+---
+
+## Estágios em sequência
+
+O comando `aggregate` recebe uma lista de estágios. Os documentos entram no primeiro, o resultado dele entra no segundo, e assim por diante:
+
+```js
+db.pedido.aggregate([
+  { $group: { _id: '$situacao', n: { $sum: 1 }, total: { $sum: '$valor' } } },
+  { $sort: { _id: 1 } },
+])
+```
+
+```text
+{ _id: 'aberto',   n: 968,    total: 47623621 }
+{ _id: 'entregue', n: 193972, total: 9692166886 }
+{ _id: 'enviado',  n: 5060,   total: 254188959 }
+```
+
+A maioria dos estágios trata um documento por vez. Cada um pede o próximo ao anterior, e nada fica acumulado. O `$group` e o `$sort` são diferentes, porque só podem responder depois de receber tudo:
+
+```cpp mongo="mongo/db/exec/agg/group_stage.cpp:84,0,87,88,89,90" {1,5}
+for (; input.isAdvanced(); input = pSource->getNext()) {
+    // ...
+    auto rootDocument = input.releaseDocument();
+    Value groupKey = _groupProcessor->computeGroupKey(rootDocument);
+    _groupProcessor->add(groupKey, rootDocument);
+}
+```
+
+## A reorganização
+
+O servidor não executa os estágios exatamente na ordem em que foram escritos. Antes, ele aplica um conjunto de regras que produzem um pipeline equivalente e mais barato:
+
+```cpp mongo="mongo/db/pipeline/optimization/optimize.cpp:74,75" {1,2}
+applyRuleBasedRewrites(rbr::PipelineRewriteContext(pipeline), Tags::Reordering);
+applyRuleBasedRewrites(rbr::PipelineRewriteContext(pipeline), Tags::InPlace);
+```
+
+A regra mais importante move os filtros para o começo. Um `$match` pode trocar de lugar com o estágio anterior se este não modificar os campos que ele usa. Quando só uma parte do filtro pode ser movida, ele é dividido em dois:
+
+```cpp mongo="mongo/db/pipeline/optimization/match_rules.cpp:180,181,0,185,186,187" {2,4}
+auto [renameableMatchPart, nonRenameableMatchPart] =
+    DocumentSourceMatch::splitMatchByModifiedFields(&match, prev.getModifiedPaths());
+    // ...
+if (!renameableMatchPart) {
+    return false;
+}
+```
+
+Um pipeline escrito de propósito na ordem errada mostra o resultado:
+
+```js
+[
+  { $project: { valor: 1, situacao: 1 } },
+  { $sort: { valor: 1 } },
+  { $match: { situacao: 'aberto' } },
+  { $limit: 5 },
+]
+```
+
+<Diagram id="mg-agregacao">
+O pipeline como foi escrito, em cima, e como foi executado, embaixo.
+</Diagram>
+
+O filtro foi para o início e passou a usar o índice de `situacao`. O `$limit` foi incorporado ao `$sort`, que guarda apenas os cinco menores valores em vez de ordenar os 968.
+
+Mesmo assim, é bom escrever o `$match` no começo. O servidor não consegue mover um filtro sobre um campo calculado, e quem lê o código entende antes o que está sendo pedido.
+
+## Memória
+
+Um `$group` guarda um registro para cada grupo. Agrupar por situação cria três, e agrupar por cliente criaria 10 mil. Cada estágio pode usar até 100 MB de memória, e acima disso passa a gravar arquivos temporários no disco. A consulta termina, porém muito mais devagar.
+
+Para reduzir a memória, filtre antes de agrupar e guarde só o necessário. O acumulador `$push` merece cuidado, porque coloca todos os documentos de um grupo dentro de uma lista, que também está sujeita ao limite de 16 MB.
+
+## Dois executores
+
+O MongoDB tem dois mecanismos de execução. O clássico trabalha com documentos inteiros e passa cada um de estágio em estágio. O mais novo, chamado de **SBE**, transforma o plano em operações menores sobre valores individuais, e costuma ser mais rápido em agrupamentos.
+
+O campo `explainVersion` indica qual foi usado. O `$group` acima mostrou `2`, do SBE. Os outros pipelines desta lição e as buscas comuns mostraram `1`, do clássico. A escolha é automática, e o conjunto de consultas atendidas pelo SBE muda de uma versão para outra.
+
+<Sources>
+<Src p="mongo/db/pipeline/optimization/optimize.cpp#L59-L76">A aplicação das regras</Src>
+<Src p="mongo/db/pipeline/optimization/match_rules.cpp">As regras para mover filtros</Src>
+<Src p="mongo/db/pipeline/README.md">A documentação interna sobre o pipeline</Src>
+</Sources>

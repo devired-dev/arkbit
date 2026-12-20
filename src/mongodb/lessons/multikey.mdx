@@ -1,0 +1,98 @@
+---
+title: "Índices sobre listas"
+part: 5
+order: 14
+description: "Quando um campo é uma lista, o índice recebe uma chave para cada elemento. Esta lição mostra como isso funciona e um engano comum ao consultar listas de objetos."
+quiz:
+  question: "Um pedido tem os itens `{ sku: 'p7', qtd: 1 }` e `{ sku: 'p9', qtd: 3 }`. A consulta `find({ 'itens.sku': 'p7', 'itens.qtd': 3 })` o encontra?"
+  options:
+    - text: "Sim, porque cada condição é satisfeita por algum item."
+      correct: true
+      why: "As condições são verificadas separadamente. Para exigir as duas no mesmo item, é preciso usar `$elemMatch`."
+    - text: "Não, porque nenhum item tem as duas coisas."
+      correct: false
+      why: "É o que se esperaria, mas o filtro não relaciona as duas condições ao mesmo elemento."
+    - text: "Só se houver um índice sobre os dois campos."
+      correct: false
+      why: "Um índice muda a velocidade, e nunca o resultado."
+---
+
+## Uma chave por elemento
+
+Cada pedido tem uma lista de itens, e é comum procurar pedidos que contenham um produto. O índice é criado como qualquer outro:
+
+```js
+db.pedido.createIndex({ 'itens.sku': 1 });
+```
+
+Ao inserir um pedido, o MongoDB percorre a lista e grava uma chave para cada valor diferente. Todas levam ao mesmo documento.
+
+<Diagram id="mg-multikey">
+O índice sobre os itens dos pedidos. O número de chaves depende do número de itens.
+</Diagram>
+
+Um índice com pelo menos um documento assim é chamado de **multikey**. A busca aparece no `explain` como em um índice comum, com a indicação `isMultiKey: true`:
+
+```text
+db.pedido.find({ 'itens.sku': 'p7' })
+
+FETCH
+  IXSCAN itens.sku_1    isMultiKey: true
+nReturned: 801    totalKeysExamined: 801    totalDocsExamined: 801
+```
+
+Essa facilidade é uma das vantagens de guardar os itens dentro do pedido. Em um banco relacional, eles estariam em outra tabela, com um índice próprio.
+
+## Condições sobre o mesmo elemento
+
+Procurar pedidos com três unidades do produto `p7` parece simples:
+
+```js
+db.pedido.find({ 'itens.sku': 'p7', 'itens.qtd': 3 })
+```
+
+Essa consulta devolveu 264 pedidos. Ela aceita um pedido em que um item é o `p7` e *outro* item tem quantidade 3. Para exigir que o mesmo item satisfaça as duas condições, use `$elemMatch`:
+
+```js
+db.pedido.find({ itens: { $elemMatch: { sku: 'p7', qtd: 3 } } })
+```
+
+A resposta correta tem 137 pedidos. Quase metade dos anteriores estava errada, e nada indicava isso.
+
+## Duas listas no mesmo índice
+
+Se um índice tem dois campos e os dois são listas no mesmo documento, o servidor teria de gravar todas as combinações. Duas listas de 100 elementos produziriam 10 mil chaves para um só documento. O MongoDB recusa:
+
+```text
+db.pp.createIndex({ a: 1, b: 1 })
+db.pp.insertOne({ a: [1, 2], b: [3, 4] })
+
+cannot index parallel arrays [b] [a]
+```
+
+A verificação acontece enquanto as chaves são geradas. A primeira lista encontrada é guardada, e uma segunda, diferente dela, causa o erro:
+
+```cpp mongo="mongo/db/index/btree_key_generator.cpp:441,442,443,444,445,446,447,448,449" {3,6,8}
+} else if (e.type() == BSONType::array) {
+    arrIdxs.insert(i);
+    if (arrElt.eoo()) {
+        // we only expand arrays on a single path -- track the path here
+        arrElt = e;
+    } else if (e.rawdata() != arrElt.rawdata()) {
+        // enforce single array path here
+        assertParallelArrays(e.fieldName(), arrElt.fieldName());
+    }
+```
+
+Dois campos dentro da *mesma* lista são permitidos. Um índice sobre `{ 'itens.sku': 1, 'itens.qtd': 1 }` gera uma chave por item, com os dois valores daquele item, e atende bem ao `$elemMatch`.
+
+## O custo nas escritas
+
+Uma lista com mil elementos gera mil chaves. Inserir esse documento exige mil gravações no índice, e apagá-lo, outras mil. Acrescentar um elemento grava só a chave nova, porque o servidor compara as chaves de antes e de depois.
+
+Listas grandes e indexadas são uma causa frequente de escritas lentas. Assim como no limite de 16 MB, a pergunta a fazer é se a lista tem um tamanho máximo conhecido.
+
+<Sources>
+<Src p="mongo/db/index/btree_key_generator.cpp#L384-L619">A geração das chaves de uma lista</Src>
+<Src p="mongo/db/index/multikey_paths.cpp">O registro de quais campos contêm listas</Src>
+</Sources>
