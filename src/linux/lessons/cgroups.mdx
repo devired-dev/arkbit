@@ -1,0 +1,107 @@
+---
+title: "Limites por grupo: memory cgroups"
+part: 5
+order: 30
+description: "Contêineres e serviços recebem uma parte da memória por meio de grupos de processos. Esta lição mostra como cada página é cobrada do grupo certo e o que acontece quando um grupo chega ao limite."
+quiz:
+  question: "Dois contêineres leem o mesmo arquivo. De qual deles é cobrada a memória que o arquivo ocupa no page cache?"
+  options:
+    - text: "Metade de cada um."
+      correct: false
+      why: "Dividir exigiria acompanhar todos os usuários de cada página. O kernel guarda um único dono por folio."
+    - text: "De nenhum, porque é memória do sistema."
+      correct: false
+      why: "O page cache é cobrado. Se não fosse, um contêiner poderia ocupar a RAM inteira só lendo arquivos."
+    - text: "De quem leu cada página primeiro."
+      correct: true
+      why: "A cobrança é feita quando a página entra na memória. O segundo contêiner usa a mesma página sem pagar por ela."
+---
+
+## Grupos de processos
+
+Em um servidor com dezenas de serviços, um único com defeito poderia consumir toda a memória e prejudicar os demais. Os **control groups**, ou cgroups, permitem reunir processos em grupos e impor limites a cada um. Os grupos formam uma árvore, e o que um filho consome também conta para o pai. O `systemd` cria um para cada serviço, e o Docker e o Kubernetes, um para cada contêiner.
+
+Os limites são arquivos. Escrever `64M` em `memory.max`, no diretório do grupo, é suficiente.
+
+## Cobrar uma página
+
+Cada vez que uma página é entregue a um programa, ou entra no page cache, ela é cobrada do grupo do processo que a pediu. A ficha da página guarda o grupo que pagou por ela, e o valor é descontado da conta desse grupo quando a página é liberada.
+
+Somar um contador compartilhado a cada página seria lento em máquinas com muitas CPUs. A solução é a mesma usada pelo SLUB e pelas listas de páginas, um estoque por CPU. A CPU cobra do grupo 64 páginas de uma vez e guarda a diferença como um saldo. Os pedidos seguintes feitos nessa CPU consomem o saldo, sem tocar no contador compartilhado:
+
+```c lx="mm/memcontrol.c:2661,2662,0,2671,2672,0,2681,2682,2683" {1,4,7,8}
+if (consume_stock(memcg, nr_pages))
+    return 0;
+    // ...
+    if (page_counter_try_charge(&memcg->memory, batch, &counter))
+        goto done_restock;
+// ...
+if (batch > nr_pages) {
+    batch = nr_pages;
+    goto retry;
+```
+
+Se o lote inteiro não couber no limite, o kernel tenta cobrar só o necessário.
+
+Os objetos do SLUB também são cobrados. Vários grupos podem ter objetos no mesmo slab, então a conta é feita por objeto, em bytes, com os dados auxiliares mencionados na lição sobre as variantes do `kmalloc`. Até 2020, cada grupo tinha o seu próprio conjunto de caches, e servidores com muitos contêineres gastavam uma boa parte da memória em slabs quase vazios.
+
+## Chegar ao limite
+
+<Diagram id="lx-cgroup">
+Os quatro arquivos de configuração e o que acontece quando o consumo passa por cada um.
+</Diagram>
+
+<Terms>
+<Term name="memory.min">Essa quantidade nunca é recuperada, nem quando a máquina inteira está sem memória.</Term>
+<Term name="memory.low">Essa quantidade só é recuperada se não houver mais nada a recuperar nos outros grupos.</Term>
+<Term name="memory.high">Acima dela, os processos do grupo são obrigados a recuperar memória e passam a ser atrasados.</Term>
+<Term name="memory.max">O limite absoluto. Se não for possível liberar páginas do grupo, um processo dele é encerrado.</Term>
+</Terms>
+
+Quando a cobrança não cabe em `memory.max`, o kernel executa a recuperação direta, mas só sobre as páginas do grupo:
+
+```c lx="mm/memcontrol.c:2718,2719,0,2722,2723,0,2742,2743,0,2745,2746,0,2760,2761,0,2764" {1,4,5,13,16}
+nr_reclaimed = try_to_free_mem_cgroup_pages(mem_over_limit, nr_pages,
+                        gfp_mask, reclaim_options, NULL);
+// ...
+if (mem_cgroup_margin(mem_over_limit) >= nr_pages)
+    goto retry;
+// ...
+if (nr_reclaimed && nr_pages <= (1 << PAGE_ALLOC_COSTLY_ORDER))
+    goto retry;
+// ...
+if (nr_retries--)
+    goto retry;
+// ...
+if (mem_cgroup_oom(mem_over_limit, gfp_mask,
+           get_order(nr_pages * PAGE_SIZE))) {
+    // ...
+    goto retry;
+```
+
+A sequência é a mesma usada quando falta memória na máquina inteira. O kernel recupera páginas do grupo, tenta a cobrança de novo e, se ela continuar sem caber, encerra um processo do grupo. Cada grupo tem as suas próprias gerações de páginas, o que permite examinar só as dele.
+
+## Três limites, três comportamentos
+
+Um programa que escreve em 100 MB foi colocado em um grupo com `memory.max` de 64 MB e sem área de swap. Ele foi encerrado, e os arquivos do grupo contam o que houve:
+
+```text
+memory.peak        67.108.864 bytes
+memory.events      max 35   oom 1   oom_kill 1
+```
+
+Foram 35 tentativas que esbarraram no limite antes da decisão final. O pico foi de 64 MB exatos. No registro do sistema, a mensagem traz a palavra *cgroup*, o que permite distinguir esse caso da falta de memória na máquina toda.
+
+Com `memory.high` no lugar de `memory.max`, o resultado foi outro. O programa tentou escrever em 80 MB e ninguém foi encerrado, mas depois de 4 segundos ele ainda não havia terminado um trabalho que normalmente leva centésimos de segundo. Cada página acima do limite provoca uma pausa, e as pausas aumentam com o excesso. É um limite feito para ser observado por outro programa, que pode então decidir se aumenta a memória ou encerra o serviço.
+
+## O que entra na conta
+
+O arquivo `memory.current` costuma ser maior que a memória que os programas do contêiner dizem usar. Ele inclui o page cache dos arquivos que o grupo leu, as tabelas de páginas, as pilhas das threads no kernel e os objetos do SLUB. O arquivo `memory.stat` traz a divisão.
+
+Um contêiner que lê muitos arquivos, portanto, fica sempre perto do limite, e isso não é um problema: as páginas de arquivos saem quando os programas precisam de espaço. O valor que merece atenção é o `anon`, a memória dos programas, que não pode ser descartada sem uma área de swap.
+
+<Sources>
+<Src p="mm/memcontrol.c#L2645-L2852">A cobrança de páginas</Src>
+<Src p="mm/memcontrol.c#L3598-L3690">A cobrança de objetos</Src>
+<Src p="mm/vmscan.c#L5106-L5115">A proteção de um grupo</Src>
+</Sources>

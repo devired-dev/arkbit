@@ -1,0 +1,103 @@
+---
+title: "Nós e zonas"
+part: 3
+order: 11
+description: "Nem toda página física serve para todo uso. O kernel separa a RAM em zonas, conforme o endereço, e em nós, conforme a distância até cada processador. Esta lição mostra essa divisão em uma máquina real."
+quiz:
+  question: "Um pedido comum encontra a zona Normal quase cheia e pode recorrer à DMA32. Por que a DMA32 recusa o pedido mesmo tendo 10 mil páginas livres?"
+  options:
+    - text: "Porque páginas da DMA32 não podem ser usadas por programas."
+      correct: false
+      why: "Podem. Em uma máquina de 4 GB, a maior parte da memória está nela e é usada para tudo."
+    - text: "Porque cada zona só atende pedidos feitos em seu nome."
+      correct: false
+      why: "Um pedido pode usar a zona que pediu e todas as abaixo dela. É o que se chama de fallback."
+    - text: "Porque ela guarda uma parte para quem não pode usar outra zona."
+      correct: true
+      why: "O campo `protection` soma uma reserva à conta de pedidos que poderiam ter usado uma zona mais alta. Dispositivos limitados a 32 bits ainda conseguem usar essa memória."
+---
+
+## Endereços que o hardware alcança
+
+Quem lê e escreve na RAM não é só o processador. Placas de rede, controladores de disco e placas de vídeo transferem dados diretamente, em uma operação chamada **DMA**. Alguns desses dispositivos têm uma limitação: só conseguem indicar endereços físicos de 32 bits, o que corresponde aos primeiros 4 GB. Dispositivos muito antigos só alcançam 16 MB.
+
+O kernel precisa reservar memória nesses endereços para quem não pode usar outra. Ele divide as páginas em **zonas**:
+
+<Terms>
+<Term name="DMA">Os primeiros 16 MB, para dispositivos da época do barramento ISA.</Term>
+<Term name="DMA32">Até 4 GB, para dispositivos que usam endereços de 32 bits.</Term>
+<Term name="Normal">O restante, sem limitação.</Term>
+<Term name="Movable">Uma zona opcional, só com páginas que podem trocar de lugar. Serve para quem quer remover pentes de memória com a máquina ligada.</Term>
+</Terms>
+
+<Diagram id="lx-zonas">
+As páginas de uma máquina de 16 GB por zona. Cada quadrado vale 128 MB.
+</Diagram>
+
+Esta é a divisão real da máquina, tirada de `/proc/zoneinfo`:
+
+```text
+zona       páginas administradas      tamanho
+DMA                        3.843        15 MB
+DMA32                    724.856       2,8 GB
+Normal                 3.197.850      12,2 GB
+```
+
+A DMA32 tem menos de 4 GB porque uma parte dos endereços abaixo desse limite pertence a dispositivos, e não à RAM.
+
+## A ordem de preferência
+
+Cada pedido de páginas informa a zona mais alta que pode usar, e também aceita qualquer zona abaixo dela. Um pedido comum informa a Normal. O kernel tenta as zonas da mais alta para a mais baixa, para poupar as baixas, que são as únicas que servem aos dispositivos limitados. Se a Normal não tiver páginas, ele passa para a DMA32 e depois para a DMA. Essa lista é montada quando a máquina liga.
+
+O risco dessa ordem é que pedidos comuns esgotem as zonas baixas, deixando sem memória quem só pode usá-las. A proteção está em `protection`, uma linha de números no mesmo arquivo:
+
+```text
+Node 0, zone      DMA    protection: (0, 2831, 15323, 15323, 15323)
+Node 0, zone    DMA32    protection: (0, 0, 12491, 12491, 12491)
+Node 0, zone   Normal    protection: (0, 0, 0, 0, 0)
+```
+
+Cada coluna corresponde à zona mais alta que o pedido aceitaria. Um pedido que poderia usar a Normal (terceira coluna) só consegue páginas da DMA32 se restarem livres nela mais de 12.491 páginas além do limite mínimo da zona. Para um pedido feito especificamente para a DMA32, a segunda coluna vale zero, e não há reserva. O valor é a quantidade de páginas das zonas mais altas dividida por 256. Aqui, são as 3.197.850 páginas da Normal.
+
+A conta é aplicada em uma única comparação, que aparecerá de novo na lição sobre os limites de cada zona:
+
+```c lx="mm/page_alloc.c:3642,3643" {1}
+if (free_pages <= min + z->lowmem_reserve[highest_zoneidx])
+    return false;
+```
+
+## Nós
+
+Em servidores com mais de um processador, cada um tem bancos de memória ligados a ele. Todos os processadores acessam toda a memória, mas o acesso à memória ligada a outro processador leva mais tempo, porque o pedido precisa atravessar a conexão entre eles. Essa organização se chama **NUMA**, e cada conjunto de processador e memória é um **nó**.
+
+Para o Linux, cada nó tem as próprias zonas, as próprias listas de páginas livres e a própria thread de recuperação de memória. Um computador comum tem um nó só, e é por isso que os arquivos mostram `Node 0` em todas as linhas.
+
+A regra padrão é alocar no nó da CPU que fez o pedido. Se esse nó não tiver memória livre, o kernel tenta os outros, do mais próximo ao mais distante. Como a página é entregue no primeiro acesso, o que decide o lugar é a CPU em que a thread estava naquele instante. Um programa que prepara todos os dados em uma única thread e depois os processa em várias acaba com a memória toda em um nó, e parte das threads fica sempre com acessos lentos.
+
+<Diagram id="lx-nos">
+Uma máquina com dois nós. A CPU 0 lê a própria memória diretamente, e a do outro nó passa pela conexão entre os processadores.
+</Diagram>
+
+O kernel tenta corrigir casos assim. De tempos em tempos, ele retira a permissão de acesso de algumas páginas do processo, e as faltas causadas por isso mostram qual CPU está usando cada uma. Páginas muito usadas por outro nó são copiadas para lá. Esse mecanismo se chama *NUMA balancing*. Quem precisa de controle exato pode fixar as escolhas com o comando `numactl`.
+
+## Os contadores de cada zona
+
+Para encerrar, um trecho do mesmo arquivo com o que as próximas lições vão explicar:
+
+```text
+Node 0, zone   Normal
+  pages free     240562
+        min      13838
+        low      17297
+        high     20756
+        spanned  3269376
+        managed  3197850
+```
+
+A linha `spanned` é a distância entre a primeira e a última página da zona, e `managed` é quantas delas o alocador administra. A diferença são as fichas das páginas, o próprio kernel e outras reservas feitas antes de o alocador começar a funcionar. Já `min`, `low` e `high` são os limites que decidem quando o kernel deve começar a recuperar memória.
+
+<Sources>
+<Src p="include/linux/mmzone.h#L979-L1140">A struct zone</Src>
+<Src p="mm/page_alloc.c#L219-L260">As zonas e a proporção da reserva</Src>
+<Src p="mm/page_alloc.c#L5862-L5934">A ordem em que nós e zonas são tentados</Src>
+</Sources>

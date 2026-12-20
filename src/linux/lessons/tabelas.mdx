@@ -1,0 +1,116 @@
+---
+title: "Tabelas de páginas"
+part: 1
+order: 3
+description: "O processador traduz cada endereço virtual com quatro consultas a tabelas montadas pelo kernel. Esta lição divide um endereço em partes e percorre essas tabelas, e traz um laboratório para fazer o mesmo com outros endereços."
+quiz:
+  question: "Dois endereços virtuais estão a 4 kB de distância, dentro da mesma região. O que costuma mudar entre as traduções dos dois?"
+  options:
+    - text: "Só o índice da última tabela."
+      correct: true
+      why: "Cada entrada da última tabela cobre 4 kB, então o vizinho usa a entrada seguinte. As três tabelas anteriores são as mesmas, a não ser quando o primeiro está na entrada 511."
+    - text: "Os quatro índices."
+      correct: false
+      why: "O índice do primeiro nível só muda a cada 512 GB. Para endereços próximos, quase todo o caminho é compartilhado."
+    - text: "Só a posição dentro da página."
+      correct: false
+      why: "A posição dentro da página é o que muda entre dois endereços da mesma página. A 4 kB de distância, a posição é igual e a página é outra."
+---
+
+## Uma tabela grande demais
+
+A tradução precisa responder a uma pergunta: a qual página física corresponde cada página virtual? A solução mais simples seria uma lista com uma resposta para cada página virtual. Com 256 TB de endereços e 8 bytes por resposta, essa lista ocuparia 512 GB para cada processo, quase toda vazia.
+
+O processador usa uma árvore. A primeira tabela divide o espaço em 512 partes de 512 GB e, para cada uma, guarda o endereço de outra tabela, que divide aquela parte em 512 pedaços menores. São quatro níveis até chegar a uma página de 4 kB. Quando uma parte inteira do espaço não é usada, a entrada dela fica vazia, e nenhuma tabela abaixo precisa existir.
+
+<Diagram id="lx-walk">
+A tradução do endereço `7f66b514b07b`. Cada tabela é escolhida pela anterior, e cada índice sai do próprio endereço.
+</Diagram>
+
+Cada tabela tem 512 entradas de 8 bytes, o que dá exatamente 4.096 bytes. Uma tabela ocupa, portanto, uma página física como qualquer outra.
+
+## As partes de um endereço
+
+Para escolher uma entre 512 entradas são necessários 9 bits. Os 48 bits do endereço são divididos em quatro índices de 9 bits, e os 12 que sobram indicam a posição dentro da página:
+
+```text
+7f66b514b07b
+
+PGD   bits 39 a 47   254     cada entrada cobre 512 GB
+PUD   bits 30 a 38   410     cada entrada cobre 1 GB
+PMD   bits 21 a 29   424     cada entrada cobre 2 MB
+PTE   bits 12 a 20   331     cada entrada cobre 4 kB
+posição  0 a 11      123     o byte dentro da página
+```
+
+Os nomes são os que o kernel usa para os quatro níveis. O código que calcula um índice desloca o endereço e descarta o que vem acima:
+
+```c lx="include/linux/pgtable.h:71"
+#define pgd_index(a)  (((a) >> PGDIR_SHIFT) & (PTRS_PER_PGD - 1))
+```
+
+Com 57 bits de endereço há um quinto nível, o P4D, entre o PGD e o PUD. O código do kernel sempre passa por ele, e nas máquinas de quatro níveis essa etapa não faz nada.
+
+## Percorrer e criar
+
+Ao acessar a memória, quem percorre as tabelas é o processador, sem ajuda do kernel. Ele começa pelo endereço físico da primeira, que fica guardado em um registrador chamado `CR3`. Cada processo tem a sua primeira tabela, e trocar de processo inclui trocar o valor de `CR3`.
+
+O kernel percorre as mesmas tabelas quando precisa alterá-las. Este é o caminho feito durante uma falta de página:
+
+```c lx="mm/memory.c:6621,6622,6623,6624,0,6626,6627,6628,0,6656,6657,6658,0,6707" {1,2,6,10,14}
+pgd = pgd_offset(mm, address);
+p4d = p4d_alloc(mm, pgd, address);
+if (!p4d)
+    return VM_FAULT_OOM;
+// ...
+vmf.pud = pud_alloc(mm, p4d, address);
+if (!vmf.pud)
+    return VM_FAULT_OOM;
+// ...
+vmf.pmd = pmd_alloc(mm, vmf.pud, address);
+if (!vmf.pmd)
+    return VM_FAULT_OOM;
+// ...
+return handle_pte_fault(&vmf);
+```
+
+As funções terminadas em `_alloc` devolvem a tabela do nível seguinte e, se ela ainda não existir, criam uma. Criar uma tabela exige uma página física, e por isso qualquer dessas funções pode falhar por falta de memória. A árvore cresce à medida que o processo usa endereços novos, e o custo disso aparece no campo `VmPTE` de `/proc/<pid>/status`. No teste da primeira lição, escrever em mil páginas seguidas aumentou esse valor em 12 kB, ou três tabelas. Cada tabela do último nível cobre 2 MB, e por isso 1 GB em uso exige cerca de 2 MB só de tabelas.
+
+## O que há em uma entrada
+
+Uma entrada tem 64 bits. Os do meio guardam o número da página física, e os das pontas guardam permissões e marcas:
+
+<Diagram id="lx-pte">
+Os 64 bits de uma entrada do último nível. O bit 0 está à esquerda.
+</Diagram>
+
+As marcas têm nomes no código do kernel:
+
+```c lx="arch/x86/include/asm/pgtable_types.h:10,11,12,0,15,16,0,30" {1,2,5,6}
+#define _PAGE_BIT_PRESENT   0   /* is present */
+#define _PAGE_BIT_RW        1   /* writeable */
+#define _PAGE_BIT_USER      2   /* userspace addressable */
+// ...
+#define _PAGE_BIT_ACCESSED  5   /* was accessed (raised by CPU) */
+#define _PAGE_BIT_DIRTY     6   /* was written to (raised by CPU) */
+// ...
+#define _PAGE_BIT_NX        63  /* No execute: only valid after cpuid check */
+```
+
+Duas delas são escritas pelo processador. Em qualquer acesso a um endereço da página, o processador liga o bit `ACCESSED`. Se o acesso for uma escrita, liga também o bit `DIRTY`. O kernel consulta e apaga esses bits para descobrir quais páginas estão em uso, e toda a parte 5 depende disso.
+
+O bit `PRESENT` decide se a entrada vale. Se ele estiver desligado, o processador gera uma falta de página e ignora os outros 63 bits. O kernel aproveita esse espaço para as próprias anotações, como a posição da área de swap em que o conteúdo da página foi gravado.
+
+## Experimente
+
+O laboratório abaixo usa o processo mostrado na lição anterior. Escolha um endereço e observe os índices. Depois some valores a ele e veja qual nível muda.
+
+<WalkLab />
+
+Somar 4 kB avança uma entrada no último nível. Somar 2 MB avança uma entrada no terceiro nível, o PMD, e com isso a tabela do último nível passa a ser outra. Os botões também levam a endereços sem tradução, e nesses casos o laboratório mostra em que ponto o processador para.
+
+<Sources>
+<Src p="mm/memory.c#L6604-L6708">O caminho pelas tabelas em uma falta de página</Src>
+<Src p="arch/x86/include/asm/pgtable_types.h#L10-L30">Os bits de uma entrada</Src>
+<Src p="include/linux/pgtable.h#L62-L73">O cálculo dos índices</Src>
+</Sources>

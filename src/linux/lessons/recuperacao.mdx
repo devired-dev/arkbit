@@ -1,0 +1,146 @@
+---
+title: "kswapd e a recuperação direta"
+part: 5
+order: 27
+description: "A memória pode ser recuperada com antecedência, por uma thread do kernel, ou na hora do aperto, pelo próprio programa que fez o pedido. Esta lição acompanha as duas formas e o que acontece com cada página escolhida."
+quiz:
+  question: "Os contadores de uma máquina mostram `pgsteal_direct` crescendo quase tão rápido quanto `pgsteal_kswapd`. O que isso indica?"
+  options:
+    - text: "Que os programas estão parando para liberar memória."
+      correct: true
+      why: "A recuperação direta é feita dentro do pedido de memória, e o programa espera. Um valor alto indica que a kswapd não está dando conta."
+    - text: "Que o kernel está funcionando como deveria."
+      correct: false
+      why: "O esperado é que a kswapd faça quase todo o trabalho. No uso normal do computador medido, a recuperação direta ficou em 2%."
+    - text: "Que a área de swap está cheia."
+      correct: false
+      why: "Os contadores somam páginas de qualquer tipo, inclusive de arquivos, que nem usam a área de swap."
+---
+
+## Com antecedência
+
+**Recuperar** uma página é retirá-la do uso que ela tem no momento, sem perder dados, e devolvê-la ao buddy. Esta lição trata de quem faz esse trabalho e de quando ele é feito.
+
+Cada nó NUMA tem uma thread do kernel chamada **kswapd**. Ela passa a maior parte do tempo dormindo. Como visto na lição sobre os limites das zonas, um pedido de páginas que encontra menos memória livre que o limite *low* a acorda. O laço principal é simples:
+
+```c lx="mm/vmscan.c:7517,0,7525,7526,0,7555,7556,0,7559" {3,6}
+for ( ; ; ) {
+    // ...
+    kswapd_try_to_sleep(pgdat, alloc_order, reclaim_order,
+                highest_zoneidx);
+    // ...
+    reclaim_order = balance_pgdat(pgdat, alloc_order,
+                    highest_zoneidx);
+// ...
+}
+```
+
+A função `balance_pgdat` trabalha até que a memória livre volte ao limite *high*. A distância entre os dois limites evita que a thread acorde e durma a cada poucas páginas:
+
+```c lx="mm/vmscan.c:7196,0,7233,0,7244,7245,0,7279,7280,0,7313,7314,7315" {1,3,6,8,11,12}
+do {
+    // ...
+    balanced = pgdat_balanced(pgdat, sc.order, highest_zoneidx);
+    // ...
+    if (!nr_boost_reclaim && balanced)
+        goto out;
+    // ...
+    if (kswapd_shrink_node(pgdat, &sc))
+        raise_priority = false;
+    // ...
+    if (raise_priority || !nr_reclaimed)
+        sc.priority--;
+} while (sc.priority >= 1);
+```
+
+## A prioridade
+
+O número `priority` controla o esforço. Ele começa em 12, e cada volta examina uma fração das páginas igual ao total dividido por 2 elevado à prioridade. Na primeira volta, a fração é de 1 página em cada 4.096. Se as páginas examinadas não renderem o suficiente, a prioridade diminui, e a fração dobra. Quando chega perto de zero, o kernel examina tudo.
+
+Essa progressão serve para gastar pouco quando há muitas páginas fáceis e, ao mesmo tempo, dar a garantia de que todas serão examinadas antes de o kernel desistir.
+
+## Na hora do pedido
+
+Se os programas pedem memória mais depressa do que a kswapd libera, a quantidade livre cai até o limite *min*. A partir daí, quem pede precisa ajudar. Antes de receber a página, o programa executa ele mesmo o código de recuperação. Isso se chama **recuperação direta**:
+
+```c lx="mm/vmscan.c:6560,0,6565,0,6567,6568,0,6572" {3,5,6,8}
+do {
+    // ...
+    shrink_zones(zonelist, sc);
+    // ...
+    if (sc->nr_reclaimed >= sc->nr_to_reclaim)
+        break;
+// ...
+} while (--sc->priority >= 0);
+```
+
+A meta é recuperar 32 páginas, uma quantidade pequena, para que o programa volte logo ao que fazia. Ainda assim, ele fica parado enquanto isso, e a demora aparece como lentidão em um ponto qualquer do código, talvez em uma simples escrita em uma variável.
+
+<Diagram id="lx-pressao">
+A memória livre durante um pico de uso. A kswapd trabalha em segundo plano, e o programa só para quando o limite mínimo é atingido.
+</Diagram>
+
+Os contadores de `/proc/vmstat` mostram a divisão do trabalho. No computador usado nas medições, em uso comum, a kswapd havia recuperado 2,44 milhões de páginas, e a recuperação direta, 53 mil. Em uma máquina virtual com 512 MB, levada ao limite por um programa que escreveu 600 MB, a kswapd recuperou 41.902 páginas, e a recuperação direta, 14.876.
+
+## O destino de cada página
+
+As páginas escolhidas passam pela função `shrink_folio_list`, que decide o que fazer com cada uma:
+
+<Diagram id="lx-destino">
+As decisões para cada página da geração mais velha.
+</Diagram>
+
+<Terms>
+<Term name="usada há pouco">A página volta para uma geração nova.</Term>
+<Term name="anônima">Precisa de um lugar na área de swap. Em um sistema sem área de swap, as páginas anônimas nem são examinadas.</Term>
+<Term name="presente em tabelas">A tradução é retirada de todos os processos que a usam. A próxima lição mostra como eles são encontrados.</Term>
+<Term name="suja, de arquivo">Volta para a lista com uma marca, e a gravação fica a cargo das threads que gravam arquivos no disco. Quando a gravação termina, a página pode ser recuperada.</Term>
+<Term name="suja, anônima">É gravada na área de swap pela própria função `shrink_folio_list`.</Term>
+<Term name="limpa e sem uso">Sai do page cache e vai para o buddy.</Term>
+</Terms>
+
+Os passos finais, no código:
+
+```c lx="mm/vmscan.c:1495,1496,1497,0,1505,0,1508,1509,1510,1511,1512" {1,5,7,9,10}
+} else if (!mapping || !__remove_mapping(mapping, folio, true,
+                     sc->target_mem_cgroup))
+    goto keep_locked;
+// ...
+nr_reclaimed += nr_pages;
+// ...
+if (folio_batch_add(&free_folios, folio) == 0) {
+    mem_cgroup_uncharge_folios(&free_folios);
+    try_to_unmap_flush();
+    free_unref_folios(&free_folios);
+}
+```
+
+As páginas são devolvidas em lotes, e a limpeza da TLB também. Retirar a tradução de 31 páginas e avisar as outras CPUs uma só vez custa muito menos do que avisar a cada página.
+
+## O custo medido
+
+O teste com 512 MB de RAM e uma área de swap mostra o quanto o kernel consegue esticar a memória. O programa escreveu em 600 MB e terminou em 650 milissegundos:
+
+```text
+memória do programa na RAM             392 MB
+memória do programa na área de swap    209 MB
+páginas gravadas na área de swap      57.041
+páginas lidas de volta                    521
+páginas examinadas                    106.840
+páginas recuperadas                    56.778
+```
+
+Pouco mais da metade das páginas examinadas foi recuperada. Essa proporção é um bom indicador de saúde. Quando ela cai muito, o kernel está examinando muitas páginas para encontrar poucas que possam sair, e quase tudo na memória está em uso.
+
+## O limite da utilidade
+
+Se a soma do que todos os programas usam ao mesmo tempo for maior que a RAM, nenhuma escolha de página funciona. Cada página retirada é pedida de volta logo em seguida, e o sistema gasta o tempo trocando páginas. Essa condição se chama **thrashing**. A máquina parece travada, embora continue trabalhando.
+
+Para reconhecê-la, o kernel mede quanto tempo os programas passam esperando por memória, informação chamada de **PSI**, de *pressure stall information*. O arquivo `/proc/pressure/memory` mostra a porcentagem do tempo em que alguma tarefa esteve parada, nos últimos 10, 60 e 300 segundos. Programas como o `systemd-oomd` leem esse número e encerram serviços antes que o computador pare de responder.
+
+<Sources>
+<Src p="mm/vmscan.c#L7157-L7378">O trabalho da kswapd</Src>
+<Src p="mm/vmscan.c#L7492-L7564">O laço da thread</Src>
+<Src p="mm/vmscan.c#L6547-L6642">A recuperação direta</Src>
+<Src p="mm/vmscan.c#L1058-L1587">A decisão sobre cada página</Src>
+</Sources>

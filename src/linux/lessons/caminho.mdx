@@ -1,0 +1,91 @@
+---
+title: "O caminho de um pedido de memória"
+part: 1
+order: 1
+description: "Um programa chama malloc e recebe um ponteiro. Esta lição segue esse pedido até a memória física e apresenta os alocadores que aparecem no resto da trilha."
+quiz:
+  question: "Um programa pede 1 GB com `mmap` e ainda não escreveu nada nele. Quanta RAM esse pedido ocupou?"
+  options:
+    - text: "1 GB, reservado no momento da chamada."
+      correct: false
+      why: "A chamada só registra que a faixa de endereços pertence ao processo. No teste da lição, ela levou 10 microssegundos, tempo insuficiente para preparar 262 mil páginas."
+    - text: "Metade, porque o kernel adianta uma parte."
+      correct: false
+      why: "O kernel não adianta páginas de memória comum em um `mmap` sem opções especiais. Cada página é entregue no primeiro acesso."
+    - text: "Quase nada."
+      correct: true
+      why: "O kernel criou um registro de menos de 200 bytes para descrever a faixa. As páginas são entregues uma a uma, quando o programa as acessa pela primeira vez."
+---
+
+## Dois tipos de memória
+
+A memória RAM de um computador é uma sequência de bytes numerados. O número de cada byte é o seu **endereço físico**. Se os programas usassem esses números diretamente, qualquer um deles poderia ler e alterar os dados dos outros, e dois programas que escolhessem o mesmo endereço entrariam em conflito.
+
+Por isso os programas trabalham com outra numeração, a dos **endereços virtuais**. Cada processo tem a sua. O endereço `0x7f66b514b07b` pode existir em dois processos ao mesmo tempo e levar a lugares diferentes da RAM, ou existir em um e ser inválido no outro. A tradução entre as duas numerações é feita pelo processador, a cada acesso, com tabelas preparadas pelo **kernel**, que é o núcleo do sistema operacional.
+
+A tradução não é feita byte a byte. A memória é dividida em blocos de 4.096 bytes, chamados **páginas**, e cada página virtual é associada a uma página física. Quase tudo nesta trilha é contado em páginas.
+
+## O pedido de um programa
+
+Em C, um programa pede memória com `malloc`. Essa função não faz parte do kernel. Ela pertence à biblioteca C, roda dentro do próprio programa e administra um estoque de memória que já foi obtido antes. Quando o estoque acaba, a biblioteca faz uma **chamada de sistema**, ou seja, transfere a execução para o kernel com um pedido. Para memória, as chamadas são `brk` e `mmap`.
+
+<Diagram id="lx-caminho">
+Os dois caminhos que levam a uma página física. O de cima é o de um programa, e o de baixo é o do próprio kernel.
+</Diagram>
+
+O kernel responde a esse pedido de um jeito que costuma surpreender: ele anota que a faixa de endereços agora pertence ao processo e retorna, sem entregar nenhuma página. O efeito pode ser medido. Um programa de teste pediu 1 GB com `mmap` e depois escreveu em mil das páginas recebidas:
+
+```text
+                             tempo       VmSize        VmRSS
+antes                                  2.596 kB     1.788 kB
+depois do mmap de 1 GB       10 µs  1.051.172 kB     1.856 kB
+1.000 páginas escritas                               5.856 kB
+```
+
+`VmSize` é o tamanho do espaço de endereços do processo, e `VmRSS` é a memória física que ele ocupa de fato. O `mmap` aumentou o `VmSize` em 1 GB e quase não alterou o `VmRSS`. Depois que o programa escreveu em mil páginas, o `VmRSS` cresceu exatamente 4.000 kB, que são mil páginas de 4 kB.
+
+A entrega acontece no primeiro acesso. O processador tenta traduzir o endereço, não encontra uma página associada a ele e interrompe o programa. Essa interrupção se chama **page fault**, ou falta de página. O kernel então procura uma página física livre, preenche essa página com zeros, associa a página ao endereço e devolve o controle ao programa, que repete a mesma instrução sem saber que foi interrompido. Nesse teste, as mil escritas causaram mil faltas.
+
+## O alocador de páginas
+
+Nos dois caminhos do diagrama, as páginas físicas vêm do mesmo lugar: o **alocador de páginas**, conhecido pelo nome do método que usa, **buddy**. Ele sabe quais páginas da RAM estão livres e as entrega em blocos de 1, 2, 4, 8 páginas e assim por diante, até 1.024.
+
+O buddy não trabalha com quantidades menores que uma página. Para um programa isso não é problema, porque o `malloc` divide as páginas em pedaços dentro do próprio processo. Já o kernel precisa de outra solução para si mesmo.
+
+## Os pedidos do próprio kernel
+
+O kernel é um programa grande, e também cria objetos na memória. Cada processo tem uma estrutura que o descreve. Cada arquivo aberto, cada conexão de rede e cada nome de arquivo recente também. A maioria desses objetos ocupa entre 32 e 1.000 bytes, e entregar uma página de 4.096 bytes para cada um desperdiçaria quase tudo.
+
+O alocador que resolve esse problema se chama **SLUB**. Ele pede páginas ao buddy, divide cada bloco em pedaços do mesmo tamanho e entrega os pedaços. O resto do kernel chega até ele por funções como `kmalloc`, que lembra o `malloc` dos programas:
+
+```text
+kmalloc(13)    -> 16 bytes
+kmalloc(100)   -> 128 bytes
+kmalloc(600)   -> 1.024 bytes
+kmalloc(8193)  -> 16.384 bytes, direto do alocador de páginas
+```
+
+Essa saída veio de um pequeno módulo carregado no kernel 7.3. O SLUB arredonda cada pedido para um dos tamanhos que mantém prontos, e o que passa de 8 kB vai direto ao buddy. Na máquina usada nesta trilha, com 16 GB de RAM, os objetos do SLUB ocupavam 2 GB no momento da medição.
+
+## Memória que volta
+
+A RAM é sempre menor do que aquilo que os programas e o kernel gostariam de guardar. Por isso, além de entregar páginas, o kernel também precisa recuperá-las. Arquivos lidos do disco ficam na memória enquanto há espaço e são descartados quando outro pedido precisa desse espaço. Dados de programas parados podem ser gravados em um espaço separado para isso, em geral no disco, chamado **área de swap**. Quando nada disso basta, o kernel encerra um processo para liberar a memória dele.
+
+<Terms>
+<Term name="página">Um bloco de 4.096 bytes, a unidade em que a memória é traduzida e distribuída.</Term>
+<Term name="endereço virtual">O endereço que um programa usa. Cada processo tem o seu conjunto deles.</Term>
+<Term name="page fault">A interrupção que ocorre quando o programa acessa um endereço sem página associada. É nela que a maior parte da memória é entregue.</Term>
+<Term name="buddy">O alocador de páginas físicas. Entrega blocos de 1 a 1.024 páginas seguidas.</Term>
+<Term name="SLUB">O alocador de objetos do kernel. Divide as páginas recebidas do buddy em pedaços pequenos.</Term>
+</Terms>
+
+As próximas lições seguem essa ordem: a tradução dos endereços, a memória de um processo, o buddy, o SLUB e, por último, o que acontece quando a memória falta. O código citado é o do Linux 7.3, e as medições foram feitas nessa mesma versão. Quando o texto diz "o computador usado nas medições", trata-se sempre da mesma máquina física, com 16 GB de RAM e 12 CPUs. Os testes que precisavam de um ambiente controlado foram feitos em uma máquina virtual, e nesses casos o texto avisa.
+
+As unidades seguem a convenção do próprio kernel: 1 kB são 1.024 bytes, 1 MB são 1.024 kB e 1 GB são 1.024 MB. Pela mesma conta, uma máquina vendida com 16 GB mostra um pouco menos em `MemTotal`, porque uma parte da RAM é separada antes de o kernel começar a administrá-la.
+
+<Sources>
+<Src p="mm/mmap.c#L338-L579">O registro de uma faixa de endereços</Src>
+<Src p="mm/memory.c#L5427-L5530">A entrega de uma página no primeiro acesso</Src>
+<Src p="mm/page_alloc.c#L5383-L5463">O alocador de páginas</Src>
+<Src p="mm/slub.c#L5394-L5417">A entrada do kmalloc</Src>
+</Sources>

@@ -1,0 +1,117 @@
+---
+title: "Encontrar erros de memória"
+part: 4
+order: 23
+description: "Escrever fora de um objeto ou usá-lo depois de devolvido são erros que o SLUB não percebe em uso normal. Esta lição provoca três deles em uma máquina virtual e mostra como ler os relatórios que o kernel produz quando a depuração está ligada."
+quiz:
+  question: "Um relatório mostra o conteúdo de um objeto livre com vários bytes `6b` e um byte `41` no meio. O que ele indica?"
+  options:
+    - text: "Alguém escreveu no objeto depois de devolvê-lo."
+      correct: true
+      why: "O SLUB preenche os objetos devolvidos com `6b`. Qualquer outro valor encontrado na entrega seguinte foi escrito enquanto ele estava livre."
+    - text: "Alguém escreveu além do fim do objeto."
+      correct: false
+      why: "Nesse caso, a alteração estaria nos bytes `cc` ou `bb` que cercam o objeto, e não no meio dele."
+    - text: "O objeto foi devolvido duas vezes."
+      correct: false
+      why: "A segunda devolução é detectada de outra forma, e o relatório diz que o objeto já estava livre."
+---
+
+## Erros silenciosos
+
+O SLUB confia em quem o usa. Se um trecho do kernel escreve dois bytes além do fim do objeto que pediu, o vizinho é alterado, e nada acontece naquele instante. O problema aparece minutos depois, em outro lugar, quando alguém usa o vizinho. O relatório de falha aponta para um código inocente.
+
+O kernel tem recursos para detectar esses erros mais perto da origem. Todos custam memória e tempo, e por isso vêm desligados ou em versões reduzidas.
+
+## A opção slab_debug
+
+O próprio SLUB inclui verificações que podem ser ligadas na inicialização, sem recompilar nada. A opção `slab_debug=FZPU` ativa quatro delas, uma por letra, em todos os caches. Também é possível escolher um só, com `slab_debug=FZPU,kmalloc-64`.
+
+<Terms>
+<Term name="F, verificações">Confere a coerência das listas e dos objetos a cada entrega e devolução.</Term>
+<Term name="Z, red zone">Cerca cada objeto com bytes de valor conhecido. Se mudarem, alguém escreveu fora do limite.</Term>
+<Term name="P, poison">Preenche os objetos livres com um valor conhecido. Se mudar, alguém os usou depois de devolver.</Term>
+<Term name="U, usuário">Guarda qual código pediu e qual devolveu o objeto pela última vez.</Term>
+</Terms>
+
+<Diagram id="lx-redzone">
+Um objeto de 64 bytes com a depuração ligada. Cada quadrado vale 8 bytes.
+</Diagram>
+
+Com as quatro opções ativadas, cada objeto de 64 bytes passa a ocupar 256 bytes do slab. Os caches em depuração também deixam de usar sheaves, para que cada operação seja verificada, e todas passam pela trava do nó. O sistema fica visivelmente mais lento.
+
+## Escrever além do fim
+
+O primeiro teste pediu 50 bytes e escreveu na posição 52:
+
+```text
+BUG kmalloc-64 (Tainted: G OE): Object corrupt
+[kmalloc Redzone overwritten] 0xffff891301d6e874 @offset=2164.
+        First byte 0x41 instead of 0xcc
+Allocated in i+0x44c/0xff0 [slablab] age=0 cpu=3 pid=175
+
+Object  ffff891301d6e840: 6b 6b 6b 6b 6b 6b 6b 6b 6b 6b 6b 6b 6b 6b 6b 6b
+Object  ffff891301d6e850: 6b 6b 6b 6b 6b 6b 6b 6b 6b 6b 6b 6b 6b 6b 6b 6b
+Object  ffff891301d6e860: 6b 6b 6b 6b 6b 6b 6b 6b 6b 6b 6b 6b 6b 6b 6b 6b
+Object  ffff891301d6e870: 6b a5 cc cc 41 cc cc cc cc cc cc cc cc cc cc cc
+Redzone ffff891301d6e880: cc cc cc cc cc cc cc cc
+
+FIX kmalloc-64: Restoring kmalloc Redzone 0xffff891301d6e874=0xcc
+```
+
+O erro ficou dentro dos 64 bytes do pedaço, e em uso normal não causaria nenhum dano. Foi detectado porque o SLUB guarda o tamanho pedido e marca a sobra. Os bytes `6b` são o preenchimento de um objeto nunca escrito, e o `a5` marca o fim da parte pedida, na posição 49. A partir daí tudo deveria ser `cc`, e na posição 52 há um `41`. A linha `Allocated in` diz quem pediu o objeto.
+
+A verificação só acontece na devolução. O relatório mostra qual byte foi alterado e quem era o dono do objeto, mas não mostra qual código fez a escrita nem quando.
+
+## Usar depois de devolver
+
+O segundo teste devolveu um objeto de 64 bytes e escreveu na posição 10:
+
+```text
+BUG kmalloc-part-11-64 (Tainted: G B W OE): Object corrupt
+[Poison overwritten] 0xffff891301e4d64a @offset=1610.
+        First byte 0x41 instead of 0x6b
+Allocated in 0xffffffffc0a014d2 age=19 cpu=1 pid=181
+Freed in 0xffffffffc0a014dd age=19 cpu=1 pid=181
+
+Object  ffff891301e4d640: 6b 6b 6b 6b 6b 6b 6b 6b 6b 6b 41 6b 6b 6b 6b 6b
+```
+
+Agora há duas origens, a do pedido e a da devolução. O erro só foi notado 19 milissegundos depois, quando o objeto ia ser entregue a outro. Quem aparece na pilha de chamadas é o programa `bash`, que não tinha nada a ver com o caso: ele apenas pediu um objeto ao mesmo cache e recebeu o que estava corrompido. É um bom exemplo de por que as linhas `Allocated in` e `Freed in` importam mais que a pilha.
+
+## Devolver duas vezes
+
+O terceiro teste chamou `kfree` duas vezes com o mesmo ponteiro:
+
+```text
+BUG kmalloc-part-14-64 (Tainted: G B W OE): Object already free
+Allocated in i+0x5bf/0xff0 [slablab] age=0 cpu=2 pid=187
+Freed in i+0x5ca/0xff0 [slablab] age=0 cpu=2 pid=187
+
+FIX kmalloc-part-14-64: Object at 0xffff891302fde040 not freed
+```
+
+Sem a depuração, o mesmo ponteiro entraria duas vezes no sheaf, e dois pedidos futuros receberiam o mesmo objeto. Cada dono escreveria por cima dos dados do outro. Note também os nomes dos caches: os três testes pediram 64 bytes no mesmo módulo e caíram em três variantes do `kmalloc`, porque eram três pontos distintos do código.
+
+## KASAN
+
+O **KASAN** verifica cada acesso à memória no momento em que ocorre. O compilador insere uma conferência antes de cada leitura e escrita, e uma área à parte guarda, para cada 8 bytes, se eles podem ser acessados. Com isso, o relatório aponta a linha exata do erro. O preço é um oitavo da memória a mais para essa área e um kernel algumas vezes mais lento. Ele é usado em testes, e não em produção. Alguns processadores ARM têm suporte para fazer a conferência no próprio hardware, com custo bem menor.
+
+## KFENCE
+
+O **KFENCE** segue a direção oposta: é leve o bastante para ficar sempre ligado, e aceita deixar passar a maioria dos erros. A cada 100 milissegundos, um pedido ao SLUB é desviado para uma área especial, em que cada objeto fica sozinho em uma página, cercado por páginas inacessíveis. Um acesso fora do limite causa uma falta de página na hora. Ao ser devolvido, o objeto tem a própria página bloqueada, o que revela também o uso posterior.
+
+```c lx="mm/kfence/core.c:1175,1176,1177" {1,2}
+allocation_gate = atomic_inc_return(&kfence_allocation_gate);
+if (allocation_gate > 1)
+    return NULL;
+```
+
+O contador impede mais de um desvio por intervalo, e nos demais pedidos o custo é quase nulo. Em uma máquina só, a chance de flagrar um erro é pequena. Em milhares de servidores ligados por meses, os erros raros acabam aparecendo. As distribuições o habilitam por padrão, com espaço para 255 objetos.
+
+<Sources>
+<Src p="mm/slub.c#L1286-L1318">O preenchimento de um objeto</Src>
+<Src p="mm/slub.c#L1494-L1572">A verificação de um objeto</Src>
+<Src p="include/linux/poison.h#L36-L50">Os valores usados</Src>
+<Src p="mm/kfence/core.c#L1140-L1214">O desvio para o KFENCE</Src>
+</Sources>

@@ -1,0 +1,165 @@
+---
+title: "Devolver um objeto"
+part: 4
+order: 19
+description: "A devolução percorre os mesmos níveis no sentido contrário: primeiro o estoque da CPU, depois o barn e, por fim, o slab de onde o objeto saiu. Esta lição acompanha cada um deles."
+quiz:
+  question: "Um objeto foi devolvido com `kfree` e está em um sheaf. O slab de onde ele saiu pode ser devolvido ao buddy?"
+  options:
+    - text: "Sim, se todos os outros objetos estiverem livres."
+      correct: false
+      why: "O slab ainda conta esse objeto como em uso. Um ponteiro para ele está guardado no sheaf e pode ser entregue a qualquer momento."
+    - text: "Não, até que o sheaf seja esvaziado."
+      correct: true
+      why: "Só quando o objeto volta para a lista do slab é que o contador diminui. No teste da próxima lição, 720 objetos livres ficaram retidos dessa forma."
+    - text: "Sim, porque o `kfree` avisa o slab imediatamente."
+      correct: false
+      why: "O caminho rápido não toca no slab. É por isso que ele é rápido."
+---
+
+## O caminho rápido
+
+A devolução começa encontrando o cache a partir do endereço, como visto na lição sobre o `kmalloc`. Em seguida, duas condições decidem o caminho:
+
+```c lx="mm/slub.c:6512,6513,6514,6515" {1,4}
+if (likely(can_free_to_pcs(slab)) && likely(free_to_pcs(s, object, true)))
+    return;
+
+__slab_free(s, slab, object, object, 1, addr);
+```
+
+A primeira, `can_free_to_pcs`, verifica se o objeto veio do mesmo nó NUMA da CPU atual. Os sheaves de uma CPU devem conter só objetos próximos dela, para que os pedidos futuros recebam memória rápida. Em um computador de nó único, a condição é sempre satisfeita. A segunda grava o ponteiro no fim do vetor:
+
+```c lx="mm/slub.c:6019,6020,0,6022,0,6024,0,6026,6027,6028,6029,0,6031,0,6033" {6,12}
+if (!local_trylock(&s->cpu_sheaves->lock))
+    return false;
+// ...
+pcs = this_cpu_ptr(s->cpu_sheaves);
+// ...
+if (unlikely(pcs->main->size == s->sheaf_capacity)) {
+    // ...
+    pcs = __pcs_replace_full_main(s, pcs, allow_spin);
+    if (unlikely(!pcs))
+        return false;
+}
+// ...
+pcs->main->objects[pcs->main->size++] = object;
+// ...
+local_unlock(&s->cpu_sheaves->lock);
+```
+
+Em dez mil devoluções seguidas, o tempo médio na máquina virtual de teste ficou entre 16 e 27 nanossegundos.
+
+## Quando o vetor enche
+
+O `__pcs_replace_full_main` procura um sheaf com espaço. Se não há reserva, pega um vazio no barn. Se há um reserva vazio, troca os dois. Se o reserva também está cheio, leva o principal ao barn e recebe um vazio:
+
+```c lx="mm/slub.c:5915,5916,5917,5918,5919,5920,5921,0,5925,5926,5927,5928,0,5930,0,5932,5933,5934,5935,5936" {2,10,14,18}
+if (!pcs->spare) {
+    empty = barn_get_empty_sheaf(barn, allow_spin);
+    if (empty) {
+        pcs->spare = pcs->main;
+        pcs->main = empty;
+        return pcs;
+    }
+// ...
+if (pcs->spare->size < s->sheaf_capacity) {
+    swap(pcs->main, pcs->spare);
+    return pcs;
+}
+// ...
+empty = barn_replace_full_sheaf(barn, pcs->main, allow_spin);
+// ...
+if (!IS_ERR(empty)) {
+    stat(s, BARN_PUT);
+    pcs->main = empty;
+    return pcs;
+}
+```
+
+O barn aceita só 10 sheaves cheios. Acima disso, a CPU precisa esvaziar um deles:
+
+```c lx="mm/slub.c:5939,0,5941,0,5945,5946,0,5948,5949,5950" {1,3,8}
+if (PTR_ERR(empty) == -E2BIG && allow_spin) {
+    // ...
+    struct slab_sheaf *to_flush = pcs->spare;
+    // ...
+    pcs->spare = NULL;
+    local_unlock(&s->cpu_sheaves->lock);
+    // ...
+    sheaf_flush_unused(s, to_flush);
+    empty = to_flush;
+    goto got_empty;
+```
+
+É nesse ponto que os objetos voltam de fato para os slabs. O limite define quanta memória pode ficar parada: no máximo dez sheaves por nó e dois ou três por CPU, para cada cache.
+
+## De volta ao slab
+
+Ao esvaziar um sheaf, o SLUB agrupa os objetos que pertencem ao mesmo slab e devolve cada grupo de uma vez. Os objetos de outro nó, que não puderam usar o caminho rápido, também chegam aqui, um por um. A função é `__slab_free`:
+
+```c lx="mm/slub.c:5742,5743,0,5745,0,5747,0,5749,5750,5751,0,5758,0,5774" {4,6,8,10,12,14}
+    old.freelist = slab->freelist;
+    old.counters = slab->counters;
+    // ...
+    was_full = (old.freelist == NULL);
+    // ...
+    set_freepointer(s, tail, old.freelist);
+    // ...
+    new.freelist = head;
+    new.counters = old.counters;
+    new.inuse -= cnt;
+    // ...
+    if (!new.inuse || was_full) {
+// ...
+} while (!slab_update_freelist(s, slab, &old, &new, "__slab_free"));
+```
+
+O grupo é colocado na frente da lista de livres do slab. Para isso, o último objeto do grupo passa a apontar para o objeto que era o primeiro da lista, e o campo `freelist` passa a apontar para o primeiro objeto do grupo. A contagem diminui. Tudo é gravado com uma única operação atômica. Se outra CPU alterou o slab nesse intervalo, a operação falha, e o laço recomeça com os valores novos.
+
+Na maior parte das vezes isso é tudo, e nenhuma trava foi usada. A condição com `inuse` e `was_full` identifica os dois casos em que o slab muda de categoria:
+
+<Diagram id="lx-estados">
+Os estados de um slab. As setas azuis mostram as mudanças quando objetos são retirados do slab, e as vermelhas, quando são devolvidos a ele.
+</Diagram>
+
+<Terms>
+<Term name="estava cheio">Um slab sem objetos livres não está em nenhuma lista. Ninguém precisa encontrá-lo, porque ele não tem nada a oferecer. Ao receber o primeiro objeto de volta, ele entra na lista de parciais do nó.</Term>
+<Term name="ficou vazio">Todos os objetos do slab estão livres. Ele pode ser devolvido ao buddy, ou mantido para atender os próximos pedidos.</Term>
+</Terms>
+
+Alterar a lista de slabs parciais do nó exige uma trava, a `list_lock`. O código adquire essa trava antes da operação atômica que muda o slab. Se a adquirisse depois, outra CPU poderia ver o slab em um estado que ainda não corresponde à lista em que ele está.
+
+## Guardar ou devolver ao buddy
+
+Um slab vazio, isto é, com todos os objetos livres, só é devolvido ao buddy se o nó já tiver pelo menos `min_partial` slabs na lista de parciais:
+
+```c lx="mm/slub.c:5797,5798,0,5804,5805,0,5811,0,5816,5817,0,5823" {1,5,10,12}
+    if (unlikely(!new.inuse && n->nr_partial >= s->min_partial))
+        goto slab_empty;
+    // ...
+    if (unlikely(was_full)) {
+        add_partial(n, slab, ADD_TO_TAIL);
+// ...
+slab_empty:
+    // ...
+    if (likely(!was_full)) {
+        remove_partial(n, slab);
+    // ...
+    discard_slab(s, slab);
+```
+
+Esse limite vale 5 para a maioria dos caches. Sem ele, um programa que cria e destrói um objeto por vez poderia fazer o kernel criar e desfazer o mesmo slab sem parar.
+
+## O que é apagado
+
+Por padrão, devolver um objeto não apaga o conteúdo dele. Os dados continuam na memória até que alguém os substitua, com exceção dos 8 bytes do ponteiro da lista. Isso importa para a segurança, porque um objeto entregue sem limpeza pode expor dados antigos. Muitas distribuições, entre elas o Fedora, ligam a opção `init_on_alloc`, que zera cada objeto no momento da entrega. Outra opção, `init_on_free`, apaga na devolução, o que é mais lento, mas deixa menos dados antigos à disposição de um invasor.
+
+Quem guarda senhas ou chaves de criptografia usa `kfree_sensitive`, que apaga o conteúdo antes de devolver, qualquer que seja a configuração.
+
+<Sources>
+<Src p="mm/slub.c#L6231-L6280">A verificação do nó</Src>
+<Src p="mm/slub.c#L6014-L6038">A devolução ao estoque da CPU</Src>
+<Src p="mm/slub.c#L5891-L6008">A troca de um sheaf cheio</Src>
+<Src p="mm/slub.c#L5720-L5824">A devolução ao slab</Src>
+</Sources>

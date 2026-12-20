@@ -1,0 +1,148 @@
+---
+title: "O alocador buddy"
+part: 3
+order: 12
+description: "As páginas livres são guardadas em blocos de 1 a 1.024 páginas. Esta lição mostra como um bloco grande é dividido para atender um pedido pequeno e como os pedaços se juntam de novo quando são devolvidos. Há um laboratório para experimentar."
+quiz:
+  question: "As páginas 8 e 9 estão livres, formando um bloco de ordem 1. Com qual bloco ele pode se juntar para formar um de ordem 2?"
+  options:
+    - text: "O das páginas 6 e 7."
+      correct: false
+      why: "As páginas 6 a 9 são vizinhas, mas um bloco de 4 páginas precisa começar em um múltiplo de 4. O parceiro de 6 e 7 é o bloco 4 e 5."
+    - text: "O das páginas 10 e 11."
+      correct: true
+      why: "O parceiro é obtido invertendo o bit da ordem: 8 com o bit 1 trocado é 10. Juntos, formam o bloco de 8 a 11, que começa em um múltiplo de 4."
+    - text: "Qualquer bloco livre de duas páginas."
+      correct: false
+      why: "As páginas de um bloco precisam ser vizinhas na memória física. Dois blocos distantes continuam separados."
+---
+
+## O problema das páginas vizinhas
+
+Se todos os pedidos fossem de uma página, uma lista de páginas livres resolveria tudo. Mas alguns usos precisam de várias páginas vizinhas na memória física. Uma página de 2 MB exige 512. O SLUB pede blocos de 2, 4 ou 8 páginas para objetos maiores. Alguns dispositivos só transferem dados de uma região contínua.
+
+O alocador precisa, então, entregar blocos de tamanhos variados e evitar que a memória livre vire uma coleção de páginas soltas. O método usado pelo Linux se chama **buddy system** e foi descrito em 1965.
+
+## Blocos em potências de dois
+
+Todo bloco tem um número de páginas que é potência de dois, e o expoente é chamado de **ordem**. Um bloco de ordem 0 tem 1 página, um de ordem 3 tem 8, e o maior, de ordem 10, tem 1.024, ou 4 MB. Cada bloco começa em uma posição múltipla do próprio tamanho.
+
+Cada zona mantém uma lista de blocos livres por ordem. O arquivo `/proc/buddyinfo` mostra quantos há em cada uma, da ordem 0 à 10:
+
+```text
+Node 0, zone DMA32    9853  5514  3148  1176   592   236    91    44    22    66   109
+Node 0, zone Normal    332  7154  8225  3388   872   436   243   102    49   181     4
+```
+
+Um pedido também é feito em ordens. Quem precisa de 5 páginas pede ordem 3 e recebe 8.
+
+## Dividir
+
+Para atender um pedido, o kernel procura na lista da ordem pedida. Se ela estiver vazia, passa para a seguinte, até achar um bloco:
+
+```c lx="mm/page_alloc.c:1909,1910,1911,1912,1913,1914,1915,1916,0,1920,1921,1922,1923" {1,3,7,10}
+for (current_order = order; current_order < NR_PAGE_ORDERS; ++current_order) {
+    area = &(zone->free_area[current_order]);
+    page = get_page_from_free_area(area, migratetype);
+    if (!page)
+        continue;
+
+    page_del_and_expand(zone, page, order, current_order,
+                migratetype);
+    // ...
+    return page;
+}
+
+return NULL;
+```
+
+Um bloco maior que o necessário é cortado ao meio, repetidas vezes. A cada corte, uma das metades vai para a lista de blocos livres da sua ordem, e a outra é cortada de novo, até que tenha o tamanho pedido:
+
+```c lx="mm/page_alloc.c:1717,0,1720,1721,1722,0,1734,1735,0,1737" {3,5,7}
+unsigned int size = 1 << high;
+// ...
+while (high > low) {
+    high--;
+    size >>= 1;
+    // ...
+    __add_to_free_list(&page[size], zone, high, migratetype, false);
+    set_buddy_order(&page[size], high);
+// ...
+}
+```
+
+Se o pedido é de 1 página e só há um bloco de 16, sobram, depois dos cortes, um bloco de 8, um de 4, um de 2 e um de 1. Todos ficam disponíveis para os próximos pedidos.
+
+<Diagram id="lx-buddy">
+Um bloco de 16 páginas sendo dividido e reconstruído. Cada quadrado é uma página.
+</Diagram>
+
+## Juntar
+
+Na devolução acontece o inverso. Quando um bloco é cortado, as duas metades são chamadas de **parceiras** (*buddies*, em inglês). Um bloco devolvido procura o seu parceiro e, se ele também estiver livre, os dois voltam a ser um bloco da ordem seguinte. A tentativa se repete com o bloco resultante.
+
+O parceiro é encontrado sem nenhuma busca. Como os blocos começam em múltiplos do próprio tamanho, os números de dois parceiros diferem em um único bit, o da ordem:
+
+```c lx="mm/page_alloc.h:176,177,178,179,180" {4}
+static inline unsigned long
+__find_buddy_pfn(unsigned long page_pfn, unsigned int order)
+{
+    return page_pfn ^ (1 << order);
+}
+```
+
+Um exemplo: entre os blocos de ordem 1, que têm 2 páginas, o que começa na página 8 e o que começa na página 10 são parceiros um do outro. Para saber se o parceiro está livre, basta consultar a ficha dele:
+
+```c lx="mm/page_alloc.h:141,142,143,144,145,0,151,152,0,156" {1,4,7}
+if (!page_is_guard(buddy) && !PageBuddy(buddy))
+    return false;
+
+if (buddy_order(buddy) != order)
+    return false;
+// ...
+if (page_zone_id(page) != page_zone_id(buddy))
+    return false;
+// ...
+return true;
+```
+
+Ele precisa estar marcado como livre, ter a mesma ordem e pertencer à mesma zona. A exigência da mesma ordem exclui o caso em que só uma parte do parceiro está livre. O laço que junta os blocos usa as duas funções:
+
+```c lx="mm/page_alloc.c:960,0,968,969,970,0,994,0,1005,1006,1007,1008,1009,0,1021" {1,3,7,9,12,15}
+while (order < MAX_PAGE_ORDER) {
+    // ...
+    buddy = find_buddy_page_pfn(page, pfn, order, &buddy_pfn);
+    if (!buddy)
+        goto done_merging;
+        // ...
+        __del_page_from_free_list(buddy, zone, order, buddy_mt);
+    // ...
+    combined_pfn = buddy_pfn & pfn;
+    page = page + (combined_pfn - pfn);
+    pfn = combined_pfn;
+    order++;
+}
+// ...
+__add_to_free_list(page, zone, order, migratetype, to_tail);
+```
+
+O parceiro é retirado da lista, o número do bloco combinado sai de um `&` entre os dois, e a ordem sobe. Quando não há mais parceiro livre, o bloco entra na lista da ordem a que chegou. No pior caso são dez repetições, e por isso tanto a entrega quanto a devolução têm custo limitado, seja qual for o tamanho da memória.
+
+## Experimente
+
+<BuddyLab />
+
+Tente pedir várias páginas avulsas e devolver algumas alternadas. Muitas páginas ficam livres, mas nenhum bloco grande se forma. Esse é o problema da fragmentação, tratado duas lições adiante.
+
+## O preço do método
+
+O buddy arredonda os pedidos para cima. Quem pede 5 páginas desperdiça 3, e quem pede 9 desperdiça 7. Para esse caso, o kernel oferece uma função que pede o bloco inteiro e devolve a sobra em seguida.
+
+Além disso, há uma trava por zona, que protege todas as listas. Com muitas CPUs pedindo páginas ao mesmo tempo, ela seria disputada sem parar. A solução é fazer com que a maioria dos pedidos nem chegue ao buddy, como mostra a próxima lição.
+
+<Sources>
+<Src p="mm/page_alloc.c#L1900-L1924">A busca por um bloco</Src>
+<Src p="mm/page_alloc.c#L1714-L1751">A divisão</Src>
+<Src p="mm/page_alloc.c#L940-L1026">A devolução e a união</Src>
+<Src p="mm/page_alloc.h#L138-L209">O cálculo do parceiro</Src>
+</Sources>

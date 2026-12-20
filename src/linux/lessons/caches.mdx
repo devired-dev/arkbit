@@ -1,0 +1,127 @@
+---
+title: "Caches de objetos e kmalloc"
+part: 4
+order: 16
+description: "O SLUB organiza a memória em caches, cada um com objetos de um único tamanho. Esta lição explica por que essa divisão funciona bem e mostra como o kmalloc escolhe um cache para cada pedido."
+quiz:
+  question: "Uma estrutura do kernel tem 1.040 bytes e é criada aos milhares com `kmalloc`. Por que vale a pena criar um cache próprio para ela?"
+  options:
+    - text: "Porque `kmalloc` não aceita mais de 1.024 bytes."
+      correct: false
+      why: "Ele aceita. O pedido cai no cache de 2.048 bytes, e é nesse arredondamento que está o problema."
+    - text: "Porque com `kmalloc` quase metade de cada pedaço seria desperdiçada."
+      correct: true
+      why: "O tamanho seguinte a 1.024 é 2.048, e sobrariam 1.008 bytes por objeto. Um cache próprio usa pedaços do tamanho da estrutura."
+    - text: "Porque caches próprios ficam em uma memória mais rápida."
+      correct: false
+      why: "Todos os caches usam páginas comuns, vindas do mesmo alocador. A diferença está no tamanho dos pedaços."
+---
+
+## Por que tamanhos fixos
+
+Um alocador de uso geral precisa lidar com pedidos de qualquer tamanho, em qualquer ordem. Ele procura um espaço em que o pedido caiba, divide esse espaço e, na devolução, tenta juntar os vizinhos. Com o tempo sobram espaços pequenos demais para serem úteis, e a busca fica lenta.
+
+O kernel tem uma característica que simplifica o problema: ele cria muitos objetos iguais. Uma máquina comum tem dezenas de milhares de nomes de arquivos, VMAs e nós de árvores na memória, e cada tipo tem um tamanho fixo. Se uma página for dividida em pedaços iguais, qualquer pedaço livre serve para qualquer pedido daquele tipo. Não há busca nem sobra entre um e outro.
+
+Essa ideia se chama **alocação por slabs** e foi publicada em 1994, com o sistema operacional SunOS 5.4. Um **slab** é um bloco de uma ou mais páginas dividido em objetos do mesmo tamanho, e um **cache**, neste contexto, é o conjunto de todos os slabs de um tipo. A palavra não tem relação com o cache do processador, que guarda cópias de dados da RAM, nem com o page cache, que guarda o conteúdo de arquivos. O Linux teve três implementações. A primeira se chamava SLAB, e o SLUB chegou em 2007, com estruturas mais simples. Desde a versão 6.8, ele é o único.
+
+## Criar um cache
+
+Um trecho do kernel que usa muitos objetos de um tipo cria o próprio cache, com `kmem_cache_create`, e depois pede e devolve objetos com `kmem_cache_alloc` e `kmem_cache_free`. O computador usado nas medições tinha 524 deles. Uma amostra, com o tamanho de cada objeto e quantos objetos e páginas há em um slab, lidos de `/sys/kernel/slab`:
+
+```text
+cache            tamanho   objetos   páginas
+dentry               192        21         1     nomes de arquivos
+inode_cache          568        28         4     arquivos de pipes, /proc e outros
+vm_area_struct       192        21         1     regiões de processos
+maple_node           256        16         1     nós da árvore de regiões
+mm_struct          1.792        18         8     espaços de endereços
+task_struct       11.392         2         8     processos e threads
+```
+
+## O kmalloc
+
+Nem todo objeto justifica um cache. Para o restante existe o `kmalloc`, que aceita qualquer tamanho e mantém um cache para cada um destes tamanhos: 8, 16, 32, 64, 96, 128, 192, 256 e, daí em diante, as potências de dois até 8.192. A escolha do cache é feita assim:
+
+```c lx="mm/slab.h:443,444,445,446,0,448" {2,4}
+if (size <= 192)
+    index = kmalloc_size_index[size_index_elem(size)];
+else
+    index = fls(size - 1);
+// ...
+return (*b)[index];
+```
+
+Até 192 bytes, uma pequena tabela dá a resposta, porque os tamanhos 96 e 192 quebram a regularidade. Acima disso, o resultado é a próxima potência de dois, e a função `fls` a encontra com uma única instrução do processador, que informa a posição do bit mais alto. Quando o tamanho é uma constante no código, o compilador faz essa conta antes, e nada disso é executado.
+
+O efeito do arredondamento foi medido com um módulo que pediu vários tamanhos e perguntou quanto recebeu:
+
+<Diagram id="lx-tamanhos">
+Quanto cada pedido ocupa. A parte clara foi pedida, e a escura é a sobra que fica dentro do pedaço.
+</Diagram>
+
+```text
+pedido     recebido    páginas do slab
+    13           16                  1
+    64           64                  1
+    65           96                  1
+    97          128                  1
+   193          256                  1
+   600        1.024                  4
+ 1.025        2.048                  8
+ 8.192        8.192                  8
+ 8.193       16.384                  direto do buddy
+20.000       32.768                  direto do buddy
+```
+
+A diferença entre o que foi pedido e o que foi entregue se chama **fragmentação interna**. Os caches de 96 e 192 existem para reduzi-la nos tamanhos pequenos, que são os mais usados.
+
+## Acima de 8 kB
+
+Um objeto com mais de 8 kB já ocupa três páginas ou mais, e dividi-las deixa de trazer vantagem. Pedidos acima desse limite vão direto ao alocador de páginas:
+
+```c lx="mm/slub.c:5401,5402,0,5405,0,5408,5409,0,5411,0,5413" {1,6,8,10}
+if (unlikely(size > KMALLOC_MAX_CACHE_SIZE)) {
+    ret = __kmalloc_large_node_noprof(size, flags, node);
+    // ...
+    return ret;
+// ...
+if (unlikely(!size))
+    return ZERO_SIZE_PTR;
+// ...
+s = kmalloc_slab(size, b, flags, token, ac->alloc_flags);
+// ...
+ret = slab_alloc_node(s, flags, node, ac);
+```
+
+O pedido de zero bytes recebe um endereço especial, `ZERO_SIZE_PTR`. Ele é diferente de `NULL`, então o código que verifica falhas continua funcionando, e qualquer tentativa de usá-lo causa uma falta de página.
+
+## Devolver sem dizer o tamanho
+
+O `kfree` recebe só o ponteiro. Para saber a que cache o objeto pertence, ele usa a ficha da página:
+
+```c lx="mm/slub.c:6793,6794,6795,0,6797,6798,6799,0,6801,6802" {1,2,5,9}
+page = virt_to_page(object);
+slab = page_slab(page);
+if (!slab) {
+    // ...
+    free_large_kmalloc(page, (void *)object);
+    return;
+}
+// ...
+s = slab->slab_cache;
+slab_free(s, slab, x, _RET_IP_);
+```
+
+O ponteiro leva à página, a página leva ao slab e o slab guarda um ponteiro para o cache. Se a página não pertence a um slab, o bloco veio direto do buddy, e a própria ficha informa o tamanho dele. É por esse caminho que o SLUB dispensa cabeçalhos nos objetos.
+
+## O custo
+
+Em uma máquina virtual do teste, com as opções de segurança padrão do Fedora ligadas, um par de `kmalloc(64)` e `kfree` levou 45 nanossegundos. Pedir e devolver uma página ao buddy levou 232, incluído o tempo de zerá-la. As próximas lições mostram de onde vem essa diferença: a maioria dos pedidos ao SLUB é resolvida com a leitura de um ponteiro em uma lista da própria CPU.
+
+<Sources>
+<Src p="mm/slab.h#L410-L449">A escolha do cache</Src>
+<Src p="mm/slab_common.c#L874-L902">A tabela de tamanhos</Src>
+<Src p="mm/slub.c#L5394-L5417">O kmalloc</Src>
+<Src p="mm/slub.c#L6781-L6803">O kfree</Src>
+</Sources>

@@ -1,0 +1,128 @@
+---
+title: "vmalloc e kvmalloc"
+part: 4
+order: 24
+description: "Quando o kernel precisa de um bloco grande e não há páginas vizinhas livres, ele pode reunir páginas espalhadas e dar a elas endereços em sequência. Esta lição mostra como isso é feito e quanto custa."
+quiz:
+  question: "Por que um bloco do `vmalloc` não serve para um dispositivo que transfere dados diretamente da RAM?"
+  options:
+    - text: "Porque o `vmalloc` usa memória mais lenta."
+      correct: false
+      why: "As páginas são as mesmas que qualquer alocação usaria. O que muda é o modo como são endereçadas."
+    - text: "Porque ele só funciona com menos de uma página."
+      correct: false
+      why: "É o oposto: ele serve para blocos grandes, de muitas páginas."
+    - text: "Porque as páginas são vizinhas só nos endereços virtuais."
+      correct: true
+      why: "O dispositivo usa endereços físicos e não conhece as tabelas do processador. Para ele, o bloco aparece como pedaços espalhados."
+---
+
+## Quando páginas vizinhas são luxo
+
+O `kmalloc` devolve memória do mapa direto, em que endereços em sequência correspondem a páginas vizinhas na RAM. Para blocos de dezenas ou centenas de páginas, essa exigência pode ser impossível de cumprir em uma máquina com a memória fragmentada.
+
+Em muitos casos a vizinhança física não importa. Quem carrega um módulo do kernel ou cria uma tabela grande só precisa que os endereços sejam contínuos. O `vmalloc` atende a esse caso: pede páginas avulsas, reserva uma faixa na região própria dele e monta as tabelas de páginas para que apareçam em sequência.
+
+<Diagram id="lx-vmalloc">
+Cinco páginas obtidas com `vmalloc`. Os endereços virtuais são contínuos, e as páginas físicas podem estar em qualquer lugar.
+</Diagram>
+
+Um pedido de cinco páginas em uma máquina virtual de teste mostra o resultado:
+
+```text
+endereço virtual     página física
+ffffd19f802f9000              3934
+ffffd19f802fa000              3935
+ffffd19f802fb000              3936
+ffffd19f802fc000              3937
+ffffd19f802fd000              3026
+```
+
+As quatro primeiras são vizinhas, e a última não. As quatro vizinhas vieram de um bloco só, pois a versão atual do `vmalloc` tenta primeiro obter blocos grandes, porque pedir várias páginas de uma vez é mais rápido:
+
+```c lx="mm/vmalloc.c:3676,0,3687,0,3689,0,3693,3694,3695,3696,0,3704,3705" {1,3,8,12}
+unsigned int large_order = ilog2(nr_remaining);
+// ...
+while (large_order > order && nr_remaining) {
+        // ...
+        page = alloc_pages_noprof(large_gfp, large_order);
+    // ...
+    if (unlikely(!page)) {
+        max_attempt_order = --large_order;
+        continue;
+    }
+    // ...
+    nr_allocated += 1U << large_order;
+    nr_remaining = nr_pages - nr_allocated;
+```
+
+Cada fracasso reduz o tamanho pedido, até que restem páginas avulsas, obtidas em lotes de até 100. No exemplo, o kernel conseguiu um bloco de quatro e completou com uma página sozinha.
+
+## Os passos
+
+Depois de obter as páginas, o `vmalloc` guarda a lista delas e preenche as tabelas:
+
+```c lx="mm/vmalloc.c:3893,0,3914,3915,3916,0,3946,3947,0,3960" {1,3,7,10}
+    area->pages = kmalloc_node_noprof(array_size, nested_gfp, node);
+// ...
+area->nr_pages = vm_area_alloc_pages(
+        vmalloc_gfp_adjust(gfp_mask, page_order), node,
+        page_order, nr_small_pages, area->pages);
+    // ...
+    ret = __vmap_pages_range(addr, addr + size, prot, area->pages,
+            page_shift, nested_gfp);
+// ...
+return area->addr;
+```
+
+A lista é necessária para a devolução, já que não há outro modo simples de saber quais páginas formam o bloco. Ela própria é alocada com `kmalloc`, ou com outro `vmalloc` se passar de uma página. Os endereços reservados são anotados em uma árvore, e entre um bloco e o seguinte fica uma página sem tradução. Quem escrever além do fim de um bloco cai nela e causa uma falha imediata, em vez de alterar o vizinho.
+
+## O custo
+
+A comparação foi feita com blocos de 80 kB, em uma máquina virtual com bastante memória livre:
+
+```text
+kmalloc + kfree       1,7 µs
+vmalloc + vfree       3,1 µs
+```
+
+A diferença vem das tabelas e, na devolução, da TLB. Como a região do `vmalloc` é igual em todos os processos, desfazer um bloco exige apagar as traduções dele na TLB de todas as CPUs. O kernel não faz isso a cada devolução. Os endereços dos blocos desfeitos ficam acumulados, sem poder ser reutilizados, e depois de certa quantidade uma única limpeza de TLB libera todos eles.
+
+Há ainda um custo no uso. O mapa direto é coberto por páginas de 2 MB e de 1 GB, e poucas entradas da TLB bastam para ele. Um bloco do `vmalloc` costuma usar páginas de 4 kB. Para blocos muito grandes, o kernel pode usar páginas de 2 MB também aqui.
+
+## O melhor dos dois
+
+Grande parte do código não se importa com o tipo de memória que recebe. Para ele existe o `kvmalloc`:
+
+```c lx="mm/slub.c:7015,7016,7017,7018,7019,0,7043,7044,7045" {1,4,7}
+ret = __do_kmalloc_node(PASS_BUCKET_PARAM(b),
+            kmalloc_gfp_adjust(flags, size),
+            node, PASS_TOKEN_PARAM(token), &ac);
+if (ret || size <= PAGE_SIZE)
+    return ret;
+// ...
+return __vmalloc_node_range_noprof(size, align, VMALLOC_START, VMALLOC_END,
+        flags, PAGE_KERNEL, allow_block ? VM_ALLOW_HUGE_VMAP:0,
+        node, __builtin_return_address(0));
+```
+
+A primeira tentativa é um `kmalloc` que, para blocos maiores que uma página, desiste cedo em vez de repetir a recuperação de memória. Se falhar, e o pedido for maior que uma página, entra o `vmalloc`. A devolução com `kvfree` olha o endereço para saber de qual região ele veio. É a opção indicada para tabelas cujo tamanho depende dos dados, que são pequenas na maioria das vezes e enormes em algumas.
+
+<Pair>
+<Side title="kmalloc">
+Páginas vizinhas na RAM. Serve para dispositivos, pode ser usado em interrupções e é o mais rápido. Blocos grandes podem falhar.
+</Side>
+<Side title="vmalloc">
+Endereços contínuos, páginas em qualquer lugar. Aceita blocos muito grandes, mas precisa montar tabelas e, na forma comum, pode dormir.
+</Side>
+</Pair>
+
+## Onde ele aparece
+
+O arquivo `/proc/vmallocinfo` lista todos os blocos, com o endereço, o tamanho e o código que os pediu. Entre os usos mais comuns estão os módulos do kernel e as pilhas das threads. Cada thread tem uma pilha de 16 kB para quando executa código do kernel, e desde 2016 ela costuma vir do `vmalloc`. O motivo é a página sem tradução no fim: uma pilha que estoura causa um erro claro, e não uma corrupção silenciosa.
+
+<Sources>
+<Src p="mm/vmalloc.c#L3667-L3800">A obtenção das páginas</Src>
+<Src p="mm/vmalloc.c#L3865-L3965">A montagem de um bloco</Src>
+<Src p="mm/slub.c#L7000-L7046">O kvmalloc</Src>
+</Sources>

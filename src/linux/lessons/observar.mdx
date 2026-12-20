@@ -1,0 +1,140 @@
+---
+title: "Observar a memória de um sistema"
+part: 6
+order: 32
+description: "O kernel publica em arquivos quase tudo o que as lições anteriores descreveram. Esta reúne os principais, explica os números que mais confundem e propõe uma ordem para investigar uma máquina sem memória."
+quiz:
+  question: "O `/proc/meminfo` mostra 1,8 GB em `MemFree` e 9,4 GB em `MemAvailable`. Quanto um programa novo ainda pode usar?"
+  options:
+    - text: "Cerca de 1,8 GB."
+      correct: false
+      why: "Esse número conta só as páginas vazias. Ignora o page cache e os slabs que podem ser descartados."
+    - text: "A soma dos dois, 11,2 GB."
+      correct: false
+      why: "O segundo já inclui o primeiro. Somá-los contaria as páginas livres duas vezes."
+    - text: "Cerca de 9,4 GB."
+      correct: true
+      why: "Esse campo estima o que pode ser obtido sem recorrer à área de swap, com a soma do que está livre e de boa parte do que é descartável."
+---
+
+## O sistema inteiro
+
+O ponto de partida é o `/proc/meminfo`. Estes são os campos principais, no computador usado nas medições:
+
+```text
+MemTotal        15.706.196 kB     toda a RAM que o kernel administra
+MemFree          1.863.096 kB     páginas vazias
+MemAvailable     9.903.176 kB     estimativa do que ainda pode ser usado
+Cached           6.861.372 kB     arquivos no page cache
+AnonPages        3.570.340 kB     memória dos programas
+Slab             2.073.176 kB     páginas do SLUB
+  SReclaimable   1.624.852 kB       em caches que podem ser reduzidos
+  SUnreclaim       448.324 kB       no restante
+KernelStack         22.996 kB     pilhas das threads no kernel
+PageTables          88.840 kB     tabelas de páginas dos processos
+Committed_AS    25.887.968 kB     tudo o que foi prometido
+```
+
+<Diagram id="lx-meminfo">
+Para onde vai a RAM desse computador. Cada quadrado representa 128 MB.
+</Diagram>
+
+O cálculo do `MemAvailable` resume bem a parte 5. Ele parte das páginas livres, desconta as reservas e soma o que pode ser recuperado:
+
+```c lx="mm/show_mem.c:48,0,55,56,57,58,0,65,66,67,68" {1,5,6,10,11}
+available = global_zone_page_state(NR_FREE_PAGES) - totalreserve_pages;
+// ...
+pagecache = global_node_page_state(NR_ACTIVE_FILE) +
+    global_node_page_state(NR_INACTIVE_FILE);
+pagecache -= min(pagecache / 2, wmark_low);
+available += pagecache;
+// ...
+reclaimable = global_node_page_state_pages(NR_SLAB_RECLAIMABLE_B) +
+    global_node_page_state(NR_KERNEL_MISC_RECLAIMABLE);
+reclaimable -= min(reclaimable / 2, wmark_low);
+available += reclaimable;
+```
+
+O kernel não conta com tudo. Do page cache, ele desconta a soma dos limites `low` das zonas, ou metade do próprio page cache, o que for menor. Depois faz o mesmo desconto nos slabs recuperáveis. O desconto existe porque um sistema sem nenhum page cache funcionaria muito mal.
+
+O `Committed_AS`, de quase 25 GB, é maior que a RAM e mesmo assim não indica problema. Ele soma as promessas, e a maior parte nunca será usada.
+
+## Um processo
+
+O comando `ps` mostra dois números por processo. O **VSZ** é o total reservado, e o **RSS** é o que está na RAM. O RSS conta por inteiro as páginas compartilhadas, e por isso a soma de todos os processos passa do total usado. O **PSS** corrige isso e divide cada página pelo número de processos que a utilizam.
+
+```text
+/proc/PID/status          VmRSS, VmSwap e a divisão entre anônima e arquivo
+/proc/PID/smaps_rollup    os totais, com o PSS
+/proc/PID/smaps           os mesmos dados, para cada região
+/proc/PID/maps            só a lista de regiões
+/proc/PID/pagemap         a posição física de cada página, restrita ao root
+```
+
+Para saber quanto seria liberado com o fim de um processo, somam-se os campos `Private_Clean` e `Private_Dirty` do `smaps_rollup`. Eles contam as páginas que só aquele processo usa.
+
+## As páginas físicas
+
+```text
+/proc/buddyinfo       blocos livres de cada ordem, por zona
+/proc/pagetypeinfo    o mesmo, separado por tipo de mobilidade
+/proc/zoneinfo        limites, contadores e listas por CPU de cada zona
+```
+
+Muitos blocos nas primeiras colunas do `buddyinfo` e quase nenhum nas últimas indicam fragmentação. Isso só é um problema se algum pedido grande estiver falhando ou esperando, o que aparece nos contadores `compact_stall` e `compact_fail` do `/proc/vmstat`.
+
+## Os caches do SLUB
+
+```text
+sudo slabtop -s c            os caches, do maior para o menor
+/proc/slabinfo               os números usados pelo slabtop
+/sys/kernel/slab/NOME/       um arquivo por característica do cache
+```
+
+No diretório de cada cache, os arquivos `object_size`, `slab_size`, `objs_per_slab` e `order` descrevem o formato dos slabs, e `sheaf_capacity` informa o tamanho do estoque das CPUs. Já `slabs`, `partial` e `objects` mostram a ocupação.
+
+Um vazamento de memória no kernel aparece como um cache que cresce sem parar. Se for um dos caches comuns do `kmalloc`, o nome não revela o culpado. O kernel tem um recurso para isso, o *memory allocation profiling*, que conta a memória em uso por linha de código e a mostra em `/proc/allocinfo`. Ele precisa ter sido incluído na compilação e ligado na inicialização.
+
+## O movimento
+
+Os arquivos anteriores mostram a situação em um instante. Para saber o que está acontecendo, comparam-se duas leituras do `/proc/vmstat`. Estes contadores são os mais úteis:
+
+<Terms>
+<Term name="pgfault, pgmajfault">Faltas de página no total e as que precisaram do disco.</Term>
+<Term name="pgsteal_kswapd, pgsteal_direct">Páginas recuperadas em segundo plano e pelos próprios programas.</Term>
+<Term name="pgscan_*">Páginas examinadas. Comparadas com as recuperadas, mostram a eficiência.</Term>
+<Term name="workingset_refault_*">Páginas descartadas que fizeram falta logo depois.</Term>
+<Term name="pswpin, pswpout">Páginas lidas e gravadas na área de swap.</Term>
+<Term name="oom_kill">Processos encerrados por falta de memória.</Term>
+</Terms>
+
+O `/proc/pressure/memory` responde de modo mais direto se a falta de memória está atrapalhando. Ele mostra a porcentagem do tempo em que tarefas ficaram paradas por esse motivo. Com `some` perto de zero, não há um problema de memória, por mais cheia que ela pareça.
+
+## Uma ordem para investigar
+
+Quando uma máquina está lenta ou encerrando processos, estas perguntas costumam levar à causa:
+
+1. **Há pressão?** Olhe `/proc/pressure/memory` e `MemAvailable`. Se a pressão é zero, a causa da lentidão não é falta de memória.
+2. **O problema é da máquina ou de um grupo?** Um contêiner pode estar no limite com a RAM quase vazia. Veja `memory.events` do grupo.
+3. **Que tipo de memória cresceu?** Compare `AnonPages`, `Shmem`, `Slab` e `PageTables` com um momento normal.
+4. **Se são programas**, ordene por PSS e examine o `smaps` do maior.
+5. **Se são slabs**, use o `slabtop` e compare duas leituras separadas por alguns minutos.
+6. **Se nada disso soma o total**, a memória pode ter sido pedida direto ao alocador de páginas, por drivers, por exemplo. Nesse caso, só o `/proc/allocinfo` ou ferramentas de rastreamento mostram quem a pediu.
+
+## Ver o código em ação
+
+O kernel também permite acompanhar cada operação. Com o `bpftrace`, uma linha conta as chamadas ao `kmalloc` por tamanho entregue, até que se aperte Ctrl+C:
+
+```text
+sudo bpftrace -e 'tracepoint:kmem:kmalloc { @[args->bytes_alloc] = count(); }'
+```
+
+Outros pontos de observação do mesmo tipo são `kmem:mm_page_alloc`, para pedidos de páginas, `vmscan:mm_vmscan_direct_reclaim_begin`, para a recuperação direta, e `exceptions:page_fault_user`, para as faltas. A lista completa sai com `sudo bpftrace -l 'tracepoint:kmem:*'`.
+
+Esses nomes correspondem às funções vistas ao longo da trilha. Um programa pede memória, uma falta é gerada, o buddy entrega uma página e o SLUB divide outras, e cada etapa pode ser observada enquanto a máquina trabalha.
+
+<Sources>
+<Src p="mm/show_mem.c#L33-L73">O cálculo do MemAvailable</Src>
+<Src p="fs/proc/meminfo.c">Os campos do meminfo</Src>
+<Src p="fs/proc/task_mmu.c">Os arquivos de cada processo</Src>
+</Sources>

@@ -1,0 +1,167 @@
+---
+title: "Dentro de um slab"
+part: 4
+order: 17
+description: "Um slab é um bloco de páginas dividido em objetos iguais. Esta lição mostra como os objetos livres formam uma lista dentro deles mesmos, como o tamanho do slab é escolhido e o que protege essa lista de ataques."
+quiz:
+  question: "Onde fica gravada a lista de objetos livres de um slab?"
+  options:
+    - text: "Em uma tabela no começo do slab."
+      correct: false
+      why: "O SLUB não reserva nenhum espaço do slab para controle. Nos slabs comuns, os objetos começam no primeiro byte."
+    - text: "Dentro dos próprios objetos livres."
+      correct: true
+      why: "Um objeto livre não guarda dados de ninguém, e o espaço dele é usado para apontar para o próximo livre. A ficha da página só guarda o começo da lista."
+    - text: "Em um vetor alocado à parte."
+      correct: false
+      why: "Era assim no antigo SLAB, e esse vetor gastava memória e exigia uma alocação a mais."
+---
+
+## Um bloco de objetos
+
+Um slab não tem cabeçalho. Os objetos são colocados um depois do outro, a partir do primeiro byte. Se no fim restar um espaço menor que um objeto, ele fica sem uso. Um módulo de teste criou um cache chamado `arkbit`, de objetos de 100 bytes. O SLUB arredondou cada um para 104, para que todos comecem em um endereço múltiplo de 8, e colocou 39 por página. Sobraram 40 bytes.
+
+As informações sobre o slab ficam fora dele, na ficha da página:
+
+```c lx="mm/slab.h:82,83,84,85,86,87,88,89,90,91,92,0,96" {4,8,9,11}
+struct freelist_counters {
+    union {
+        struct {
+            void *freelist;
+            union {
+                unsigned long counters;
+                struct {
+                    unsigned inuse:16;
+                    unsigned objects:15;
+                    /*
+                     * If slab debugging is enabled then the
+                    // ...
+                    unsigned frozen:1;
+```
+
+<Terms>
+<Term name="freelist">O primeiro objeto livre, ou nulo se não houver nenhum.</Term>
+<Term name="inuse">Quantos objetos não estão na lista de livres.</Term>
+<Term name="objects">Quantos objetos cabem no slab.</Term>
+<Term name="frozen">Um bit que hoje só é usado para marcar um slab corrompido durante a depuração.</Term>
+</Terms>
+
+Os campos `freelist` e `counters` ocupam 16 bytes vizinhos de propósito. O processador tem uma instrução que compara e troca 16 bytes de uma vez, sem possibilidade de interferência de outra CPU. Com ela, o SLUB altera o começo da lista e a contagem ao mesmo tempo, sem precisar de uma trava por slab.
+
+## A lista dentro dos objetos
+
+Um objeto livre não contém nada de útil para ninguém. O SLUB usa 8 bytes dele para guardar o endereço do próximo objeto livre. A ficha aponta para o primeiro, o primeiro aponta para o segundo, e assim até o último, que guarda nulo.
+
+<Diagram id="lx-freelist">
+A lista de livres de um slab com seis objetos, dois deles em uso. O ponteiro de cada objeto livre fica no meio dele.
+</Diagram>
+
+A posição desses 8 bytes já foi o começo do objeto. Hoje é o meio:
+
+```c lx="mm/slub.c:7992,7993,7994,7995,7996,7997" {6}
+/*
+ * Store freelist pointer near middle of object to keep
+ * it away from the edges of the object to avoid small
+ * sized over/underflows from neighboring allocations.
+ */
+s->offset = ALIGN_DOWN(s->object_size / 2, sizeof(void *));
+```
+
+A razão é defensiva. O erro de programação mais comum em C é escrever um pouco além do fim de um bloco. Se o ponteiro ficasse no começo do objeto, seria a primeira coisa atingida por um erro no vizinho anterior. No meio, o ponteiro só é atingido se a escrita passar do fim do objeto anterior em mais da metade do tamanho de um objeto.
+
+## O ponteiro disfarçado
+
+Quem conseguisse alterar esse ponteiro faria o próximo `kmalloc` devolver um endereço à sua escolha, o que permitiria escrever em qualquer lugar do kernel. Por isso ele não é gravado em claro:
+
+```c lx="mm/slub.c:537,0,541" {1}
+encoded = (unsigned long)ptr ^ s->random ^ swab(ptr_addr);
+// ...
+return (freeptr_t){.v = encoded};
+```
+
+O endereço é combinado, por meio de um XOR, com um número secreto sorteado para cada cache e com o endereço em que está sendo gravado, com os bytes invertidos. Ao ler, o SLUB repete a operação e obtém o endereço original. Um atacante que sobrescreva o campo sem conhecer o segredo produz um endereço sem sentido, e o kernel causa uma falha ao tentar usá-lo, em vez de entregar o endereço escolhido pelo atacante.
+
+A gravação faz ainda uma verificação simples. Se um objeto vai apontar para ele mesmo, o mesmo objeto foi devolvido duas vezes seguidas. O kernel trata isso como um erro grave e interrompe a operação:
+
+```c lx="mm/slub.c:573" {1}
+BUG_ON(object == fp); /* naive detection of double free or corruption */
+```
+
+## Em que ordem os objetos são entregues
+
+Se a lista de um slab novo seguisse a ordem dos endereços, dois pedidos seguidos receberiam objetos vizinhos. Muitos ataques dependem disso, porque um estouro em um objeto atinge uma vítima conhecida. O SLUB embaralha a lista quando o slab é criado. Cada cache tem uma sequência sorteada, e cada slab começa em um ponto diferente dela:
+
+```c lx="mm/slub.c:3726,0,3730,3731,0,3734" {1,6}
+iter->random = (slab->objects >= 2 && s->random_seq);
+// ...
+iter->freelist_count = oo_objects(s->oo);
+iter->page_limit = slab->objects * s->size;
+    // ...
+    iter->pos = get_random_u32_below(iter->freelist_count);
+```
+
+O módulo pediu oito objetos seguidos ao cache `arkbit`. As posições que recebeu, contadas em objetos desde o começo da página:
+
+```text
+pedido     1    2    3    4    5    6    7    8
+objeto    27   19    9   23   10    1    3   34
+```
+
+## Quantas páginas por slab
+
+Um slab pode ter de 1 a 8 páginas, e a escolha tem dois lados. Slabs grandes desperdiçam menos no fim e são criados com menos frequência. Em compensação, exigem páginas vizinhas, que podem faltar, e só são devolvidos quando todos os seus objetos estão livres.
+
+O cálculo começa pela quantidade mínima de objetos, que cresce com o número de CPUs:
+
+```c lx="mm/slub.c:7637,0,7640,7641" {1}
+    min_objects = 4 * (fls(nr_cpus) + 1);
+// ...
+max_objects = max(order_objects(slub_max_order, size), 1U);
+min_objects = min(min_objects, max_objects);
+```
+
+Com 4 CPUs o mínimo é 16 objetos, e com 12 é 20. Depois, o SLUB procura a menor ordem em que a sobra não passa de 1/16 do slab:
+
+```c lx="mm/slub.c:7602,0,7604,7605,0,7607,0,7609,7610,7611" {1,6,8}
+for (order = min_order; order <= max_order; order++) {
+    // ...
+    unsigned int slab_size = (unsigned int)PAGE_SIZE << order;
+    unsigned int rem;
+    // ...
+    rem = slab_size % size;
+    // ...
+    if (rem <= slab_size / fract_leftover)
+        break;
+}
+```
+
+Para o cache `arkbit`, em uma página sobram 40 bytes, menos que os 256 permitidos, e uma página basta. Se nenhum tamanho satisfizer a regra, a exigência é relaxada para 1/8 e depois 1/4. A `task_struct`, com 11.392 bytes, é um caso extremo: cabem só duas em 8 páginas, e 30% do espaço fica sem uso.
+
+## O slab é criado
+
+Quando faltam objetos, o SLUB pede um bloco ao buddy na ordem preferida, com uma restrição: se não houver um bloco livre desse tamanho, o pedido falha logo, sem tentar recuperar memória.
+
+```c lx="mm/slub.c:3458,3459,3460,0,3462,3463,3464,3465,0,3470" {1,3,5,9}
+alloc_gfp = (flags | __GFP_NOWARN | __GFP_NORETRY) & ~__GFP_NOFAIL;
+if ((alloc_gfp & __GFP_DIRECT_RECLAIM) && oo_order(oo) > oo_order(s->min))
+    alloc_gfp = (alloc_gfp | __GFP_NOMEMALLOC) & ~__GFP_RECLAIM;
+// ...
+slab = alloc_slab_page(alloc_gfp, node, oo, allow_spin);
+if (unlikely(!slab)) {
+    oo = s->min;
+    alloc_gfp = flags;
+    // ...
+    slab = alloc_slab_page(alloc_gfp, node, oo, allow_spin);
+```
+
+Nesse caso, o SLUB faz um segundo pedido, do menor bloco em que caiba um objeto. A memória estar fragmentada não é motivo para atrasar um pedido pequeno. Um mesmo cache pode ter, por isso, slabs de tamanhos diferentes, e cada um guarda na ficha quantos objetos contém.
+
+Se o cache tiver uma função de inicialização, chamada de *constructor*, ela é executada em todos os objetos neste momento, e não a cada pedido. O `inode_cache` usa esse recurso para preparar travas e listas que voltam sempre ao mesmo estado antes da devolução.
+
+<Sources>
+<Src p="mm/slab.h#L72-L150">A ficha de um slab</Src>
+<Src p="mm/slub.c#L520-L578">O ponteiro da lista de livres</Src>
+<Src p="mm/slub.c#L3693-L3747">A montagem da lista</Src>
+<Src p="mm/slub.c#L7560-L7677">A escolha da quantidade de páginas</Src>
+<Src p="mm/slub.c#L3441-L3501">A criação de um slab</Src>
+</Sources>

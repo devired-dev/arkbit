@@ -1,0 +1,85 @@
+---
+title: "Páginas de 2 MB"
+part: 2
+order: 9
+description: "O processador também aceita páginas de 2 MB, que reduzem o número de faltas, de tabelas e de traduções. Esta lição mostra como o Linux as usa de forma automática e em que situações elas atrapalham."
+quiz:
+  question: "Com páginas de 2 MB, escrever em 512 MB de memória nova causou 256 faltas em vez de 131 mil. Qual é a principal desvantagem possível?"
+  options:
+    - text: "Um programa que usa pouco de cada trecho ocupa muito mais RAM."
+      correct: true
+      why: "Basta um byte escrito para que 2 MB sejam entregues e zerados. Se os acessos forem espalhados, a maior parte dessa memória nunca será usada."
+    - text: "O programa precisa ser recompilado para usá-las."
+      correct: false
+      why: "As páginas de 2 MB são entregues pelo kernel sem que o programa perceba. No máximo, ele indica com `madvise` onde elas valem a pena."
+    - text: "As páginas de 2 MB são mais lentas de ler."
+      correct: false
+      why: "A leitura em si custa o mesmo, porque a RAM é a mesma. O que muda é a tradução, que fica mais curta."
+---
+
+## Parar um nível antes
+
+Na tradução de um endereço, a entrada do terceiro nível normalmente aponta para a última tabela. Se um bit específico estiver ligado, o processador entende que ela já aponta para o dado, e os 21 bits restantes do endereço são a posição dentro de uma página de 2 MB. O mesmo pode ser feito um nível acima, com páginas de 1 GB.
+
+Uma página de 2 MB equivale a 512 das comuns, que precisam ser vizinhas na memória física e começar em um endereço múltiplo de 2 MB. Em troca dessa exigência, há três ganhos: uma única entrada na TLB cobre 2 MB, a tradução faz uma leitura a menos, e a entrega de 2 MB custa uma falta em vez de 512.
+
+## Huge pages transparentes
+
+O Linux oferece essas páginas de duas formas. A mais antiga, o hugetlbfs, separa uma quantidade fixa quando o sistema liga, e os programas precisam pedi-las de modo explícito. Bancos de dados e máquinas virtuais usam essa opção. A segunda forma é automática e se chama **THP**, de *transparent huge pages*. Nela, o kernel decide sozinho quando usar uma página de 2 MB.
+
+A oportunidade surge na falta de página. Se a tabela do último nível ainda não existe e a região cobre um bloco inteiro de 2 MB, o kernel tenta preencher a entrada do terceiro nível:
+
+```c lx="mm/memory.c:6664,6665,6666,6667,6668,6669,6670,6671" {1,2,3,5}
+if (pmd_none(*vmf.pmd) &&
+    thp_vma_allowable_order(vma, vm_flags, TVA_PAGEFAULT, PMD_ORDER)) {
+    ret = create_huge_pmd(&vmf);
+    if (ret & VM_FAULT_FALLBACK)
+        goto fallback;
+    else
+        return ret;
+}
+```
+
+A tentativa pode falhar, porque depende de haver 512 páginas livres vizinhas. Nesse caso, o retorno `VM_FAULT_FALLBACK` faz o código seguir pelo caminho normal, com uma página de 4 kB.
+
+O efeito aparece ao escrever em 512 MB de memória nova:
+
+```text
+            faltas     tempo
+4 kB       131.079    210 ms
+2 MB           256     30 ms
+```
+
+O tempo caiu sete vezes. Boa parte do que sobrou é o trabalho de zerar a memória, que é o mesmo nos dois casos.
+
+Essa medição foi feita em uma máquina virtual recém-ligada. No computador usado nas medições, com a memória em uso há bastante tempo, o mesmo teste com páginas de 2 MB causou 20.696 faltas em vez de 256. Muitos blocos de 2 MB não puderam ser formados, e o kernel recorreu a páginas comuns. A lição sobre fragmentação, na parte 3, explica o motivo.
+
+## Escolher onde usar
+
+O arquivo `/sys/kernel/mm/transparent_hugepage/enabled` aceita três valores:
+
+<Terms>
+<Term name="always">Tenta em toda região com tamanho e posição adequados.</Term>
+<Term name="madvise">Só nas regiões em que o programa pediu, com `madvise` e a opção `MADV_HUGEPAGE`. É o padrão em distribuições como o Fedora.</Term>
+<Term name="never">Desligado.</Term>
+</Terms>
+
+A opção `always` pode ser ruim. Um programa que aloca muitos objetos pequenos e espalhados escreve um pouco em cada trecho de 2 MB, e cada trecho passa a ocupar os 2 MB inteiros. A devolução também fica difícil, porque uma página de 2 MB só pode ser liberada inteira, ou dividida antes. Vários bancos de dados recomendam desligar o THP por causa dessas variações de consumo e de tempo de resposta.
+
+## A thread que junta páginas
+
+Uma região que começou com páginas de 4 kB pode ser convertida depois. Uma thread do kernel, a `khugepaged`, percorre a memória dos processos em que o THP está ativo. Quando encontra um trecho de 2 MB aproveitável, pede uma página grande, copia o conteúdo das pequenas e troca as entradas. Por padrão, ela examina 4.096 páginas e dorme 10 segundos, um ritmo lento de propósito.
+
+O critério também é configurável. Com o valor padrão de `max_ptes_none`, que é 511, basta uma das 512 páginas estar em uso para o trecho ser convertido. É um valor generoso, e pode aumentar o consumo de memória de um programa que estava parado.
+
+## Tamanhos intermediários
+
+Entre 4 kB e 2 MB existem tamanhos que o processador não trata de forma especial nas tabelas, mas que ainda ajudam o kernel. Uma falta pode entregar 16 páginas vizinhas de uma vez, com 16 entradas preenchidas, e o conjunto é administrado como uma unidade. Esses tamanhos são ativados um a um, em diretórios como `hugepages-64kB`. Alguns processadores ainda conseguem guardar na TLB várias entradas vizinhas como se fossem uma só.
+
+A unidade que representa esses conjuntos se chama **folio**, e é o primeiro assunto da próxima parte.
+
+<Sources>
+<Src p="mm/huge_memory.c#L1562-L1617">A falta de página com 2 MB</Src>
+<Src p="mm/memory.c#L6656-L6707">A tentativa e o caminho alternativo</Src>
+<Src p="mm/khugepaged.c#L70-L110">Os parâmetros do khugepaged</Src>
+</Sources>

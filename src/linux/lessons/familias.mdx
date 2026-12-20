@@ -1,0 +1,111 @@
+---
+title: "As variantes do kmalloc"
+part: 4
+order: 21
+description: "O diretório de caches mostra dezenove variantes do kmalloc de 64 bytes. Esta lição explica por que elas existem: para separar objetos por duração, por dono e para dificultar ataques."
+quiz:
+  question: "Uma falha permite usar um objeto do `kmalloc` depois de devolvido. Como as variantes sorteadas dificultam a exploração?"
+  options:
+    - text: "Elas impedem que o objeto seja usado depois da devolução."
+      correct: false
+      why: "O erro continua existindo. O que muda é quem pode ocupar o mesmo lugar depois."
+    - text: "O objeto que o invasor usaria para ocupar o lugar provavelmente está em outro cache."
+      correct: true
+      why: "Cada ponto do código que chama `kmalloc` é sorteado para uma entre 16 variantes a cada vez que a máquina liga. A chance de dois pontos caírem na mesma é de 1 em 16."
+    - text: "Elas criptografam o conteúdo dos objetos."
+      correct: false
+      why: "O conteúdo não é alterado. Só o ponteiro da lista de livres é embaralhado, e isso vale para todos os caches."
+---
+
+## Dezenove caches de 64 bytes
+
+Ao listar os caches de 64 bytes do `kmalloc` em uma máquina com o kernel do Fedora, a resposta é mais longa do que se espera:
+
+```text
+kmalloc-64          kmalloc-cg-64       kmalloc-rcl-64      dma-kmalloc-64
+kmalloc-part-01-64  kmalloc-part-02-64  ...                 kmalloc-part-15-64
+```
+
+Todos têm pedaços de 64 bytes e funcionam da mesma forma. O que muda é quais pedidos cada um atende. A função que decide recebe as opções do pedido:
+
+```c lx="include/linux/slab.h:759,0,762,763,0,777,778,779,780,781,782" {1,3,6,8,10}
+if (likely((flags & KMALLOC_NOT_NORMAL_BITS) == 0))
+    // ...
+    return KMALLOC_PARTITION_START + hash_64(token.v ^ random_kmalloc_seed,
+                         ilog2(KMALLOC_PARTITION_CACHES_NR + 1));
+// ...
+if (IS_ENABLED(CONFIG_ZONE_DMA) && (flags & __GFP_DMA))
+    return KMALLOC_DMA;
+if (!IS_ENABLED(CONFIG_MEMCG) || (flags & __GFP_RECLAIMABLE))
+    return KMALLOC_RECLAIM;
+else
+    return KMALLOC_CGROUP;
+```
+
+<Diagram id="lx-familias">
+A escolha da variante. Pedidos sem opções especiais são divididos entre 16.
+</Diagram>
+
+## Separar por duração
+
+Um slab só é liberado quando todos os objetos dele são. Se um objeto que dura meses fica no mesmo slab que outros descartáveis, ele prende a página. A variante `rcl`, de *reclaimable*, recebe os objetos que podem ser liberados quando a memória faltar, pedidos com a opção `__GFP_RECLAIMABLE`. Um exemplo são os nomes de arquivos longos demais para caber na estrutura comum.
+
+Essa separação vai além do SLUB. As páginas desses caches são pedidas ao buddy como do tipo *Reclaimable*, e ficam em trechos de 2 MB separados das páginas fixas, como visto na lição sobre fragmentação.
+
+## Separar por dono
+
+Boa parte da memória do kernel é gasta a pedido de algum processo. Quando um contêiner abre um milhão de arquivos, as estruturas correspondentes ficam no kernel, mas o consumo deveria ser cobrado dele. Esses pedidos usam a opção `GFP_KERNEL_ACCOUNT` e vão para a variante `cg`, de *cgroup*.
+
+Cada objeto cobrado precisa guardar a quem pertence, o que custa um ponteiro e mais um dado auxiliar por objeto. Os caches comuns não têm esse gasto. Essas informações ficam em um vetor alocado fora do slab, ou no espaço sem uso do fim do slab, quando o vetor cabe nele.
+
+## Separar para proteger
+
+As variantes `part` têm outro motivo. Uma das falhas mais exploradas no kernel é o **use-after-free**, em que um trecho de código continua usando um objeto depois de devolvê-lo. Sozinho, o erro costuma causar apenas comportamento estranho. Nas mãos de um invasor, ele segue um roteiro:
+
+<Diagram id="lx-uaf">
+O roteiro de um ataque por use-after-free. As variantes do `kmalloc` atrapalham a terceira etapa.
+</Diagram>
+
+O invasor provoca a devolução do objeto e, em seguida, faz o kernel criar muitos objetos do mesmo tamanho com conteúdo escolhido por ele. Como o SLUB entrega primeiro o que foi devolvido por último, é provável que um desses objetos receba o endereço do objeto devolvido. O código com a falha passa a ler dados do invasor como se fossem do objeto original, e um desses dados pode ser o endereço de uma função a executar.
+
+O ataque depende de os dois objetos estarem no mesmo cache. Com as variantes, cada ponto do código que chama `kmalloc` recebe uma identificação, que é misturada a um número sorteado quando a máquina liga. O resultado escolhe uma entre 16 variantes. O invasor não sabe quais pontos do código usam a mesma variante, e a combinação muda a cada reinicialização.
+
+Outra medida com o mesmo objetivo são os **buckets** dedicados. Trechos do kernel que copiam dados de tamanho escolhido pelo usuário são os favoritos para ocupar o espaço, e recebem um conjunto de caches só para eles.
+
+## Juntar caches
+
+O SLUB também pode fazer o contrário e unir caches. Dois deles, com tamanhos quase iguais e as mesmas opções, podem compartilhar os mesmos slabs, o que economiza memória:
+
+```c lx="mm/slab_common.c:208,209,210,211,212,213,0,215,216,0,221,222,0,224,225,0,227" {2,5,8,11,14,17}
+list_for_each_entry_reverse(s, &slab_caches, list) {
+    if (slab_unmergeable(s))
+        continue;
+
+    if (size > s->size)
+        continue;
+    // ...
+    if ((flags & SLAB_MERGE_SAME) != (s->flags & SLAB_MERGE_SAME))
+        continue;
+    // ...
+    if ((s->size & ~(align - 1)) != s->size)
+        continue;
+    // ...
+    if (s->size - size >= sizeof(void *))
+        continue;
+    // ...
+    return s;
+```
+
+A função procura um cache existente em que o objeto caiba com menos de 8 bytes de sobra. Caches com função de inicialização, ou com regras sobre o que pode ser copiado para programas, ficam de fora.
+
+A economia tem um preço. A união coloca objetos sem relação no mesmo cache, e com isso ajuda o ataque descrito acima. Por essa razão, o Fedora e outras distribuições a desligam. A opção `slab_nomerge`, na linha de comando do kernel, desliga a união em qualquer sistema. Para saber se ela está ativa, basta olhar `/sys/kernel/slab`: com a união, muitos nomes são atalhos para o mesmo diretório.
+
+<Note>
+Separar tem um custo que cresce com o número de caches. Cada um mantém os próprios slabs parciais e os próprios sheaves em cada CPU. Com 16 variantes de cada tamanho, há 16 vezes mais estoques parados. O kernel aceita esse gasto em troca da proteção, e quem precisa de cada megabyte pode compilar o kernel sem ela.
+</Note>
+
+<Sources>
+<Src p="include/linux/slab.h#L703-L783">Os tipos e a escolha entre eles</Src>
+<Src p="mm/slab_common.c#L835-L902">Os nomes das variantes</Src>
+<Src p="mm/slab_common.c#L155-L230">A união de caches</Src>
+</Sources>

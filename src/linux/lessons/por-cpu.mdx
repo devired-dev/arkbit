@@ -1,0 +1,123 @@
+---
+title: "Páginas guardadas por CPU"
+part: 3
+order: 13
+description: "Cada CPU mantém um pequeno estoque de páginas livres só para ela. A maioria dos pedidos é atendida por esse estoque, sem tocar nas listas compartilhadas da zona. Esta lição mostra como ele é abastecido e quando é esvaziado."
+quiz:
+  question: "Uma CPU devolve uma página e, logo depois, pede outra. Qual ela tende a receber?"
+  options:
+    - text: "A mesma que acabou de devolver."
+      correct: true
+      why: "A página devolvida entra no começo da lista, e o pedido tira do começo. Como ela ainda deve estar no cache do processador, reutilizá-la também é mais rápido."
+    - text: "A que está livre há mais tempo."
+      correct: false
+      why: "Essa é a menos vantajosa, porque o conteúdo dela já saiu do cache do processador. Ela fica no fim da lista."
+    - text: "Uma escolhida ao acaso, por segurança."
+      correct: false
+      why: "O sorteio existe no SLUB, na ordem dos objetos de um slab novo. As listas por CPU seguem a ordem das devoluções."
+---
+
+## Uma trava muito disputada
+
+As listas de blocos livres de uma zona são protegidas por uma única trava. Em uma máquina com 64 CPUs, se cada falta de página precisasse dela, as CPUs passariam boa parte do tempo esperando umas pelas outras. E mesmo quando a trava está livre, o bloco de memória que a contém precisa viajar entre os caches das CPUs que a usam, o que custa dezenas de nanossegundos.
+
+A saída é dar a cada CPU um estoque próprio. No código ele se chama **pcp**, de *per-CPU pages*, e existe um para cada combinação de CPU e zona:
+
+```c lx="include/linux/mmzone.h:844,845,846,847,848,849,850,0,859,860" {3,4,7,9}
+struct per_cpu_pages {
+    spinlock_t lock;    /* Protects lists field */
+    int count;      /* number of pages in the list */
+    int high;       /* high watermark, emptying needed */
+    int high_min;       /* min high watermark */
+    int high_max;       /* max high watermark */
+    int batch;      /* chunk size for buddy add/remove */
+    // ...
+    struct list_head lists[NR_PCP_LISTS];
+} ____cacheline_aligned_in_smp;
+```
+
+<Diagram id="lx-pcp">
+O caminho de uma página entre as listas por CPU e o buddy. As setas azuis são as operações frequentes, e as brancas ocorrem em lotes.
+</Diagram>
+
+As listas são separadas pelo tipo da página, que é assunto da próxima lição, e pela ordem. Os blocos guardados vão até a ordem 3, e há uma lista à parte para os de 2 MB. Pedidos de outros tamanhos vão sempre ao buddy.
+
+## Pedir
+
+O pedido tira a primeira página da lista. Se ela estiver vazia, um lote inteiro é trazido do buddy de uma vez:
+
+```c lx="mm/page_alloc.c:3335,3336,0,3353,3354,3355,0,3357,3358,3359,3360,0,3362,3363,3364" {2,4,7,12,13}
+if (list_empty(list)) {
+    int batch = nr_pcp_alloc(pcp, zone, order);
+    // ...
+    alloced = rmqueue_bulk(zone, order,
+            batch, list,
+            migratetype, alloc_flags);
+    // ...
+    pcp->count += alloced << order;
+    if (unlikely(list_empty(list)))
+        return NULL;
+}
+// ...
+page = list_first_entry(list, struct page, pcp_list);
+list_del(&page->pcp_list);
+pcp->count -= 1 << order;
+```
+
+A função `rmqueue_bulk` toma a trava da zona uma vez e retira várias páginas. No computador usado nas medições, o lote básico é de 63 páginas. Se a CPU continua pedindo sem devolver, o lote dobra a cada reabastecimento, e a quantidade de vezes em que a trava é necessária cai ainda mais.
+
+## Devolver
+
+A página devolvida entra no começo da lista da CPU. Enquanto o número de páginas no estoque estiver abaixo de um limite, o campo `high`, nada mais acontece:
+
+```c lx="mm/page_alloc.c:2862,2863,2864,0,2893,2894,2895,0,2897,2898,2899,2900" {2,5,6,9,11}
+pindex = order_to_pindex(migratetype, order);
+list_add(&page->pcp_list, &pcp->lists[pindex]);
+pcp->count += 1 << order;
+// ...
+high = nr_pcp_high(pcp, zone, batch, free_high);
+if (pcp->count < high)
+    return true;
+// ...
+to_free = nr_pcp_free(pcp, batch, high, free_high);
+while (to_free > 0 && pcp->count > 0) {
+    to_free_batched = min(to_free, batch);
+    free_pcppages_bulk(zone, to_free_batched, pcp, pindex);
+```
+
+Quando o limite é atingido, um lote volta para o buddy, e só nesse momento as páginas têm a chance de se juntar com as parceiras. Uma página que está no estoque de uma CPU não aparece como livre para o buddy, e por isso impede a união do bloco em que está.
+
+Há um motivo para que tanto a devolução quanto o pedido usem o começo da lista. A página devolvida há pouco provavelmente ainda tem parte do conteúdo no cache do processador, e quem a receber vai escrever nela logo em seguida. Com essa ordem, as páginas devolvidas há menos tempo são as primeiras a serem reutilizadas.
+
+## Um limite que se ajusta
+
+O limite do estoque, o `high` de cada CPU, não deve ser confundido com o limite `high` de uma zona, que aparece na próxima lição. O tamanho ideal do estoque depende do uso. Um valor pequeno obriga muitas idas ao buddy, e um valor grande deixa memória parada. Antigamente o limite era fixo. Hoje ele varia entre um mínimo e um máximo, conforme o comportamento recente de cada CPU. Três delas, em `/proc/zoneinfo`:
+
+```text
+cpu: 0   count: 1850   high: 3553   batch: 63   high_min: 1441   high_max: 33310
+cpu: 1   count: 1362   high: 2126   batch: 63   high_min: 1441   high_max: 33310
+cpu: 2   count:  900   high: 2323   batch: 63   high_min: 1441   high_max: 33310
+```
+
+Se a CPU devolve muitas páginas em sequência, o limite sobe para que elas caibam. Se fica sem usar, uma tarefa periódica o reduz em um oitavo por vez e devolve o excesso. O máximo é alto: 33.310 páginas são 130 MB por CPU. Esse valor só é atingido com bastante memória livre. Quando a memória livre da zona fica baixa, o kernel reduz o limite de cada estoque ao valor mínimo.
+
+## A conta que não fecha
+
+As páginas dos estoques não são contadas como livres. Em momentos de falta, isso pode confundir quem lê os números. Em um teste com 512 MB de RAM, o relatório do momento em que a memória acabou dizia:
+
+```text
+free:799 free_pcp:8028
+```
+
+Havia dez vezes mais páginas nos estoques das quatro CPUs do que no buddy. Antes de desistir de um pedido, o kernel esvazia os estoques de todas as CPUs para o buddy e tenta de novo, o que também dá às páginas a chance de formar blocos maiores.
+
+## O padrão que se repete
+
+Essa solução aparece em vários lugares do kernel: um estoque por CPU na frente, uma estrutura compartilhada atrás e a transferência em lotes entre as duas. A parte 4 mostra que o SLUB 7.3 adotou exatamente o mesmo desenho, com um nível intermediário a mais.
+
+<Sources>
+<Src p="mm/page_alloc.c#L3326-L3398">A retirada do estoque</Src>
+<Src p="mm/page_alloc.c#L2844-L2995">A devolução</Src>
+<Src p="mm/page_alloc.c#L2576-L2607">A redução periódica</Src>
+<Src p="mm/page_alloc.c#L6120-L6165">O tamanho do lote</Src>
+</Sources>

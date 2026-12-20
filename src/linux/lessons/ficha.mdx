@@ -1,0 +1,131 @@
+---
+title: "A ficha de cada página"
+part: 3
+order: 10
+description: "Para cada página física, o kernel mantém 64 bytes de informação: quem a usa, quantas vezes e em que estado está. Esta lição apresenta essa ficha, a struct page, e o folio, que agrupa várias delas."
+quiz:
+  question: "O kernel tem o endereço de um objeto que está no meio de um slab de 8 páginas. Como ele descobre qual é o slab?"
+  options:
+    - text: "Procura o endereço em uma lista de todos os slabs."
+      correct: false
+      why: "Não existe essa lista, e a busca seria lenta demais para ser feita a cada `kfree`."
+    - text: "Calcula a ficha da página e, se ela for de uma página do meio do conjunto, segue até a primeira."
+      correct: true
+      why: "O endereço leva à ficha por uma conta. As fichas das páginas seguintes de um conjunto guardam o caminho até a primeira, onde estão os dados do slab."
+    - text: "Lê um cabeçalho gravado antes do objeto."
+      correct: false
+      why: "O SLUB não grava cabeçalho junto dos objetos. O endereço basta, e assim não se gasta memória em cada alocação."
+---
+
+## Uma ficha por página
+
+O kernel precisa saber muita coisa sobre cada página da RAM: se está livre, quem a usa, se foi alterada e ainda não chegou ao disco, se pode ser descartada. Esses dados ficam em uma estrutura de 64 bytes chamada `struct page`. Existe uma para cada página física, criada quando a máquina liga.
+
+São 64 bytes para cada 4.096, ou 1,6% da RAM. Em uma máquina de 16 GB, as fichas ocupam 256 MB o tempo todo. Por esse motivo, acrescentar um campo à `struct page` é algo que os desenvolvedores do kernel evitam quase a qualquer custo.
+
+## Encontrar a ficha
+
+As fichas formam uma lista contínua em uma região própria dos endereços do kernel, a `vmemmap`. A ficha da página número N é o item N da lista, e tanto a passagem do número para a ficha quanto a da ficha para o número são contas simples:
+
+```c lx="include/asm-generic/memory_model.h:46,47" {1,2}
+#define __pfn_to_page(pfn)  (vmemmap + (pfn))
+#define __page_to_pfn(page) (unsigned long)((page) - vmemmap)
+```
+
+Somando isso ao mapa direto, o kernel vai de um ponteiro qualquer até a ficha da página em que ele está:
+
+```c lx="arch/x86/include/asm/page.h:62"
+#define virt_to_page(kaddr) pfn_to_page(__pa(kaddr) >> PAGE_SHIFT)
+```
+
+```text
+objeto                    ffff89c081b8eb80
+endereço físico                    1b8eb80     menos o começo do mapa direto
+número da página                      1b8e     sem os 12 bits de baixo
+ficha                     fffff2300006e380     vmemmap + 1b8e × 64 bytes
+```
+
+Há máquinas em que a memória física tem grandes buracos, e seria um desperdício guardar fichas para páginas que não existem. Como a `vmemmap` é uma região de endereços virtuais, as partes correspondentes aos buracos simplesmente não recebem páginas.
+
+## Uma ficha, muitos significados
+
+Uma página de um arquivo, uma página livre e uma página do SLUB precisam de informações diferentes, e não há espaço para todas. A ficha resolve isso com uma `union`, em que os mesmos bytes são interpretados de formas diferentes conforme o uso:
+
+```c lx="include/linux/mm_types.h:80,81,0,89,90,0,97,0,100,101,0,104,0,116,117,0,129,130,131" {1,4,6,8,10,12,15,16}
+struct page {
+    memdesc_flags_t flags;      /* Atomic flags, some possibly
+    // ...
+    union {
+        struct {    /* Page cache and anonymous pages */
+                // ...
+                struct list_head lru;
+                // ...
+                struct list_head buddy_list;
+                struct list_head pcp_list;
+            // ...
+            struct address_space *mapping;
+            // ...
+            unsigned long private;
+        };
+        // ...
+        struct {    /* Tail pages of compound page */
+            unsigned long compound_info;    /* Bit zero is set */
+        };
+```
+
+<Diagram id="lx-page">
+Os 64 bytes da mesma ficha em quatro situações. Cada quadrado vale 2 bytes.
+</Diagram>
+
+Um campo chamado `page_type` guarda o que a página é quando não se trata de memória comum. Um valor indica que ela está livre no buddy, outro que é uma tabela de páginas, outro que pertence ao SLUB. É por esse campo que o `kfree` distingue um objeto do SLUB de um bloco que veio direto do alocador de páginas.
+
+<Terms>
+<Term name="flags">Marcas sobre o estado: travada, alterada, em gravação, recentemente usada. Os bits mais altos dizem a que zona e a que nó a página pertence.</Term>
+<Term name="_refcount">Quantos usuários a página tem. Quando chega a zero, ela volta ao alocador.</Term>
+<Term name="_mapcount">Quantas entradas de tabelas de páginas apontam para ela.</Term>
+<Term name="lru">A posição nas listas que decidem o que sai da memória primeiro, assunto da parte 5.</Term>
+</Terms>
+
+A diferença entre os dois contadores importa. Uma página pode estar em uso sem que nenhum processo a tenha mapeado, por exemplo quando pertence a um arquivo que foi lido com `read`. O `_refcount` decide quando a página pode ser liberada. O `_mapcount` informa de quantas tabelas de páginas ela precisa ser retirada antes disso.
+
+## Várias páginas como uma
+
+O kernel costuma tratar grupos de páginas vizinhas como uma coisa só. Um slab pode ter 8 páginas, uma página grande tem 512 e um arquivo pode ser guardado em blocos de 16. O nome antigo desse arranjo é *compound page*: a primeira página tem os dados do conjunto, e as outras guardam, com o bit 0 ligado, a informação que leva à primeira.
+
+Por muitos anos o mesmo tipo, `struct page`, serviu para a primeira página de um grupo, para as demais páginas do grupo e para páginas avulsas. Uma função que recebia um ponteiro desse tipo não sabia qual dos três casos tinha recebido, e quase todas começavam com uma conversão por precaução. Erros nessa parte eram comuns e difíceis de achar.
+
+A partir da versão 5.16, o kernel passou a ter um tipo separado, o **folio**. Um folio é um conjunto de uma ou mais páginas vizinhas, em quantidade que é sempre potência de dois, e um ponteiro para ele nunca indica uma página do meio. A maior parte da gerência de memória já foi reescrita com folios, e é por isso que o código desta trilha quase sempre usa `folio` em vez de `page`.
+
+## Tirar a ficha do lugar
+
+Há um plano de longo prazo para reduzir a `struct page` a 8 bytes. Cada ficha guardaria só o tipo da página e um ponteiro para uma estrutura do tamanho certo para aquele uso. O SLUB já deu o primeiro passo, com um tipo próprio:
+
+```c lx="mm/slab.h:115,116,117,118,119,120,121,122,123,124,0,127,0,134" {2,5,8,9}
+/* Reuses the bits in struct page */
+struct slab {
+    memdesc_flags_t flags;
+
+    struct kmem_cache *slab_cache;
+    union {
+        struct {
+            struct list_head slab_list;
+            /* Double-word boundary */
+            struct freelist_counters;
+    // ...
+    };
+// ...
+};
+```
+
+A `struct slab` ocupa os mesmos 64 bytes da ficha, com nomes diferentes para os campos. O código do SLUB não precisa mais saber que está escrevendo em uma `struct page`, e o compilador impede que se misturem as duas. Logo depois da definição, uma série de verificações feitas na compilação garante que os campos em comum continuam nas mesmas posições.
+
+<Note>
+O desperdício das fichas em páginas grandes também foi atacado. Das 512 fichas de uma página de 2 MB do hugetlbfs, quase todas têm o mesmo conteúdo. O kernel pode apontar várias páginas da `vmemmap` para uma só e devolver as outras à memória livre. Em um servidor com 1 TB reservado dessa forma, a economia fica em torno de 14 GB.
+</Note>
+
+<Sources>
+<Src p="include/linux/mm_types.h#L40-L230">A struct page</Src>
+<Src p="include/linux/mm_types.h#L355-L500">O folio</Src>
+<Src p="include/linux/page-flags.h#L93-L135">As marcas de estado</Src>
+<Src p="mm/slab.h#L115-L181">A struct slab</Src>
+</Sources>

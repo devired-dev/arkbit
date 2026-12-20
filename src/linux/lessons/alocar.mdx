@@ -1,0 +1,208 @@
+---
+title: "Alocar: sheaves e barn"
+part: 4
+order: 18
+description: "Cada CPU guarda vetores de ponteiros para objetos prontos. Pedir um objeto é, quase sempre, retirar o último ponteiro de um deles. Esta lição mostra esse caminho e os três níveis usados quando o vetor acaba, com um laboratório no final."
+quiz:
+  question: "O sheaf principal de uma CPU está vazio e o reserva está cheio. O que acontece no próximo pedido?"
+  options:
+    - text: "Os dois trocam de papel, e o pedido é atendido."
+      correct: true
+      why: "Trocar dois ponteiros basta. Nenhuma trava compartilhada com outras CPUs é usada."
+    - text: "Os objetos do reserva são copiados para o principal."
+      correct: false
+      why: "Copiar seria desnecessário. O sheaf inteiro muda de papel com a troca de dois ponteiros."
+    - text: "O kernel busca um sheaf cheio no barn."
+      correct: false
+      why: "Isso só ocorre quando o reserva também está vazio. O barn é compartilhado entre as CPUs do nó e exige uma trava."
+---
+
+## Um estoque por CPU
+
+As listas de objetos livres ficam dentro dos slabs, e os slabs podem ser usados por qualquer CPU. Se todo pedido mexesse neles, as CPUs disputariam os mesmos bytes de memória o tempo inteiro. O SLUB evita isso do mesmo modo que o alocador de páginas, com um estoque por CPU.
+
+O estoque é feito de vetores de ponteiros. Cada vetor se chama **sheaf**, palavra inglesa para feixe, e guarda os endereços de objetos livres já retirados dos slabs:
+
+```c lx="mm/slub.c:429,430,0,440,441,442,0,444,445" {5,7}
+struct slab_sheaf {
+    union {
+    // ...
+    };
+    struct kmem_cache *cache;
+    unsigned int size;
+    // ...
+    void *objects[];
+};
+```
+
+Cada cache mantém até três deles por CPU:
+
+```c lx="mm/slub.c:447,448,449,450,451,452" {3,4,5}
+struct slub_percpu_sheaves {
+    local_trylock_t lock;
+    struct slab_sheaf *main; /* never NULL when unlocked */
+    struct slab_sheaf *spare; /* empty or full, may be NULL */
+    struct slab_sheaf *rcu_free; /* for batching kfree_rcu() */
+};
+```
+
+O `main` é o que está em uso. O `spare` é um reserva, sempre vazio ou cheio. O `rcu_free` tem uma função especial, tratada na lição sobre RCU.
+
+<Note>
+Descrições mais antigas do SLUB falam em um slab por CPU e em uma lista de slabs parciais por CPU. Esse era o desenho até pouco tempo atrás: cada CPU era dona de um slab inteiro e tirava objetos da lista dele. Os sheaves entraram na versão 6.18, de 2025, e no código da 7.3 o mecanismo anterior não existe mais. Os arquivos `cpu_slabs` e `cpu_partial` ainda aparecem em `/sys/kernel/slab`, mas sempre mostram zero.
+</Note>
+
+## O caminho rápido
+
+Esta é a função que atende a maioria dos pedidos:
+
+```c lx="mm/slub.c:4844,4845,4846,4847,4848,4849,4850,0,4855,0,4870,0,4872" {1,6,9,11}
+if (!local_trylock(&s->cpu_sheaves->lock))
+    return NULL;
+
+pcs = this_cpu_ptr(s->cpu_sheaves);
+
+if (unlikely(pcs->main->size == 0)) {
+    pcs = __pcs_replace_empty_main(s, pcs, gfp, alloc_flags);
+// ...
+object = pcs->main->objects[pcs->main->size - 1];
+// ...
+pcs->main->size--;
+// ...
+local_unlock(&s->cpu_sheaves->lock);
+```
+
+O ponteiro é lido do fim do vetor, e o tamanho diminui em um. Como a devolução também usa o fim, o próximo objeto entregue é o devolvido mais recentemente, que tem maior chance de ainda estar no cache do processador.
+
+A trava `cpu_sheaves->lock` não é compartilhada entre as CPUs. Cada CPU tem a sua, que existe só para o caso de uma interrupção chegar no meio da operação e também pedir memória. O nome da função, `local_trylock`, indica o que acontece nessa situação: se a trava já estiver ocupada, a interrupção não espera por ela e pede o objeto por um caminho mais lento, direto nos slabs. Como nenhuma outra CPU toca nessa trava, adquiri-la não exige instruções atômicas caras.
+
+## Quando o vetor acaba
+
+Um sheaf do cache de 64 bytes tem 60 ponteiros. Depois de 60 pedidos sem devolução, ele fica vazio. A função `__pcs_replace_empty_main` tenta então três fontes, da mais barata para a mais cara.
+
+<Diagram id="lx-sheaves">
+Os níveis do SLUB. Os dois primeiros pertencem a uma CPU. Os seguintes são compartilhados, e o acesso a eles é mais lento.
+</Diagram>
+
+A primeira é o reserva. Se ele estiver cheio, os dois trocam de lugar:
+
+```c lx="mm/slub.c:4730,4731,4732,4733" {2}
+if (pcs->spare && pcs->spare->size > 0) {
+    swap(pcs->main, pcs->spare);
+    return pcs;
+}
+```
+
+A segunda é o **barn**, palavra inglesa para celeiro. É um depósito de sheaves, um por nó NUMA, compartilhado entre as CPUs dele. A CPU entrega o seu sheaf vazio e leva um cheio:
+
+```c lx="mm/slub.c:3244,3245,3246,3247,3248,3249,3250,3251" {2,4,5}
+if (likely(barn->nr_full)) {
+    full = list_first_entry(&barn->sheaves_full, struct slab_sheaf,
+                barn_list);
+    list_del(&full->barn_list);
+    list_add(&empty->barn_list, &barn->sheaves_empty);
+    barn->nr_full--;
+    barn->nr_empty++;
+}
+```
+
+Essa troca precisa de uma trava comum às CPUs do nó. A CPU mantém a trava só enquanto troca os dois sheaves de lugar, e cada troca traz 60 objetos. O barn guarda no máximo 10 sheaves cheios e 10 vazios.
+
+## Encher um sheaf
+
+Se o barn não tem nenhum cheio, é preciso ir aos slabs. A CPU pega um sheaf vazio, libera a trava local e chama `refill_objects`, que tenta, em ordem:
+
+```c lx="mm/slub.c:7405,7406,7407,7408,7409,0,7411,7412,7413,7414,0,7416,0,7418,0,7424,0,7427,7428" {1,7,14,16,18}
+    refilled = __refill_objects_node(s, p, gfp, min, max,
+                     get_node(s, local_node),
+                     /* allow_spin = */ true);
+    if (refilled >= min)
+        return refilled;
+    // ...
+    refilled += __refill_objects_any(s, p + refilled, gfp, min - refilled,
+                     max - refilled);
+    if (refilled >= min)
+        return refilled;
+// ...
+new_slab:
+    // ...
+    slab = new_slab(s, gfp, SLAB_ALLOC_DEFAULT, local_node);
+    // ...
+    refilled += alloc_from_new_slab(s, slab, p + refilled, max - refilled,
+    // ...
+    if (refilled < min)
+        goto new_slab;
+```
+
+<Terms>
+<Term name="slabs parciais do nó">Slabs que têm objetos em uso e objetos livres. Vários são retirados da lista de uma vez, e a lista de livres de cada um é levada inteira.</Term>
+<Term name="slabs parciais de outros nós">Essa etapa só existe em máquinas com mais de um nó NUMA. O kernel recorre a ela raramente, porque o acesso à memória de outro nó é mais lento.</Term>
+<Term name="slab novo">Um bloco de páginas pedido ao buddy. Os objetos que não couberem no sheaf ficam no slab, que entra na lista de parciais.</Term>
+</Terms>
+
+Levar a lista inteira é feito com uma única troca atômica. A CPU grava nulo no começo da lista, declara todos os objetos como em uso e passa a ter uma corrente de objetos só dela:
+
+```c lx="mm/slub.c:4448,4449,4450,4451,4452,0,4455,0,4457" {4,7,9}
+    old.freelist = slab->freelist;
+    old.counters = slab->counters;
+
+    new.freelist = NULL;
+    new.counters = old.counters;
+    // ...
+    new.inuse = old.objects;
+// ...
+} while (!slab_update_freelist(s, slab, &old, &new, "get_freelist_nofreeze"));
+```
+
+Note o que isso significa para os contadores. Do ponto de vista do slab, um objeto que está em um sheaf já foi entregue. O campo `inuse` soma dois grupos diferentes: os objetos que algum código do kernel está usando e os que estão parados no estoque de uma CPU.
+
+## O tamanho de um sheaf
+
+O tamanho depende do objeto. Guardar 60 objetos de 64 bytes custa menos de 4 kB, mas guardar 60 de 8 kB custaria quase meio megabyte por CPU:
+
+```c lx="mm/slub.c:7897,7898,7899,7900,7901,7902,7903,7904" {1,3,5,8}
+if (s->size >= PAGE_SIZE)
+    capacity = 4;
+else if (s->size >= 1024)
+    capacity = 12;
+else if (s->size >= 256)
+    capacity = 26;
+else
+    capacity = 60;
+```
+
+O valor é ajustado para que a estrutura ocupe exatamente um tamanho do `kmalloc`, já que os próprios sheaves são alocados com ele. Na prática, os caches de até 192 bytes têm 60 ponteiros, os de 256 e 512 têm 28, os de 1 e 2 kB têm 12, e os maiores têm 4.
+
+## O que vem antes e depois
+
+A função que reúne tudo mostra ainda duas etapas em volta da alocação:
+
+```c lx="mm/slub.c:4974,0,4978,0,4984,0,4986,4987,0,4996" {3,5,8,10}
+s = slab_pre_alloc_hook(s, gfpflags);
+// ...
+object = kfence_alloc(s, ac->orig_size, gfpflags);
+// ...
+object = alloc_from_pcs(s, gfpflags, ac->alloc_flags, node);
+// ...
+if (unlikely(!object))
+    object = ___slab_alloc(s, gfpflags, node, ac);
+// ...
+slab_post_alloc_hook(s, gfpflags, 1, &object, ac);
+```
+
+O `kfence_alloc` desvia, de tempos em tempos, um pedido para uma área vigiada, recurso explicado na lição sobre depuração. O `slab_post_alloc_hook` zera o objeto quando isso foi pedido e registra a memória na conta do cgroup. Se o caminho pelos sheaves falhar, `___slab_alloc` busca um único objeto direto nos slabs.
+
+## Experimente
+
+O laboratório tem duas CPUs e um cache com sheaves de 4 objetos, para que os níveis se esgotem depressa. Os slabs também têm 4 objetos, e o barn aceita 2 sheaves de cada tipo.
+
+<SheafLab />
+
+Tente alocar tudo em uma CPU e devolver na outra. É um padrão comum em rede, em que uma CPU recebe os pacotes e outra os processa. A CPU que devolve enche os seus sheaves e leva os cheios ao barn. A CPU que aloca esvazia os seus e busca os cheios no barn. Assim, os objetos voltam à primeira CPU sem passar pelos slabs.
+
+<Sources>
+<Src p="mm/slub.c#L4826-L4877">O caminho rápido</Src>
+<Src p="mm/slub.c#L4714-L4824">A troca de um sheaf vazio</Src>
+<Src p="mm/slub.c#L7265-L7432">O reabastecimento a partir dos slabs</Src>
+<Src p="mm/slub.c#L7872-L7917">O tamanho dos sheaves</Src>
+</Sources>

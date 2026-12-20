@@ -1,0 +1,121 @@
+---
+title: "fork e copy-on-write"
+part: 2
+order: 8
+description: "A chamada fork cria um processo idêntico ao que a chamou. Em vez de copiar a memória, o kernel compartilha as páginas entre os dois e só copia aquelas em que um deles escrever."
+quiz:
+  question: "Depois de um `fork`, o filho escreve em uma página e recebe uma cópia. Em seguida o pai escreve na mesma página. O que o kernel faz?"
+  options:
+    - text: "Copia de novo, porque a entrada do pai está sem permissão de escrita."
+      correct: false
+      why: "A entrada está mesmo sem permissão, e por isso há uma falta. Mas o kernel percebe que o pai ficou sozinho com a página original, e não há motivo para copiá-la."
+    - text: "Nada, já que o pai sempre pode escrever."
+      correct: false
+      why: "O `fork` retirou a permissão de escrita dos dois. O pai também passa por uma falta de página."
+    - text: "Devolve a permissão de escrita, sem copiar."
+      correct: true
+      why: "O filho já tem a própria cópia, e o pai é o único que usa a página original. No teste da lição, o PFN do pai não mudou."
+---
+
+## Copiar sem copiar
+
+No Linux, um processo novo nasce de um `fork`, que duplica o processo atual. Os dois continuam do mesmo ponto, com o mesmo conteúdo na memória, e a partir daí as mudanças que um faz na própria memória não aparecem na memória do outro.
+
+Copiar toda a memória seria caro e, na maior parte das vezes, inútil. O uso mais comum do `fork` é abrir outro programa, e o primeiro passo do filho costuma ser um `exec`, que descarta a memória recebida do pai. Por isso o kernel adia a cópia. Os dois processos passam a apontar para as mesmas páginas físicas, com as entradas marcadas como só de leitura, e uma página só é duplicada quando alguém tenta escrever nela. A técnica se chama **copy-on-write**, ou COW.
+
+## O que o fork copia
+
+As VMAs são duplicadas uma a uma, e para cada uma o kernel percorre as tabelas do pai e monta as do filho. O trecho que trata de uma entrada é este:
+
+```c lx="mm/memory.c:1189,1190,1191,1192,1193,0,1198,0,1200" {2,3,4,9}
+/* If it's a COW mapping, write protect it both processes. */
+if (vma_is_cow_mapping(src_vma) && writable) {
+    wrprotect_ptes(src_mm, addr, src_pte, nr);
+    pte = pte_wrprotect(pte);
+}
+// ...
+pte = pte_mkold(pte);
+// ...
+set_ptes(dst_vma->vm_mm, addr, dst_pte, pte, nr);
+```
+
+A permissão de escrita é retirada nos dois lados. Se só o filho a perdesse, o pai poderia alterar a página e o filho veria a mudança. A retirada no pai também obriga um flush da TLB, para que nenhuma CPU continue escrevendo na página por meio da tradução antiga, que ainda permite escrita.
+
+Regiões de arquivos costumam ser puladas, porque as entradas delas podem ser refeitas depois com faltas de página comuns. O que precisa ser copiado são as entradas da memória anônima, já que não há outro registro de onde essas páginas estão.
+
+O custo do `fork` depende, portanto, do tamanho das tabelas. Medido no mesmo computador, com a memória toda em uso:
+
+```text
+memória do processo    tempo do fork    tabelas de páginas
+   1 MB                        84 µs                 48 kB
+  64 MB                     1.273 µs                172 kB
+ 256 MB                     4.936 µs                556 kB
+1.024 MB                   24.077 µs              2.096 kB
+```
+
+Um servidor com 100 GB em uso pode passar segundos dentro de um único `fork`, mesmo sem copiar nenhuma página de dados. Bancos de dados em memória que usam essa chamada para gravar cópias de segurança conhecem bem o efeito.
+
+## A primeira escrita
+
+Quando o pai ou o filho escreve, o processador encontra uma entrada presente e sem permissão, e gera uma falta. A VMA diz que a escrita é permitida, e o kernel conclui que se trata de COW. A função `do_wp_page` decide se é preciso copiar:
+
+```c lx="mm/memory.c:4450,4451,4452,4453,0,4458,4459,4460,0,4472" {2,6,10}
+if (folio && folio_test_anon(folio) &&
+    (PageAnonExclusive(vmf->page) || wp_can_reuse_anon_folio(folio, vma))) {
+    if (!PageAnonExclusive(vmf->page))
+        SetPageAnonExclusive(vmf->page);
+    // ...
+    wp_page_reuse(vmf, folio);
+    return 0;
+}
+// ...
+return wp_page_copy(vmf);
+```
+
+A condição pergunta se a página é usada só por este processo. Há duas formas de saber. A primeira é uma marca na própria página, `PageAnonExclusive`, que o `fork` apaga ao compartilhá-la. A segunda é contar as referências: se restou apenas a do próprio processo, a página voltou a ser exclusiva. Nos dois casos basta devolver a permissão de escrita. Só quando há outro usuário é que `wp_page_copy` pede uma página nova e copia os 4.096 bytes.
+
+<Diagram id="lx-cow">
+Um processo com três páginas antes e depois do `fork`. Cada cor é uma página física.
+</Diagram>
+
+O teste real segue os mesmos passos. O número é o PFN da primeira página, e entre parênteses está quantos processos a usam:
+
+```text
+pai antes do fork            90952 (1)
+filho depois do fork         90952 (2)
+filho escreve                1ce95        copiou
+pai lê                       90952 (1)
+pai escreve                  90952        não copiou
+```
+
+## Por que contar referências não é simples
+
+A regra para decidir entre copiar e reaproveitar já causou falhas de segurança. Outros trechos do kernel podem segurar uma página por um tempo, por exemplo para que um dispositivo grave nela diretamente. Se o COW ignorasse esse uso, o processo continuaria com uma cópia enquanto o dispositivo escreve na original, e os dados se perderiam. Se confiasse demais no número de processos que mapeiam a página, um filho poderia ler dados que o pai escreveu depois do `fork`, o que de fato foi descoberto em 2020.
+
+A marca de exclusividade foi criada para encerrar o problema. Ela é definida no momento em que a página é entregue a um único processo, e enquanto estiver ligada a página pode ser escrita sem mais perguntas. Sem a marca, o código exige que a contagem total de referências seja exatamente a esperada:
+
+```c lx="mm/memory.c:4329,4330,4331,0,4338,4339,0,4353,0,4355" {2,5,8}
+if (folio_test_ksm(folio) ||
+    folio_ref_count(folio) > 1 + maybe_in_lru_cache + in_swapcache)
+    return false;
+// ...
+if (folio_ref_count(folio) > 1 + in_swapcache)
+    return false;
+// ...
+folio_move_anon_rmap(folio, vma);
+// ...
+return true;
+```
+
+O comentário original logo acima desse ponto, traduzido, diz que a página está travada, que só resta a referência do próprio mapeamento, que está escuro lá fora e que o código está de óculos escuros. É uma citação de *Os Irmãos Cara de Pau*, usada ali para dizer que, depois de tantas verificações, é seguro seguir em frente.
+
+## Além do fork
+
+O mesmo mecanismo serve para outros casos. A página de zeros da lição anterior é compartilhada por todos e só é substituída na primeira escrita. As variáveis globais de um programa vêm do arquivo executável, em uma região particular, e cada processo que as altera recebe uma cópia. O KSM, usado em servidores com muitas máquinas virtuais, vai além: procura páginas de conteúdo idêntico, deixa uma só e confia no COW para separá-las quando necessário.
+
+<Sources>
+<Src p="mm/memory.c#L1161-L1201">A cópia de uma entrada no fork</Src>
+<Src p="mm/memory.c#L4380-L4473">A decisão na primeira escrita</Src>
+<Src p="mm/memory.c#L4313-L4356">Quando a página pode ser reaproveitada</Src>
+<Src p="mm/mmap.c#L1708-L1900">A duplicação das regiões</Src>
+</Sources>

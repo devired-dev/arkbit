@@ -1,0 +1,123 @@
+---
+title: "O espaço de endereços"
+part: 1
+order: 2
+description: "Os 256 TB de endereços de um processo de 64 bits são divididos entre o programa e o kernel. Esta lição mostra o que fica em cada região e como o kernel acessa a RAM inteira."
+quiz:
+  question: "O kernel tem um ponteiro para um objeto criado com `kmalloc` e precisa do endereço físico dele. Como ele o obtém?"
+  options:
+    - text: "Percorre as tabelas de páginas, como o processador faz."
+      correct: false
+      why: "Funcionaria, mas não é necessário. Os objetos do `kmalloc` ficam no mapa direto, onde a relação entre o endereço virtual e o físico é uma subtração."
+    - text: "Subtrai do ponteiro o endereço em que começa o mapa direto."
+      correct: true
+      why: "No mapa direto, a RAM aparece na mesma ordem em que existe fisicamente. A distância até o começo do mapa é o próprio endereço físico."
+    - text: "Consulta uma lista que associa objetos a endereços."
+      correct: false
+      why: "Essa lista não existe. Ela seria enorme e lenta, e a organização do mapa direto a torna desnecessária."
+---
+
+## 48 bits
+
+Um ponteiro de 64 bits poderia, em tese, indicar 16 milhões de terabytes. Os processadores x86-64 usam só uma parte disso. Na forma mais comum, apenas os 48 bits de baixo são traduzidos, o que dá 256 TB de endereços. Alguns processadores de servidor aceitam 57 bits, com um nível a mais de tabelas. Esta trilha usa a forma de 48, que é a da maioria dos computadores.
+
+Os 16 bits que sobram não podem ter qualquer valor. Eles precisam repetir o bit 47, e um endereço que respeita essa regra é chamado de **canônico**. O resultado é que os endereços válidos formam duas metades separadas por um intervalo enorme que nunca pode ser usado:
+
+<Diagram id="lx-espaco">
+As duas metades do espaço de endereços. A de baixo pertence ao processo e a de cima ao kernel.
+</Diagram>
+
+A metade de baixo muda a cada processo. A de cima é a mesma em todos, e contém o kernel. Ela fica marcada nas tabelas como proibida para programas, e só pode ser acessada quando o processador está executando o próprio kernel.
+
+## A metade do processo
+
+O arquivo `/proc/<pid>/maps` mostra as regiões de um processo. Esta é a saída, resumida, de um programa de teste:
+
+```text
+00400000-00402000          r-xp  /x/lab               código
+00405000-00406000          rw-p  /x/lab               variáveis globais
+25069000-2508a000          rw-p  [heap]               malloc pequeno
+7f66b514b000-7f66b514f000  rw-p                       um mmap
+7f66b514f000-7f66b52c1000  r-xp  /lib64/libc.so.6     biblioteca C
+7f66b5350000-7f66b5352000  r-xp  [vdso]               código do kernel para o programa
+7ffe7176e000-7ffe7178f000  rw-p  [stack]              pilha
+```
+
+As letras indicam o que é permitido: ler (`r`), escrever (`w`) e executar (`x`). O `p` indica que as escritas são particulares do processo.
+
+As três áreas que crescem foram colocadas longe umas das outras. O **heap**, usado pelo `malloc` para pedidos pequenos, começa perto do programa e cresce para cima. A **pilha**, onde ficam as variáveis locais e os endereços de retorno das funções, começa no topo e cresce para baixo. Entre as duas ficam as regiões criadas por `mmap`, que são posicionadas do alto para baixo, a partir de um ponto calculado quando o programa começa:
+
+```c lx="arch/x86/mm/mmap.c:85,86,0,89,90,0,96,97,98" {6,8}
+unsigned long gap = rlim_stack->rlim_cur;
+unsigned long pad = stack_maxrandom_size(task_size) + stack_guard_gap;
+// ...
+if (gap + pad > gap)
+    gap += pad;
+// ...
+gap = clamp(gap, SIZE_128M, (task_size / 6) * 5);
+
+return PAGE_ALIGN(task_size - gap - rnd);
+```
+
+O `gap` é o espaço reservado para a pilha crescer, de no mínimo 128 MB. O `rnd` é um número sorteado a cada execução, e é por causa dele que os endereços mudam toda vez que um programa é aberto. A técnica se chama **ASLR** e serve para dificultar ataques: quem explora uma falha de memória normalmente precisa saber onde está o código ou o dado que pretende usar.
+
+## A metade do kernel
+
+A metade de cima também é dividida em regiões. Quatro delas aparecem nesta trilha:
+
+<Terms>
+<Term name="mapa direto">Toda a RAM da máquina, na ordem física. Tem espaço para 64 TB. Com o sorteio de endereços desligado, começa em `ffff888000000000`. Os objetos do `kmalloc` ficam aqui.</Term>
+<Term name="vmalloc">Uma área de 32 TB em que o kernel monta regiões contínuas a partir de páginas físicas espalhadas. É o assunto de uma lição da parte 4.</Term>
+<Term name="vmemmap">Uma tabela com uma ficha de 64 bytes para cada página física da máquina. Essas fichas são apresentadas na parte 3.</Term>
+<Term name="código do kernel">O programa do kernel em si, em uma faixa de 512 MB a partir de `ffffffff80000000`, e os módulos logo depois.</Term>
+</Terms>
+
+As posições em que começam o mapa direto, a área do `vmalloc` e a `vmemmap` são sorteadas cada vez que a máquina liga. Em uma das inicializações da máquina virtual de teste, o mapa direto começou em `ffff89c080000000`.
+
+## O mapa direto
+
+O kernel precisa ler e escrever em páginas físicas o tempo todo: para zerar uma página antes de entregá-la, para copiar dados de um processo, para usar um objeto do SLUB. Como o processador só aceita endereços virtuais, cada página física precisa ter um. O mapa direto resolve isso de uma vez, com toda a RAM associada em sequência a uma faixa de endereços do kernel.
+
+A conversão entre os dois endereços vira uma soma ou uma subtração. A função que calcula o endereço físico é esta:
+
+```c lx="arch/x86/include/asm/page_64.h:23,24,25,26,27,28,29,30,31" {3,6}
+static __always_inline unsigned long __phys_addr_nodebug(unsigned long x)
+{
+    unsigned long y = x - __START_KERNEL_map;
+
+    /* use the carry flag to determine if x was < __START_KERNEL_map */
+    x = y + ((x > y) ? phys_base : (__START_KERNEL_map - PAGE_OFFSET));
+
+    return x;
+}
+```
+
+Há dois casos porque o código do kernel fica em outra região. Se o endereço está acima de `__START_KERNEL_map`, ele pertence ao código, e a correção é `phys_base`. Se está abaixo, pertence ao mapa direto, e a conta equivale a subtrair `PAGE_OFFSET`, que é o começo do mapa. O truque com `x > y` evita uma comparação a mais: quando a primeira subtração passa do zero, o resultado dá a volta e fica maior que o original.
+
+Um exemplo com números reais, de um objeto criado com `kmalloc(64)`:
+
+```text
+ponteiro               ffff89c081b8eb80
+começo do mapa direto  ffff89c080000000
+endereço físico                 1b8eb80
+número da página                   1b8e
+posição dentro dela                 b80
+```
+
+O número da página física é chamado de **PFN**, de *page frame number*. Ele é o endereço físico dividido por 4.096, o que em hexadecimal significa tirar os três últimos dígitos.
+
+## Por que o kernel está em todos os processos
+
+Seria possível dar ao kernel um espaço de endereços só dele. Nesse caso, cada chamada de sistema exigiria trocar as tabelas de tradução ao entrar no kernel e de novo ao voltar para o programa. Com o kernel presente na metade de cima de todos os processos, basta mudar o nível de permissão do processador.
+
+<Note>
+Em 2018, a falha Meltdown mostrou que alguns processadores deixavam escapar dados da metade do kernel, mesmo com a proibição nas tabelas. A correção, chamada de PTI, dá a esses processadores duas versões das tabelas: uma quase sem o kernel, usada enquanto o programa executa, e outra completa. Processadores que não têm a falha continuam com uma só. O arquivo `/sys/devices/system/cpu/vulnerabilities/meltdown` informa em que caso a máquina está.
+</Note>
+
+Como a metade do kernel é a mesma em todos, um endereço do kernel vale em qualquer processo. Um objeto do SLUB criado durante a chamada de sistema de um programa pode ser usado, pelo mesmo ponteiro, durante a chamada de sistema de outro programa. Já um endereço da metade de baixo só tem sentido junto com o processo a que pertence.
+
+<Sources>
+<Src p="Documentation/arch/x86/x86_64/mm.rst#L1-L80">O mapa completo do espaço de endereços</Src>
+<Src p="arch/x86/mm/mmap.c#L82-L99">A posição da área de mmap</Src>
+<Src p="arch/x86/include/asm/page_64.h#L16-L47">A conversão para endereço físico</Src>
+</Sources>

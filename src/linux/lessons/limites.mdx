@@ -1,0 +1,155 @@
+---
+title: "Limites de memória livre e opções do pedido"
+part: 3
+order: 14
+description: "Um pedido de páginas pode ter de esperar, recuperar memória ou falhar, e quem decide são dois fatores: quanto resta livre na zona e o que o autor do pedido autorizou. Esta lição explica os limites min, low e high e as opções GFP."
+quiz:
+  question: "Por que um trecho de código que segura um spinlock não pode usar `GFP_KERNEL`?"
+  options:
+    - text: "Porque `GFP_KERNEL` usa memória reservada ao kernel."
+      correct: false
+      why: "É o contrário: quem recebe acesso à reserva é o `GFP_ATOMIC`. O `GFP_KERNEL` é a opção comum, sem privilégio."
+    - text: "Porque o pedido pode fazer a thread dormir enquanto recupera memória."
+      correct: true
+      why: "Quem segura um spinlock não pode dormir, já que outras CPUs ficam girando à espera da trava. O `GFP_ATOMIC` garante que a função retorna sem esperar, mesmo que seja com uma falha."
+    - text: "Porque spinlocks só funcionam com páginas da zona DMA."
+      correct: false
+      why: "Não há relação entre travas e zonas."
+---
+
+## Três limites por zona
+
+**Recuperar** uma página é retirá-la do uso que ela tem no momento, sem perder dados, e devolvê-la ao buddy. A parte 5 descreve como isso é feito. Para esta lição, basta saber que a própria recuperação exige memória. Para gravar uma página alterada no disco antes de liberá-la, por exemplo, o kernel precisa criar as estruturas que descrevem a gravação. Se ele esperasse a última página livre para agir, não teria com que trabalhar. Por isso cada zona tem três limites, chamados de *watermarks*:
+
+<Diagram id="lx-limites">
+As páginas livres de uma zona à medida que a memória é consumida. A faixa abaixo do `min` é a reserva.
+</Diagram>
+
+<Terms>
+<Term name="high">Com a memória livre acima deste valor, o kernel não precisa recuperar nada.</Term>
+<Term name="low">Ao cair abaixo dele, o kernel acorda a `kswapd`, uma thread que recupera memória em segundo plano até voltar ao `high`.</Term>
+<Term name="min">Ao chegar aqui, quem pede memória precisa ajudar a recuperá-la antes de receber. O que sobra abaixo é uma reserva para emergências.</Term>
+</Terms>
+
+Na zona Normal da máquina de 16 GB, os valores são 13.838, 17.297 e 20.756 páginas, o que corresponde a 54, 68 e 81 MB. A conta parte de `vm.min_free_kbytes`, dividido entre as zonas, e soma uma distância fixa para os outros dois:
+
+```c lx="mm/page_alloc.c:6660,6661,6662,0,6665,6666" {1,5,6}
+tmp = max_t(u64, tmp >> 2,
+        mult_frac(zone_managed_pages(zone),
+              watermark_scale_factor, 10000));
+// ...
+zone->_watermark[WMARK_LOW]  = min_wmark_pages(zone) + tmp;
+zone->_watermark[WMARK_HIGH] = low_wmark_pages(zone) + tmp;
+```
+
+A distância é o maior valor entre um quarto do `min` e 0,1% da zona. Em servidores com centenas de gigabytes, ela costuma ser pequena para cargas que consomem memória em rajadas. A opção `vm.watermark_scale_factor` a aumenta, e com isso a `kswapd` começa a trabalhar mais cedo.
+
+## O caminho de um pedido
+
+Quase todos os pedidos são atendidos na primeira tentativa, que exige ficar acima do `low`:
+
+```c lx="mm/page_alloc.c:5408,0,5436,5437,5438,0,5449" {1,3,7}
+    fastpath_alloc_flags |= ALLOC_WMARK_LOW;
+// ...
+page = get_page_from_freelist(alloc_gfp, order, fastpath_alloc_flags, &ac);
+if (likely(page) || (alloc_flags & ALLOC_NOLOCK))
+    goto out;
+// ...
+page = __alloc_pages_slowpath(alloc_gfp, order, &ac);
+```
+
+A função `get_page_from_freelist` percorre as zonas, confere o limite de cada uma e retira a página. Se nenhuma servir, começa o caminho lento. Ele tem uma ordem definida:
+
+<Diagram id="lx-pedido">
+O que o kernel tenta antes de recusar um pedido. Cada etapa custa mais que a anterior.
+</Diagram>
+
+No código, as etapas aparecem nesta sequência:
+
+```c lx="mm/page_alloc.c:4877,4878,0,4884,0,4916,0,4927,4928,0,4939,4940,0,4946,4947,0,5030" {2,4,6,11,14,17}
+if (alloc_flags & ALLOC_KSWAPD)
+    wake_all_kswapds(order, gfp_mask, ac);
+// ...
+page = get_page_from_freelist(gfp_mask, order, alloc_flags, ac);
+// ...
+if (!can_direct_reclaim) {
+    // ...
+    goto nopage;
+}
+    // ...
+    page = __alloc_pages_direct_reclaim(gfp_mask, order, alloc_flags,
+                        ac, &did_some_progress);
+// ...
+page = __alloc_pages_direct_compact(gfp_mask, order, alloc_flags, ac,
+                compact_priority, &compact_result);
+// ...
+page = __alloc_pages_may_oom(gfp_mask, order, ac, &did_some_progress);
+```
+
+A segunda tentativa aceita descer até o `min`. Se ela falhar, só continuam os pedidos que têm permissão para esperar. Nesses, a própria thread que fez o pedido recupera algumas páginas, tentam juntar páginas livres em blocos maiores e, no fim, chegam a `__alloc_pages_may_oom`, que pode encerrar um processo.
+
+## O que o autor do pedido autoriza
+
+Cada pedido leva um conjunto de opções, as **GFP flags**, de *get free pages*. Elas descrevem o que o kernel pode fazer para atendê-lo. As combinações mais comuns têm nome:
+
+```c lx="include/linux/gfp_types.h:370,371,0,373,374,375,376,0,380" {1,2,4,5,6,7,9}
+#define GFP_ATOMIC  (__GFP_HIGH|__GFP_KSWAPD_RECLAIM)
+#define GFP_KERNEL  (__GFP_RECLAIM | __GFP_IO | __GFP_FS)
+// ...
+#define GFP_NOWAIT  (__GFP_KSWAPD_RECLAIM | __GFP_NOWARN)
+#define GFP_NOIO    (__GFP_RECLAIM)
+#define GFP_NOFS    (__GFP_RECLAIM | __GFP_IO)
+#define GFP_USER    (__GFP_RECLAIM | __GFP_IO | __GFP_FS | __GFP_HARDWALL)
+// ...
+#define GFP_HIGHUSER_MOVABLE    (GFP_HIGHUSER | __GFP_MOVABLE | __GFP_SKIP_KASAN)
+```
+
+<Terms>
+<Term name="GFP_KERNEL">O caso comum. Pode dormir, gravar no disco e chamar o sistema de arquivos.</Term>
+<Term name="GFP_ATOMIC">Para quem não pode dormir, como o tratamento de uma interrupção. Recebe acesso a parte da reserva abaixo do `min`.</Term>
+<Term name="GFP_NOWAIT">Também não dorme, mas não usa a reserva. Falha com facilidade, e quem o usa precisa ter um plano alternativo.</Term>
+<Term name="GFP_NOIO, GFP_NOFS">Os dois podem esperar. Com `GFP_NOIO`, o kernel não inicia nenhuma leitura ou gravação em disco para atender o pedido. Com `GFP_NOFS`, pode iniciá-las, mas não chama funções do sistema de arquivos.</Term>
+<Term name="GFP_HIGHUSER_MOVABLE">Para páginas de programas. Avisa que a página pode ser mudada de lugar depois.</Term>
+</Terms>
+
+As opções com `NOIO` e `NOFS` evitam um travamento. Suponha que um sistema de arquivos esteja no meio de uma operação, com uma trava já adquirida, e peça memória. Se a recuperação decidisse gravar páginas daquele mesmo sistema de arquivos, precisaria da mesma trava, e a operação esperaria por si mesma para sempre.
+
+## A reserva
+
+O `GFP_ATOMIC` pode usar parte do que está abaixo do `min`:
+
+```c lx="mm/page_alloc.c:3613,3614,0,3623,3624,3625,0,3633,3634,0,3642,3643" {2,5,9,11}
+    if (alloc_flags & ALLOC_MIN_RESERVE) {
+        min -= min / 2;
+        // ...
+        if (alloc_flags & ALLOC_NON_BLOCK)
+            min -= min / 4;
+    }
+    // ...
+    if (alloc_flags & ALLOC_OOM)
+        min -= min / 2;
+// ...
+if (free_pages <= min + z->lowmem_reserve[highest_zoneidx])
+    return false;
+```
+
+Para esse pedido, o limite `min` é reduzido à metade. Se o pedido também não pode esperar, o resultado ainda perde um quarto. Assim, um `GFP_ATOMIC` é atendido até que reste livre cerca de 37% do `min`. Um processo que está sendo encerrado pelo OOM killer também recebe um desconto, porque precisa de um pouco de memória para terminar e devolver todo o resto.
+
+## Pedidos que não falham, e os que falham rápido
+
+Há uma regra que não está escrita na documentação de forma muito visível: um pedido `GFP_KERNEL` de até 8 páginas, na prática, não falha. O kernel repete as etapas até conseguir, e encerra processos se for preciso. Pedidos acima da ordem 3 são tratados de outro modo. Como exigem mais de 8 páginas vizinhas, encerrar um processo não garante que elas apareçam, e o kernel desiste depois de algumas tentativas.
+
+É por isso que blocos grandes aparecem no log com mensagens deste formato, que não significam necessariamente falta de memória:
+
+```text
+page allocation failure: order:5, mode:0x40dc0(GFP_KERNEL|__GFP_COMP|__GFP_ZERO)
+```
+
+A informação que importa nela é a ordem. Uma falha de ordem 0 é grave. Uma de ordem 5 diz que não havia 32 páginas vizinhas livres naquele momento, e código bem escrito recorre a uma alternativa, como o `vmalloc`.
+
+<Sources>
+<Src p="mm/page_alloc.c#L6613-L6675">O cálculo dos limites</Src>
+<Src p="mm/page_alloc.c#L3598-L3674">A conferência de um limite</Src>
+<Src p="mm/page_alloc.c#L4784-L5089">O caminho lento</Src>
+<Src p="include/linux/gfp_types.h#L296-L383">As combinações de opções</Src>
+</Sources>

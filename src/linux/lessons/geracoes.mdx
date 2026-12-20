@@ -1,0 +1,115 @@
+---
+title: "Quais páginas estão em uso"
+part: 5
+order: 26
+description: "Para liberar memória sem atrapalhar ninguém, o kernel precisa descobrir quais páginas não são usadas há mais tempo. Esta lição explica como ele estima isso com a ajuda de um bit do processador e das gerações do MGLRU."
+quiz:
+  question: "Por que o kernel não mantém as páginas em ordem exata de último acesso?"
+  options:
+    - text: "Porque seria preciso executar código do kernel a cada acesso à memória."
+      correct: true
+      why: "O processador acessa a RAM sem avisar o kernel. Ele só deixa um bit ligado na tabela, que diz que houve acesso, mas não quando nem quantas vezes."
+    - text: "Porque a ordem de acesso não ajuda a escolher."
+      correct: false
+      why: "Ajuda bastante: uma página usada há pouco tem boa chance de ser usada de novo. O problema é obter essa ordem."
+    - text: "Porque as páginas não têm espaço para registrar a data."
+      correct: false
+      why: "Espaço poderia ser encontrado. O que não existe é um momento em que o kernel pudesse registrá-la."
+---
+
+## O que vale a pena manter
+
+Quando a memória acaba, alguma página precisa sair. A melhor escolha seria a que vai demorar mais para ser usada, mas o futuro não é conhecido. Uma boa aproximação é olhar o passado: uma página sem uso há muito tempo provavelmente continuará assim. Esse critério se chama **LRU**, de *least recently used*.
+
+Aplicá-lo com exatidão exigiria registrar cada acesso, e o kernel não participa deles. Um programa lê e escreve diretamente na RAM, pela tradução do processador. O que existe é uma pista. Ao usar uma entrada da tabela de páginas, o processador liga o bit 5 dela, o *Accessed*. Se o kernel desligar o bit e olhar de novo mais tarde, saberá se a página foi usada nesse intervalo.
+
+## Gerações
+
+As páginas que podem ser recuperadas são divididas em **gerações**. Cada uma reúne as que foram usadas pela última vez em um mesmo período. Há de duas a quatro gerações por vez, numeradas em ordem crescente, e a de número menor é a mais velha. O mecanismo se chama **MGLRU**, de *multi-generational LRU*, e entrou na versão 6.1.
+
+```c lx="include/linux/mmzone.h:563,0,565,0,567,0,569,0,571" {3,5,9}
+struct lru_gen_folio {
+    // ...
+    unsigned long max_seq;
+    // ...
+    unsigned long min_seq[ANON_AND_FILE];
+    // ...
+    unsigned long timestamps[MAX_NR_GENS];
+    // ...
+    struct list_head folios[MAX_NR_GENS][ANON_AND_FILE][MAX_NR_ZONES];
+```
+
+As páginas de arquivos e as de programas, chamadas de **anônimas**, têm listas separadas. O número da geração mais nova é comum aos dois tipos, mas cada tipo tem o seu próprio número de geração mais velha, porque as páginas de um tipo podem ser recuperadas mais depressa que as do outro.
+
+<Diagram id="lx-geracoes">
+Doze páginas divididas em gerações. Uma volta de envelhecimento promove as que foram usadas.
+</Diagram>
+
+## Envelhecer
+
+O **envelhecimento** cria uma geração nova quando restam só duas. O kernel percorre as tabelas de páginas dos processos, procura entradas com o bit *Accessed* ligado, desliga o bit e anota na ficha da página a geração mais nova. Terminada a volta, o número da geração mais nova aumenta. As páginas que não foram encontradas em uso ficam onde estavam e, por comparação, envelhecem.
+
+Percorrer as tabelas inteiras parece caro, mas costuma custar menos que verificar cada página em separado, porque entradas vizinhas são lidas em sequência. O kernel ainda pula regiões em que quase nada foi usado na volta anterior.
+
+O bit de acesso não é a única pista. Os arquivos lidos com `read` não passam pelas tabelas do programa. Nesse caso, a própria função de leitura anota o acesso na ficha.
+
+## Recuperar
+
+A **recuperação** consome a geração mais velha. As páginas dela são examinadas, uma de cada vez, e separadas:
+
+```c lx="mm/vmscan.c:4657,0,4673,4674,4675,4676,0,4679,4680,4681,0,4690" {3,4,8,9}
+int gen = folio_lru_gen(folio);
+// ...
+if (gen != lru_gen_from_seq(lrugen->min_seq[type])) {
+    list_move(&folio->lru, &lrugen->folios[gen][type][zone]);
+    return true;
+}
+// ...
+if (tier > tier_idx || refs + workingset == BIT(LRU_REFS_WIDTH) + 1) {
+    gen = folio_inc_gen(lruvec, folio);
+    list_move(&folio->lru, &lrugen->folios[gen][type][zone]);
+    // ...
+    return true;
+```
+
+Se a ficha diz que a página está em uma geração mais nova, o envelhecimento a encontrou em uso, e ela só é movida para a lista correta. Essa mudança é adiada até aqui de propósito. Durante o envelhecimento, bastou alterar um número na ficha, sem pegar a trava da lista.
+
+Uma página usada logo depois da última volta ainda parece velha. Por isso, antes de descartá-la, o kernel verifica o bit nas tabelas de quem a utiliza. Se o bit estiver ligado, a página é mantida. O kernel aproveita para examinar também as entradas vizinhas na mesma tabela, já que programas costumam usar trechos inteiros.
+
+## Arquivos ou programas
+
+A cada passada, o kernel precisa decidir qual dos dois tipos perde páginas. O custo não é igual. Descartar uma página de arquivo sem alterações é gratuito, e trazê-la de volta exige uma leitura. Descartar uma página anônima exige gravá-la antes na área de swap.
+
+A escolha se baseia no resultado dos descartes recentes. Ao descartar uma página, o kernel deixa no lugar dela uma pequena anotação com a geração em que estava. Se a página for pedida de novo em pouco tempo, houve um *refault*, sinal de que ela não deveria ter saído. O kernel compara a taxa de refaults das páginas de arquivos com a das páginas anônimas e retira páginas do tipo que tem a menor taxa:
+
+```c lx="mm/vmscan.c:4826,4827,0,4829,4830,0,4835,4836,0,4838" {1,4,7,8,10}
+if (swappiness <= MIN_SWAPPINESS + 1)
+    return LRU_GEN_FILE;
+// ...
+if (swappiness >= MAX_SWAPPINESS)
+    return LRU_GEN_ANON;
+// ...
+read_ctrl_pos(lruvec, LRU_GEN_ANON, MAX_NR_TIERS, swappiness, &sp);
+read_ctrl_pos(lruvec, LRU_GEN_FILE, MAX_NR_TIERS, MAX_SWAPPINESS - swappiness, &pv);
+// ...
+return positive_ctrl_err(&sp, &pv);
+```
+
+O parâmetro `swappiness`, de 0 a 200, pesa a comparação. O valor usual é 60. Com valores baixos, o kernel prefere retirar arquivos, e com valores altos, memória de programas. Não é uma porcentagem de memória, como às vezes se lê, e sim o custo relativo que o kernel atribui a trazer de volta cada tipo de página. Em sistemas que comprimem a área de swap na própria RAM, valores acima de 100 podem fazer sentido, porque a troca fica mais rápida que o disco.
+
+As medições mostram que, em uso normal, os arquivos respondem por quase tudo. No computador do teste, 2,49 milhões de páginas de arquivos haviam sido recuperadas desde que ele foi ligado, contra 28 anônimas.
+
+<Note>
+Antes do MGLRU, o kernel usava duas listas por tipo, uma de páginas ativas e outra de inativas. Esse código ainda existe e é usado quando o MGLRU está desligado. Os campos `Active` e `Inactive` do `/proc/meminfo` vêm dessa época. Com o MGLRU, as duas gerações mais novas são contadas como ativas.
+</Note>
+
+## Páginas que não podem sair
+
+Algumas páginas ficam fora de todas as listas. Um programa pode usar a chamada `mlock` para exigir que a sua memória permaneça na RAM. Programas que lidam com senhas usam esse recurso para que elas não sejam gravadas na área de swap. Programas que processam áudio em tempo real o usam para evitar pausas. A memória do próprio kernel também não participa: não há como descartá-la sem a colaboração de quem a utiliza.
+
+<Sources>
+<Src p="include/linux/mmzone.h#L447-L600">As gerações</Src>
+<Src p="mm/vmscan.c#L4654-L4701">A separação das páginas mais velhas</Src>
+<Src p="mm/vmscan.c#L4822-L4839">A escolha entre arquivos e programas</Src>
+<Src p="Documentation/mm/multigen_lru.rst">O projeto do MGLRU</Src>
+</Sources>

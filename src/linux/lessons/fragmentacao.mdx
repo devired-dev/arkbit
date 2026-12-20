@@ -1,0 +1,128 @@
+---
+title: "Fragmentação e compactação"
+part: 3
+order: 15
+description: "Depois de muito tempo ligada, uma máquina pode ter gigabytes livres e nenhum bloco de 2 MB. Esta lição mostra como o kernel separa as páginas para retardar esse problema e como as muda de lugar para corrigi-lo."
+quiz:
+  question: "Por que uma página do SLUB atrapalha mais a formação de blocos grandes do que uma página de um programa?"
+  options:
+    - text: "Porque as páginas do SLUB são maiores."
+      correct: false
+      why: "São páginas de 4 kB como as outras. O problema está em poder ou não movê-las."
+    - text: "Porque o kernel nunca devolve páginas do SLUB."
+      correct: false
+      why: "Elas são devolvidas quando o slab esvazia. Enquanto houver um objeto em uso, porém, a página fica presa onde está."
+    - text: "Porque ela não pode mudar de lugar."
+      correct: true
+      why: "Os objetos são usados pelo endereço no mapa direto, e o kernel não sabe quem guarda cada ponteiro. Já a página de um programa é usada por meio de tabelas, que podem ser corrigidas."
+---
+
+## Livre, mas em pedaços
+
+Duas máquinas podem ter a mesma quantidade de memória livre e capacidades muito diferentes. Se as páginas livres estiverem espalhadas entre as ocupadas, nenhum bloco grande pode ser formado. Essa situação se chama **fragmentação externa**.
+
+Ela surge naturalmente. Um computador recém-ligado tem quase toda a memória em blocos de 4 MB. Conforme programas abrem e fecham, páginas de vida longa ficam presas em pontos aleatórios, e cada uma delas impede a união de tudo à sua volta. Basta uma página ocupada a cada 2 MB para que nenhuma página grande possa ser criada.
+
+<Diagram id="lx-frag">
+A mesma memória em quatro momentos. Cada quadrado é uma página, e cada linha é um bloco que poderia ser inteiro.
+</Diagram>
+
+## O que pode mudar de lugar
+
+Nem todas as páginas são iguais nesse aspecto. A página de um programa é acessada por meio de uma entrada de tabela. O kernel pode copiar o conteúdo para outra página, corrigir a entrada e liberar a original, sem que o programa perceba. Uma página de objetos do kernel é acessada por ponteiros do mapa direto, que podem estar guardados em qualquer lugar, e não há como corrigi-los.
+
+O kernel classifica os pedidos por esse critério, que no código se chama **migratetype**:
+
+```c lx="include/linux/mmzone.h:118,119,120,121,122,123,0,144" {2,3,4}
+enum migratetype {
+    MIGRATE_UNMOVABLE,
+    MIGRATE_MOVABLE,
+    MIGRATE_RECLAIMABLE,
+    MIGRATE_PCPTYPES,   /* the number of types on the pcp lists */
+    MIGRATE_HIGHATOMIC = MIGRATE_PCPTYPES,
+// ...
+};
+```
+
+<Terms>
+<Term name="Movable">Pode ser copiada para outro lugar. Páginas de programas e de arquivos.</Term>
+<Term name="Reclaimable">Não pode ser movida, mas pode ser liberada quando a memória faltar. Caches do kernel, como o de nomes de arquivos.</Term>
+<Term name="Unmovable">Não pode ser movida nem liberada a pedido do kernel. A maior parte dos objetos do SLUB, tabelas de páginas, pilhas do kernel.</Term>
+<Term name="HighAtomic">Uma pequena reserva de blocos grandes para pedidos que não podem esperar.</Term>
+</Terms>
+
+## Cada tipo no seu bloco
+
+A memória é dividida em trechos de 2 MB, os *pageblocks*, e cada um recebe um dos tipos. As listas do buddy também são separadas por tipo. Um pedido de página que não pode ser movida, chamada aqui de página fixa, vai para um trecho que já tem outras iguais, e os trechos de páginas móveis permanecem livres de obstáculos. Em uma máquina virtual de teste com 512 MB, o arquivo `/proc/pagetypeinfo` mostrava:
+
+```text
+Number of blocks type     Unmovable      Movable  Reclaimable   HighAtomic
+Node 0, zone    DMA32            16          230            2            0
+```
+
+As páginas fixas estavam concentradas em 16 trechos, e os outros 230 podiam ser desocupados por inteiro.
+
+## Quando um tipo acaba
+
+A separação por tipo é uma preferência, e não uma regra. Se não há página livre nos trechos do tipo pedido, o kernel usa um trecho de outro tipo. A tabela diz em que ordem tentar:
+
+```c lx="mm/page_alloc.c:1933,1934,1935,1936,1937" {2,3,4}
+static int fallbacks[MIGRATE_PCPTYPES][MIGRATE_PCPTYPES - 1] = {
+    [MIGRATE_UNMOVABLE]   = { MIGRATE_RECLAIMABLE, MIGRATE_MOVABLE   },
+    [MIGRATE_MOVABLE]     = { MIGRATE_RECLAIMABLE, MIGRATE_UNMOVABLE },
+    [MIGRATE_RECLAIMABLE] = { MIGRATE_UNMOVABLE,   MIGRATE_MOVABLE   },
+};
+```
+
+Uma página fixa no meio de um trecho móvel é justamente o que se quer evitar, então a escolha é cuidadosa. O kernel procura o **maior** bloco livre do outro tipo, porque um trecho com um bloco grande livre provavelmente está pouco usado. Em seguida verifica se vale a pena converter o trecho inteiro:
+
+```c lx="mm/page_alloc.c:2354,2355,2356,2357,2358" {1,4,5}
+if (free_pages + alike_pages >= (1 << (pageblock_order-1)) ||
+        page_group_by_mobility_disabled) {
+    __move_freepages_block(zone, start_pfn, block_type, start_type);
+    set_pageblock_migratetype(pfn_to_page(start_pfn), start_type);
+    return __rmqueue_smallest(zone, order, start_type);
+```
+
+Se pelo menos metade das páginas estiver livre ou for compatível com o novo tipo, o trecho passa a ser do novo tipo, e os próximos pedidos do mesmo tipo irão para ele. Se não for o caso, o kernel retira só a página de que precisa, desta vez do menor bloco possível, para estragar menos.
+
+## Compactar
+
+Quando um bloco grande é pedido e não existe, o kernel pode fabricá-lo. A **compactação** percorre a zona com dois marcadores. Um marcador avança do começo da zona e procura páginas móveis em uso. O outro recua do fim da zona e procura páginas livres. O conteúdo de cada página encontrada pelo primeiro é copiado para uma página encontrada pelo segundo, até que os dois marcadores se encontrem. O resultado é que as páginas em uso se acumulam no fim, e o começo fica livre em blocos grandes.
+
+```c lx="mm/compaction.c:2649,0,2668,0,2698,2699,2700,0,2768" {1,3,5}
+while ((ret = compact_finished(cc)) == COMPACT_CONTINUE) {
+    // ...
+    switch (isolate_migratepages(cc)) {
+    // ...
+    err = migrate_pages(&cc->migratepages, compaction_alloc,
+            compaction_free, (unsigned long)cc, cc->mode,
+            MR_COMPACTION, &nr_succeeded);
+// ...
+}
+```
+
+Copiar a página é a parte simples. Antes disso, é preciso localizar todas as entradas de tabelas que apontam para ela, trocá-las por uma marca de "em migração" e limpar a TLB. Se um programa tentar usar a página nesse intervalo, sofre uma falta e espera. A busca pelas entradas é explicada na lição sobre swap.
+
+A compactação ocorre em dois momentos. Na forma direta, quem pediu o bloco faz o trabalho, e o pedido pode levar milissegundos. Uma thread chamada `kcompactd` faz o mesmo em segundo plano. Os contadores do computador usado nas medições, depois de um período de uso normal:
+
+```text
+thp_fault_alloc       2870     páginas de 2 MB entregues
+thp_fault_fallback     866     pedidos atendidos com páginas comuns
+compact_stall         1420     vezes em que alguém parou para compactar
+compact_success        864     compactações que produziram o bloco
+compact_fail           556     compactações sem resultado
+```
+
+Quase um quarto dos pedidos de 2 MB acabou em páginas comuns, e nas duas vezes em que a memória foi medida nesse período havia mais de 1 GB livre. O que faltava eram páginas vizinhas.
+
+## Falta ou fragmentação
+
+Quando um bloco grande não pode ser entregue, o kernel precisa decidir entre liberar memória e compactar. Um índice entre 0 e 1.000 ajuda: perto de 0, o problema é falta de memória, e perto de 1.000, é fragmentação. Para pedidos acima da ordem 3, se o valor for até 500, a compactação nem é tentada, porque juntar pedaços não resolveria.
+
+<Sources>
+<Src p="mm/page_alloc.c#L2298-L2452">O uso de páginas de outro tipo</Src>
+<Src p="mm/page_alloc.c#L2466-L2528">As etapas, da melhor para a pior</Src>
+<Src p="mm/compaction.c#L2561-L2798">A compactação de uma zona</Src>
+<Src p="mm/vmstat.c#L1104-L1135">O índice de fragmentação</Src>
+</Sources>

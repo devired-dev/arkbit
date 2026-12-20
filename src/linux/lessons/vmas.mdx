@@ -1,0 +1,134 @@
+---
+title: "As regiões de um processo"
+part: 2
+order: 5
+description: "As tabelas de páginas dizem onde cada página está, mas não o que o processo tem direito de acessar. Esse registro é feito em estruturas chamadas VMAs, uma para cada região de endereços. A lição mostra o que elas guardam e como o kernel as encontra."
+quiz:
+  question: "Um programa tem uma região de 12 páginas com permissão de leitura e escrita e usa `mprotect` para tornar só de leitura as 4 do meio. Com quantas VMAs a região fica?"
+  options:
+    - text: "Uma, com a permissão anotada página por página."
+      correct: false
+      why: "Uma VMA tem uma única permissão, válida para todos os endereços dela."
+    - text: "Doze, uma por página."
+      correct: false
+      why: "As VMAs descrevem faixas de qualquer tamanho. Páginas vizinhas com as mesmas propriedades ficam na mesma."
+    - text: "Três."
+      correct: true
+      why: "A parte do meio passa a ter outra permissão e precisa da própria VMA. As duas pontas, que já não são vizinhas, ficam cada uma com a sua."
+---
+
+## O que as tabelas não contam
+
+Quando o processador interrompe um programa por falta de página, o kernel precisa decidir entre duas respostas. O endereço pode pertencer a uma região que o processo pediu, e nesse caso basta entregar uma página. O endereço também pode vir de um ponteiro errado, e nesse caso o programa deve receber um sinal de erro, que normalmente o encerra. As tabelas de páginas não ajudam a separar os dois casos, porque nos dois a entrada está vazia.
+
+A resposta está em outro registro. Para cada faixa de endereços com as mesmas propriedades, o kernel mantém uma estrutura chamada **VMA**, de *virtual memory area*. Cada linha de `/proc/<pid>/maps` é uma delas.
+
+```c lx="include/linux/mm_types.h:929,930,0,939,940,0,949,0,983,0,986,0,989,0,991" {1,2,5,7,15}
+        unsigned long vm_start;
+        unsigned long vm_end;
+// ...
+struct mm_struct *vm_mm;
+pgprot_t vm_page_prot;          /* Access permissions of this VMA. */
+    // ...
+    const vm_flags_t vm_flags;
+// ...
+struct anon_vma *anon_vma;  /* Serialized by page_table_lock */
+// ...
+const struct vm_operations_struct *vm_ops;
+// ...
+unsigned long vm_pgoff;     /* Offset (within vm_file) in PAGE_SIZE
+// ...
+struct file * vm_file;      /* File we map to (can be NULL). */
+```
+
+<Terms>
+<Term name="vm_start, vm_end">O primeiro endereço da região e o primeiro depois dela.</Term>
+<Term name="vm_flags">As permissões e o tipo: pode ler, escrever ou executar, é particular ou compartilhada, cresce para baixo como a pilha.</Term>
+<Term name="vm_file, vm_pgoff">O arquivo de onde vem o conteúdo e a posição dentro dele. Em uma região de memória comum, o arquivo é nulo, e ela é chamada de **anônima**.</Term>
+<Term name="vm_ops">As funções que o dono da região fornece para lidar com ela. Um sistema de arquivos usa esse campo para dizer como trazer uma página do disco.</Term>
+<Term name="anon_vma">A ligação usada para encontrar, a partir de uma página, quem a está usando. Ela aparece na lição sobre swap.</Term>
+</Terms>
+
+## A descrição completa da memória
+
+As VMAs de um processo ficam reunidas em uma estrutura maior, a `mm_struct`. Ela também guarda a primeira tabela de páginas, os limites do heap e da pilha e os contadores de memória usada. As threads de um mesmo programa apontam para a mesma `mm_struct`, e é isso que faz com que enxerguem a mesma memória.
+
+Um processo simples tem algumas dezenas de VMAs. Um navegador ou uma máquina virtual Java pode ter milhares. O limite é dado por `vm.max_map_count`, e programas que criam muitas regiões às vezes exigem que ele seja aumentado.
+
+## Encontrar a região de um endereço
+
+A busca por endereço acontece a cada falta de página, e precisa ser rápida. As VMAs ficam em uma **maple tree**, uma árvore em que cada nó guarda vários limites de intervalo lado a lado. Cada nó ocupa 256 bytes e tem espaço para até 16 entradas. Com tantas entradas por nó, três níveis bastam para milhares de regiões, e cada nível custa poucas leituras de memória.
+
+Antes da versão 6.1, o kernel usava uma árvore binária junto com uma lista. A troca teve um segundo motivo além da velocidade: a maple tree pode ser lida enquanto outra CPU a altera. Isso permitiu remover um ponto de disputa antigo.
+
+## A trava do espaço de endereços
+
+A `mm_struct` tem uma trava, a `mmap_lock`. Quem altera o conjunto de regiões precisa dela com exclusividade. Durante muitos anos, uma falta de página também precisava dela, em modo de leitura. Em um programa com dezenas de threads, um `mmap` em uma delas deixava todas as outras paradas na próxima falta.
+
+Desde a versão 6.4, a falta de página trava só a VMA envolvida. A busca é feita sem trava nenhuma, e a VMA é travada em seguida:
+
+```c lx="mm/mmap_lock.c:303,304,0,310,311,0,329,0,332,333,334,335,0,337" {2,4,9,13}
+rcu_read_lock();
+vma = mas_walk(&mas);
+// ...
+vma = vma_start_read(mm, vma);
+if (IS_ERR_OR_NULL(vma)) {
+// ...
+rcu_read_unlock();
+// ...
+if (unlikely(address < vma->vm_start || address >= vma->vm_end)) {
+    vma_end_read(vma);
+    goto inval;
+}
+// ...
+return vma;
+```
+
+Entre achar a VMA e travá-la, outra CPU pode tê-la removido ou encolhido. Por isso o endereço é conferido de novo depois da trava. O `rcu_read_lock` garante que a memória da estrutura não será reaproveitada enquanto o código olha para ela. Se algo der errado em qualquer ponto, a função retorna `NULL`, e a falta é tratada do modo antigo, com a trava do espaço inteiro.
+
+## Juntar e dividir
+
+As VMAs são criadas, divididas e unidas o tempo todo. Um programa de teste pediu 12 páginas, retirou a permissão de escrita das 4 páginas do meio e, por fim, restaurou essa permissão:
+
+<Diagram id="lx-vma">
+As regiões do processo em cada passo. A cor distingue VMAs diferentes, e não páginas.
+</Diagram>
+
+Nos endereços, o resultado aparece assim:
+
+```text
+mprotect nas páginas 4 a 7
+  7fe072e36000-7fe072e3a000 rw-p
+  7fe072e3a000-7fe072e3e000 r--p
+  7fe072e3e000-7fe072e45000 rw-p
+permissão devolvida
+  7fe072e36000-7fe072e45000 rw-p
+```
+
+Nas duas listagens, a última região termina três páginas depois do fim das 12 pedidas. O kernel colocou a faixa nova logo abaixo de outra que já existia com as mesmas propriedades, e as duas viraram uma VMA só. Essa união é tentada em toda criação e em toda mudança de permissão, com uma lista de exigências:
+
+```c lx="mm/vma.c:264,265,266,267,268,269,270,271,272,273" {1,3,5}
+if (!is_mergeable_vma(vmg, /* merge_next = */ false))
+    return false;
+if (!is_mergeable_anon_vma(vmg, /* merge_next = */ false))
+    return false;
+if (vma_end_pgoff(vmg->prev) != vmg_start_pgoff(vmg))
+    return false;
+if (needs_adjacent_anon_pgoff(vmg) &&
+    vma_end_anon_pgoff(vmg->prev) != vmg_start_anon_pgoff(vmg))
+    return false;
+return true;
+```
+
+As duas VMAs precisam ter as mesmas permissões e, se vierem de um arquivo, o mesmo arquivo, com o trecho de uma terminando onde o da outra começa. Se a união for possível, a VMA vizinha é esticada e nenhuma estrutura nova é criada. Sem isso, um programa que cresce aos poucos acumularia milhares de registros para descrever uma região contínua.
+
+## Quando o endereço não pertence a ninguém
+
+Se a busca não encontra uma VMA, ou se a encontrada não permite o acesso, o kernel envia ao programa o sinal `SIGSEGV`. É ele que aparece como "falha de segmentação". O sinal traz um código que diz qual dos dois casos ocorreu: `SEGV_MAPERR` quando o endereço não pertence a nenhuma região, e `SEGV_ACCERR` quando pertence a uma que não permite aquele acesso.
+
+<Sources>
+<Src p="include/linux/mm_types.h#L923-L1060">A estrutura de uma VMA</Src>
+<Src p="mm/mmap_lock.c#L296-L342">A busca e a trava de uma VMA</Src>
+<Src p="mm/vma.c#L262-L274">As condições para unir duas regiões</Src>
+<Src p="include/linux/maple_tree.h#L20-L40">O tamanho dos nós da maple tree</Src>
+</Sources>

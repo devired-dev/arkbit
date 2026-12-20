@@ -1,0 +1,102 @@
+---
+title: "A TLB"
+part: 1
+order: 4
+description: "Percorrer quatro tabelas a cada acesso seria lento demais, então o processador guarda as traduções recentes em uma memória própria. Esta lição trata dessa memória e do trabalho do kernel para que ela nunca fique desatualizada."
+quiz:
+  question: "Um processo com threads em quatro CPUs chama `munmap`. Por que o kernel precisa interromper as outras três?"
+  options:
+    - text: "Para que elas parem de executar o processo até o fim da operação."
+      correct: false
+      why: "As threads podem continuar executando. O que precisa acabar é a tradução antiga guardada em cada CPU."
+    - text: "Porque cada CPU tem a própria TLB, e só ela pode apagar o que está lá."
+      correct: true
+      why: "Na maioria dos processadores x86 não há como apagar a TLB de outra CPU. O kernel envia uma interrupção, e cada uma apaga a sua."
+    - text: "Para copiar a tabela de páginas nova para cada uma."
+      correct: false
+      why: "As tabelas ficam na RAM e são as mesmas para todas as CPUs. O que cada uma tem de próprio são as traduções já guardadas."
+---
+
+## Quatro leituras antes de cada leitura
+
+Sem nenhuma ajuda, ler um byte da memória exigiria cinco acessos: quatro para percorrer as tabelas e um para o dado. O processador evita isso guardando as traduções já feitas em uma memória pequena e muito rápida, a **TLB**, de *translation lookaside buffer*. Cada linha dela associa uma página virtual a uma página física, junto com as permissões.
+
+<Diagram id="lx-tlb">
+Um acesso à memória. Só quando a tradução não está na TLB é que as tabelas são percorridas.
+</Diagram>
+
+A maioria dos acessos de um programa encontra a tradução na TLB, porque os programas costumam voltar às mesmas páginas. O tamanho dela, porém, é limitado. O processador usado nas medições desta trilha informa 2.560 entradas em `/proc/cpuinfo`. Com páginas de 4 kB, isso cobre 10 MB. Um programa que usa centenas de megabytes em ordem imprevisível vai precisar das tabelas com frequência, e uma parte do tempo dele será gasta nisso. As páginas de 2 MB, que fecham a parte 2, existem em grande medida por essa razão.
+
+## Um cache que o processador não atualiza
+
+A TLB guarda cópias, e cópias podem ficar antigas. Se o kernel altera uma entrada das tabelas na RAM, a tradução guardada na TLB continua com o valor anterior. O processador não percebe a mudança. É o kernel que precisa mandar apagar a tradução, uma operação chamada de **flush**.
+
+Esquecer isso seria grave. Imagine que uma página é retirada de um processo e entregue a outro. Se a tradução antiga sobrevivesse na TLB, o primeiro processo continuaria lendo e alterando uma página que já não é dele.
+
+Nem toda mudança exige flush. A TLB não guarda traduções ausentes, portanto associar uma página a um endereço que estava vazio é seguro. O mesmo não vale para retirar uma página ou remover uma permissão.
+
+## Avisar as outras CPUs
+
+Cada CPU tem a própria TLB. Quando um processo tem threads em várias, a mesma tradução pode estar guardada em todas, e a instrução que apaga uma entrada só age na CPU em que é executada. O kernel resolve isso com interrupções: a CPU que fez a mudança pede às outras que apaguem a sua parte e espera a confirmação. Essa operação é conhecida como **TLB shootdown**.
+
+```c lx="arch/x86/mm/tlb.c:1411,0,1420,1421,1422,1423,1424,1425,1426,1427,1428,1429,0,1433,0,1435" {3,5,8,14}
+new_tlb_gen = inc_mm_tlb_gen(mm);
+// ...
+if (mm_global_asid(mm)) {
+    broadcast_tlb_flush(&info);
+} else if (cpumask_any_but(mm_cpumask(mm), cpu) < nr_cpu_ids) {
+    remote_flush = true;
+} else if (mm == this_cpu_read(cpu_tlbstate.loaded_mm)) {
+    lockdep_assert_irqs_enabled();
+    local_irq_disable();
+    flush_tlb_func(&info);
+    local_irq_enable();
+}
+// ...
+if (remote_flush) {
+    // ...
+    flush_tlb_multi(mm_cpumask(mm), &info);
+```
+
+O código trata três casos. Processadores recentes da AMD têm uma instrução que apaga a tradução em todas as CPUs, e o primeiro ramo do código usa essa instrução quando o processo recebeu um identificador que vale em todas as CPUs. O segundo ramo atende os processos que estão em mais de uma CPU, com as interrupções enviadas por `flush_tlb_multi`. O terceiro é o mais simples: nenhuma outra CPU tem traduções do processo, e basta apagar as da CPU atual.
+
+A máscara devolvida por `mm_cpumask` guarda quais CPUs podem ter traduções do processo, o que evita incomodar as demais. Ainda assim, em um servidor com muitas CPUs, um programa com muitas threads que chama `munmap` a todo momento gasta tempo considerável esperando confirmações. Bibliotecas de alocação costumam demorar a devolver memória ao kernel também por esse motivo.
+
+Quando a faixa alterada é grande, apagar entrada por entrada deixa de compensar. Acima de 33 páginas, o kernel descarta de uma vez todas as traduções do processo. O processador vai refazê-las conforme precisar.
+
+## Trocar de processo
+
+O mesmo endereço virtual significa coisas diferentes em processos diferentes. Por muito tempo, trocar de processo no x86 obrigava a apagar a TLB inteira, e o processo seguinte começava sem nenhuma tradução guardada.
+
+Os processadores atuais permitem etiquetar cada tradução com um número curto, o **PCID**. Traduções de processos diferentes convivem na TLB, e o processador só considera as que têm a etiqueta atual. O kernel usa seis números por CPU, para os processos que passaram por ela mais recentemente:
+
+```c lx="arch/x86/mm/tlb.c:253,254,255,256,257,258,259,260,261,0,267,268,269,270,271,272" {6,7,11,16}
+for (asid = 0; asid < TLB_NR_DYN_ASIDS; asid++) {
+    if (this_cpu_read(cpu_tlbstate.ctxs[asid].ctx_id) !=
+        next->context.ctx_id)
+        continue;
+
+    ns.asid = asid;
+    ns.need_flush = (this_cpu_read(cpu_tlbstate.ctxs[asid].tlb_gen) < next_tlb_gen);
+    return ns;
+}
+// ...
+ns.asid = this_cpu_add_return(cpu_tlbstate.next_asid, 1) - 1;
+if (ns.asid >= TLB_NR_DYN_ASIDS) {
+    ns.asid = 0;
+    this_cpu_write(cpu_tlbstate.next_asid, 1);
+}
+ns.need_flush = true;
+```
+
+O laço procura uma etiqueta que já pertença ao processo. Se encontrar, ainda é preciso saber se as traduções guardadas continuam válidas, porque alguma mudança pode ter ocorrido enquanto o processo estava em outra CPU. Cada processo tem um contador, o `tlb_gen`, que aumenta a cada mudança nas tabelas. Se a CPU parou em um valor menor que o atual, ela perdeu alguma atualização e precisa apagar o que guardou. Se nenhuma das seis etiquetas pertence ao processo, o kernel escolhe uma delas, em rodízio, e apaga as traduções do processo que a usava antes.
+
+## Threads do kernel
+
+Uma thread do kernel não tem metade de baixo no espaço de endereços, já que não executa nenhum programa. Quando uma delas começa a rodar, o kernel mantém as tabelas do processo anterior em vez de trocá-las, porque a metade de cima é igual em todas. Se o mesmo processo voltar em seguida, as traduções dele ainda estarão na TLB. No código, esse comportamento se chama *lazy TLB*.
+
+<Sources>
+<Src p="arch/x86/mm/tlb.c#L225-L275">A escolha da etiqueta</Src>
+<Src p="arch/x86/mm/tlb.c#L783-L972">A troca de espaço de endereços</Src>
+<Src p="arch/x86/mm/tlb.c#L1374-L1440">O flush de uma faixa</Src>
+</Sources>

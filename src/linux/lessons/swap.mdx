@@ -1,0 +1,124 @@
+---
+title: "rmap e swap"
+part: 5
+order: 28
+description: "Retirar uma página da memória exige encontrar todos os processos que a usam. Esta lição explica essa busca, feita do físico para o virtual, e acompanha uma página até a área de swap e de volta."
+quiz:
+  question: "Um processo lê uma página que está na área de swap. Como o kernel descobre onde ela foi guardada?"
+  options:
+    - text: "Procura em uma lista de páginas trocadas do processo."
+      correct: false
+      why: "Não existe essa lista. Ela seria grande e lenta de consultar."
+    - text: "Percorre a área de swap à procura do endereço."
+      correct: false
+      why: "A área de swap não guarda os endereços virtuais das páginas, e percorrê-la seria lentíssimo."
+    - text: "A própria entrada da tabela de páginas contém a posição."
+      correct: true
+      why: "Com o bit Present desligado, o processador ignora os demais 63 bits. O kernel os usa para guardar o número da área e a posição dentro dela."
+---
+
+## Do físico para o virtual
+
+As tabelas de páginas respondem a uma pergunta: dado um endereço virtual, qual é a página física? Para retirar uma página da memória, o kernel precisa da pergunta contrária. Dada uma página física, quais entradas de tabelas apontam para ela? Depois de um `fork`, podem ser muitas, e se uma única for esquecida, um processo continuará escrevendo em uma página que já pertence a outro.
+
+Guardar uma lista de entradas em cada ficha gastaria memória demais. O kernel guarda algo menor, a partir do qual as entradas podem ser recalculadas. O mecanismo se chama **rmap**, de *reverse mapping*.
+
+<Diagram id="lx-rmap">
+Da página física até as tabelas. O caminho depende de a página pertencer a um arquivo ou à memória de um programa.
+</Diagram>
+
+Se a página é de um arquivo, o campo `mapping` da ficha leva ao arquivo, e ele mantém uma árvore com todas as VMAs que o mapeiam. Se é anônima, o campo leva a uma estrutura chamada `anon_vma`, que reúne as VMAs que podem conter a página, isto é, a do processo que a criou e as dos seus descendentes.
+
+Em ambos os casos, o campo `index` informa a posição dentro do arquivo ou da região. Com ele e com o começo de cada VMA, o endereço virtual é calculado. O kernel então percorre a tabela daquele processo e confere se a entrada aponta mesmo para a página:
+
+```c lx="mm/rmap.c:3044,0,3046,3047,3048,3049,0,3057,3058,0,3061" {1,3,5,8}
+pgoff_start = folio_pgoff(folio);
+// ...
+anon_rmap_tree_foreach(avc, anon_vma, pgoff_start, pgoff_end) {
+    struct vm_area_struct *vma = avc->vma;
+    const unsigned long address = vma_anon_address(vma, pgoff_start,
+            folio_nr_pages(folio));
+    // ...
+    if (!rwc->rmap_one(folio, vma, address, rwc->arg))
+        break;
+// ...
+}
+```
+
+A conferência é necessária porque a lista pode incluir regiões que já não têm a página. Um filho que escreveu nela depois do `fork` recebeu uma cópia, e a tabela dele aponta para outro lugar.
+
+<Note>
+É por causa dessa estrutura que processos com muitos descendentes, como servidores que criam milhares de filhos, podem deixar a recuperação mais lenta: cada página exige visitar muitas tabelas.
+</Note>
+
+## A área de swap
+
+Uma página anônima não tem cópia em lugar nenhum. Para reaproveitar o espaço dela, é preciso guardar o conteúdo, e o lugar reservado para isso é a **área de swap**, ou *swap*. Ela pode ser uma partição, um arquivo ou um dispositivo especial, e é dividida em posições do tamanho de uma página.
+
+O kernel escolhe uma posição livre, e cada processo que tinha a página passa a ter, na sua tabela, uma entrada diferente. O bit *Present* é desligado, e os outros recebem o número da área e o da posição. Quando esse bit está desligado, o processador ignora os demais, e o kernel pode usá-los no formato que quiser.
+
+Um programa de teste escreveu em mais memória do que havia e consultou a posição de uma das suas páginas no arquivo `/proc/self/pagemap`:
+
+```text
+valor lido       0x408000000001c320
+bit 62           1, a página está na área de swap
+área             0
+posição          3.609
+```
+
+<Diagram id="lx-swap">
+Uma página anônima sai para a área de swap e volta. A entrada da tabela guarda o endereço dela em cada momento.
+</Diagram>
+
+## A volta
+
+Quando o programa acessa a página, o processador encontra o bit desligado e gera uma falta. A parte 2 mostrou que o kernel separa os casos pelo conteúdo da entrada. Quando a entrada contém uma posição da área de swap, quem trata a falta é a função `do_swap_page`:
+
+```c lx="mm/memory.c:4961,0,4964,0,4966,4967,0,4970,4971,0,4988,4989" {1,5,9,11}
+folio = swap_cache_get_folio(entry);
+// ...
+if (!folio) {
+    // ...
+    if (data_race(si->flags & SWP_SYNCHRONOUS_IO))
+        folio = swapin_sync(entry, GFP_HIGHUSER_MOVABLE,
+    // ...
+    else
+        folio = swapin_readahead(entry, GFP_HIGHUSER_MOVABLE, vmf);
+    // ...
+    ret = VM_FAULT_MAJOR;
+    count_vm_event(PGMAJFAULT);
+```
+
+O primeiro passo é procurar no **swap cache**, que guarda as páginas em trânsito. Ele resolve dois problemas. Uma página que estava sendo gravada pode ser aproveitada sem leitura nenhuma. E, se dois processos precisam dela ao mesmo tempo, só o primeiro lê o disco, e o segundo encontra a página já no swap cache.
+
+Se a leitura for mesmo necessária, o kernel busca também as vizinhas, com a expectativa de que sejam usadas em seguida. Em dispositivos tão rápidos que essa antecipação não compensa, ela é dispensada.
+
+Depois de ler, o kernel refaz a entrada da tabela e continua o programa. Se a página só foi lida, a cópia na área de swap pode ser mantida. Caso a memória falte de novo e o conteúdo não tenha mudado, bastará descartar a página, sem nova gravação.
+
+## Comprimir em vez de gravar
+
+Páginas de programas costumam ter muitos zeros e repetições, e diminuem para a metade ou um terço quando comprimidas. Comprimir leva poucos microssegundos, bem menos que um acesso ao disco. Há duas formas de aproveitar isso:
+
+<Pair>
+<Side title="zram">
+Um disco que existe só na RAM e guarda tudo comprimido. É usado como área de swap única, sem depender de disco. O Fedora e o Android usam essa opção.
+</Side>
+<Side title="zswap">
+Um depósito comprimido na frente de uma área de swap em disco. Quando ele enche, as páginas menos usadas seguem para o disco.
+</Side>
+</Pair>
+
+O conteúdo comprimido continua ocupando RAM. O ganho é a diferença entre o tamanho original e o comprimido. Páginas já comprimidas, como as de imagens e vídeos, não diminuem, e nesse caso a troca não ajuda.
+
+## Para que serve a troca
+
+É comum desligar a área de swap em máquinas com bastante memória, com a ideia de que ela só deixa o sistema lento. Sem área de swap, porém, o kernel não tem como retirar da RAM nenhuma página anônima. As páginas anônimas que um programa usou uma vez, na inicialização, ficam presas na RAM até o fim, e o espaço precisa sair do page cache, que pode estar muito mais ativo. A área de swap permite escolher a página menos útil, qualquer que seja o tipo.
+
+O que causa lentidão é o movimento contínuo, em que as mesmas páginas são gravadas na área de swap e lidas de volta repetidas vezes. Ter alguns gigabytes na área de swap sem movimento não é problema. Para distinguir os casos, observam-se os contadores `pswpin` e `pswpout` do `/proc/vmstat`, que medem o movimento, e não o espaço ocupado.
+
+<Sources>
+<Src p="mm/rmap.c#L3007-L3065">A busca pelas páginas anônimas</Src>
+<Src p="mm/rmap.c#L2205-L2424">A retirada de uma tradução</Src>
+<Src p="mm/memory.c#L4881-L5287">A volta da área de swap</Src>
+<Src p="include/linux/leafops.h#L46-L67">O conteúdo da entrada</Src>
+</Sources>

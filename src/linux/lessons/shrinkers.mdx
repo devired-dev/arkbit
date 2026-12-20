@@ -1,0 +1,96 @@
+---
+title: "Shrinkers: recuperar objetos do kernel"
+part: 5
+order: 29
+description: "Parte dos objetos do SLUB existe só para acelerar o sistema e pode ser descartada. Esta lição explica como o kernel pede a cada dono que libere os seus e por que nem sempre isso devolve páginas."
+quiz:
+  question: "Por que o kernel não retira diretamente os slabs com menos objetos em uso?"
+  options:
+    - text: "Porque ele não sabe quais slabs estão mais vazios."
+      correct: false
+      why: "Sabe, e guarda a contagem na ficha de cada um. O que falta é outra informação."
+    - text: "Porque só o dono sabe quem aponta para cada objeto."
+      correct: true
+      why: "Um objeto pode estar ligado a listas e tabelas do seu dono. O SLUB conhece só o endereço e o tamanho, e não tem como desfazer essas ligações."
+    - text: "Porque slabs nunca são devolvidos ao buddy."
+      correct: false
+      why: "São devolvidos quando todos os objetos ficam livres."
+---
+
+## Memória do kernel que pode ser liberada
+
+A recuperação de páginas vista até aqui trata de arquivos e da memória dos programas. Mas o kernel também consome bastante. No computador das medições, os slabs somavam 2,0 GB, e 1,5 GB desse total, quase 80%, pertencia a caches de objetos recuperáveis.
+
+A maior parte eram nomes de arquivos e inodes. Para abrir `/home/ana/foto.jpg`, o kernel precisa encontrar `home`, depois `ana`, depois `foto.jpg`, e cada passo pode exigir uma leitura do disco. Os resultados ficam guardados em objetos chamados **dentries**, e as informações de cada arquivo, em **inodes**. Um comando que percorre o disco inteiro pode criar milhões deles. Descartá-los não perde nada, já que podem ser lidos de novo.
+
+## O acordo
+
+O SLUB não tem como escolher esses objetos por conta própria, porque não sabe quem os usa nem como desligá-los das estruturas em que estão. Cada dono, então, registra um **shrinker**, formado por duas funções. A primeira informa quantos objetos poderiam ser liberados, e a segunda libera a quantidade pedida.
+
+Quando a recuperação examina as páginas de um nó, também chama os shrinkers, com a mesma prioridade:
+
+```c lx="mm/vmscan.c:5117,0,5119" {1,3}
+need_rotate = try_to_shrink_lruvec(lruvec, sc);
+// ...
+shrink_slab(sc->gfp_mask, pgdat->node_id, memcg, sc->priority);
+```
+
+## Quantos objetos pedir
+
+A conta busca aplicar aos objetos a mesma pressão que as páginas estão sofrendo:
+
+```c lx="mm/shrinker.c:391,0,403,404,405,0,415,416,417" {1,3,4,5,7}
+freeable = shrinker->count_objects(shrinker, shrinkctl);
+    // ...
+    delta = freeable >> priority;
+    delta *= 4;
+    do_div(delta, shrinker->seeks);
+// ...
+total_scan = nr >> priority;
+total_scan += delta;
+total_scan = min(total_scan, (2 * freeable));
+```
+
+O total de objetos é dividido por 2 elevado à prioridade, como no caso das páginas. O valor `seeks` representa quanto custa recriar um objeto, e os mais caros recebem um pedido menor. Com o valor padrão, 2, e a prioridade inicial, 12, um cache com um milhão de objetos recebe um pedido de 488.
+
+<Diagram id="lx-shrinker">
+A conversa entre a recuperação e o dono dos objetos.
+</Diagram>
+
+O pedido é feito em lotes, de 128 por padrão:
+
+```c lx="mm/shrinker.c:438,439,0,441,0,445,446,447,448" {1,4,6,9}
+while (total_scan >= batch_size ||
+       total_scan >= freeable) {
+    // ...
+    unsigned long nr_to_scan = min(batch_size, total_scan);
+    // ...
+    ret = shrinker->scan_objects(shrinker, shrinkctl);
+    if (ret == SHRINK_STOP)
+        break;
+    freed += ret;
+```
+
+Se a quantidade calculada for menor que um lote, nada é pedido nessa volta, e a quantidade é somada à da volta seguinte. Assim, caches pequenos são chamados com menos frequência, mas acabam contribuindo também.
+
+## Do objeto à página
+
+Liberar objetos não é o mesmo que liberar memória. Cada um volta para o seu slab, e a página só é devolvida quando todos os vizinhos também saem. Como os donos escolhem os objetos menos usados, sem saber em que slab estão, os buracos ficam espalhados. A lição sobre slabs parciais mostrou o caso extremo, em que 95% dos objetos foram devolvidos e nenhuma página ficou livre.
+
+Por isso os slabs reagem devagar. O primeiro milhão de objetos liberados pode render pouco, e o rendimento aumenta conforme os slabs esvaziam. O contador `slabs_scanned` do `/proc/vmstat` mostra quantos objetos foram examinados, e não quanta memória voltou ao buddy.
+
+## Outros donos
+
+Além do sistema de arquivos, muitos trechos do kernel registram shrinkers. O sistema de vídeo libera cópias de texturas. Os sistemas de arquivos com cache próprio, como o ZFS, o reduzem desse modo. As páginas de 2 MB que um programa usa só em parte também ficam em uma lista desse tipo, e são divididas para que o restante possa ser aproveitado.
+
+O parâmetro `vfs_cache_pressure` ajusta a intensidade para dentries e inodes. O valor padrão é 100. Com 50, eles são contados pela metade e sobrevivem por mais tempo, o que ajuda servidores que abrem muitos arquivos pequenos. Com 0, o kernel não os recupera, o que pode levar a máquina a ficar sem memória.
+
+<Note>
+Escrever 2 em `/proc/sys/vm/drop_caches` chama todos os shrinkers até que quase não haja mais o que liberar, e escrever 1 descarta as páginas limpas do page cache. Esses comandos são úteis para medir desempenho a partir de um cache vazio. Em uso normal só atrapalham, porque o conteúdo descartado terá de ser lido de novo.
+</Note>
+
+<Sources>
+<Src p="mm/shrinker.c#L378-L475">O pedido a um dono</Src>
+<Src p="mm/shrinker.c#L600-L680">A visita a todos eles</Src>
+<Src p="mm/vmscan.c#L5097-L5136">A chamada durante a recuperação</Src>
+</Sources>

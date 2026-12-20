@@ -9,5 +9,6 @@ import { ANDROID } from '~/android/track';
 import { POSTGRES } from '~/postgres/track';
 import { PIX } from '~/pix/track';
 import { MONGODB } from '~/mongodb/track';
+import { LINUX } from '~/linux/track';
 
-export const TRACKS = [MAGLEV, TURBOSHAFT, GC, REACT, RUST, GHC, JVM, ANDROID, POSTGRES, PIX, MONGODB];
+export const TRACKS = [MAGLEV, TURBOSHAFT, GC, REACT, RUST, GHC, JVM, ANDROID, POSTGRES, PIX, MONGODB, LINUX];

@@ -1,0 +1,120 @@
+---
+title: "O page cache"
+part: 5
+order: 25
+description: "O conteúdo dos arquivos lidos continua na RAM depois do uso, para o caso de ser pedido de novo. Esta lição mostra como o kernel encontra uma página já lida, como adivinha as próximas leituras e quando grava as alterações no disco."
+quiz:
+  question: "Um programa gravou 10 MB com `write`, terminou normalmente, e a energia caiu dois segundos depois. Os dados estão no disco?"
+  options:
+    - text: "Sim, porque o `write` retornou sem erro."
+      correct: false
+      why: "O retorno do `write` só confirma que os dados foram copiados para a memória do kernel."
+    - text: "Provavelmente não, se ninguém chamou `fsync`."
+      correct: true
+      why: "Páginas alteradas podem esperar cerca de 30 segundos na RAM. O programa só tem garantia de que os dados estão no disco depois que uma chamada a `fsync` retorna sem erro."
+    - text: "Sim, porque o encerramento do programa grava tudo."
+      correct: false
+      why: "O fim do processo fecha os arquivos, mas não força a gravação. As páginas alteradas pertencem ao arquivo, e não ao processo."
+---
+
+## A memória que parece ocupada
+
+Ler uma página de um SSD leva dezenas de microssegundos. Ler a mesma página da RAM leva menos de um microssegundo. Por isso o kernel guarda na memória o conteúdo dos arquivos que lê. Esse conjunto de páginas se chama **page cache**. Ele não tem tamanho fixo e cresce enquanto houver memória livre.
+
+Isso explica um número que costuma assustar. No computador das medições, com 15,0 GB no total, só 1,8 GB aparecia como livre. Outros 6,5 GB continham arquivos, e quase toda essa parte podia ser descartada imediatamente, porque há uma cópia no disco. Uma memória vazia não ajuda ninguém, e o kernel prefere usá-la até que apareça um uso melhor.
+
+## Encontrar uma página
+
+Cada arquivo tem na memória uma estrutura `address_space`, com uma árvore que leva do número da página ao folio que a contém. Tanto o `read` quanto uma falta em um arquivo mapeado consultam essa árvore. É por isso que os dois métodos enxergam os mesmos dados. Esta é a consulta durante uma falta:
+
+```c lx="mm/filemap.c:3576,3577,0,3582,3583,0,3588,0,3594,0,3596,3597,0,3607,3608,3609" {1,6,8,10,12}
+folio = filemap_get_folio(mapping, index);
+if (likely(!IS_ERR(folio))) {
+    // ...
+    if (!(vmf->flags & FAULT_FLAG_TRIED))
+        fpin = do_async_mmap_readahead(vmf, folio);
+// ...
+} else {
+    // ...
+    count_vm_event(PGMAJFAULT);
+    // ...
+    ret = VM_FAULT_MAJOR;
+    fpin = do_sync_mmap_readahead(vmf);
+    // ...
+    folio = __filemap_get_folio(mapping, index,
+                  FGP_CREAT|FGP_FOR_MMAP,
+                  vmf->gfp_mask);
+```
+
+Se a página está lá, a falta é leve e termina em menos de um microssegundo. Se não está, é contada como *major*, e a leitura do disco começa.
+
+<Diagram id="lx-leitura">
+Uma leitura do page cache. Só o caminho de baixo depende do disco.
+</Diagram>
+
+## Ler antes de ser pedido
+
+Quase todos os arquivos são lidos do começo ao fim. Se o kernel buscasse só a página pedida, um programa que lê um arquivo grande esperaria pelo disco a cada 4 kB. Em vez disso, ele lê mais do que foi pedido, técnica chamada de **readahead**.
+
+A quantidade se ajusta ao comportamento observado. A primeira leitura busca um trecho pequeno, e cada leitura em sequência aumenta o seguinte:
+
+```c lx="mm/readahead.c:411,0,413,414,415,416,417" {3,4,5,6,7}
+unsigned long cur = ra->size;
+// ...
+if (cur < max / 16)
+    return 4 * cur;
+if (cur <= max / 2)
+    return 2 * cur;
+return max;
+```
+
+O trecho quadruplica, depois dobra, até o máximo do dispositivo, que costuma ser 128 kB. Se o programa passa a ler posições aleatórias, o kernel deixa de ler além do que foi pedido.
+
+Para que o programa não espere entre um trecho e outro, a leitura do próximo começa antes do fim do atual. Uma das páginas recebe uma marca. Quando o programa chega a ela, o kernel dispara a leitura seguinte e segue em frente:
+
+```c lx="mm/readahead.c:672,0,684,685,0,690,691" {1,3,4,6}
+folio_clear_readahead(folio);
+// ...
+if (index == expected) {
+    ra->start += ra->size;
+    // ...
+    ra->size = max(ra->size, get_next_ra_size(ra, max_pages));
+    goto readit;
+```
+
+<Diagram id="lx-readahead">
+Uma leitura sequencial. Enquanto o programa consome um trecho, o seguinte já está a caminho.
+</Diagram>
+
+Um programa pode informar como pretende ler, com `posix_fadvise` para arquivos abertos ou `madvise` para arquivos mapeados. A opção `POSIX_FADV_RANDOM` desliga o readahead, e a `POSIX_FADV_WILLNEED` inicia imediatamente a leitura de um trecho.
+
+## Páginas alteradas
+
+Um `write` copia os dados para o page cache e retorna. As páginas alteradas são chamadas de **sujas**, porque diferem do disco, e são gravadas mais tarde, em um processo chamado *writeback*. Adiar tem vantagens: se a mesma página for alterada dez vezes, será gravada uma, e páginas vizinhas podem seguir em uma só operação.
+
+Três situações iniciam a gravação:
+
+<Terms>
+<Term name="tempo">A cada 5 segundos, uma tarefa do kernel procura páginas sujas há mais de 30.</Term>
+<Term name="quantidade">Quando as páginas sujas passam de 10% da memória utilizável, a gravação começa em segundo plano.</Term>
+<Term name="pedido">O programa chama `fsync`, que espera até que tudo daquele arquivo esteja no disco.</Term>
+</Terms>
+
+Há ainda um limite superior, de 20% da memória utilizável por padrão. Quando as páginas sujas se aproximam dele, o programa que está escrevendo é obrigado a esperar dentro do próprio `write`. Sem essa pausa, um programa rápido encheria a RAM de páginas que o disco não dá conta de gravar, e elas não podem ser descartadas até lá.
+
+<Note>
+Bancos de dados chamam `fsync` antes de confirmar uma transação, justamente por causa desse adiamento. Muitos também mantêm um cache próprio e abrem os arquivos com a opção `O_DIRECT`, que evita o page cache, para não guardar os mesmos dados duas vezes na RAM.
+</Note>
+
+## Memória sem disco
+
+O page cache também guarda arquivos que não existem em disco nenhum. Os do `tmpfs`, sistema de arquivos usado em `/tmp` e `/dev/shm`, vivem só nele. A memória compartilhada entre processos usa o mesmo mecanismo. Como não há cópia em outro lugar, essas páginas não podem ser simplesmente descartadas, e são tratadas como a memória dos programas. No relatório do sistema, aparecem como `Shmem` e fazem parte do número `Cached`.
+
+É por isso que somar a memória livre e o cache não dá a resposta certa para quanto ainda cabe. O campo `MemAvailable` faz uma estimativa melhor, e a última parte mostra como ele é calculado.
+
+<Sources>
+<Src p="mm/filemap.c#L3555-L3713">A falta em um arquivo</Src>
+<Src p="mm/readahead.c#L386-L418">O crescimento do readahead</Src>
+<Src p="mm/readahead.c#L653-L721">A leitura antecipada</Src>
+<Src p="mm/page-writeback.c#L62-L111">Os limites de páginas sujas</Src>
+</Sources>

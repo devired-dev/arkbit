@@ -1,0 +1,148 @@
+---
+title: "Pedir memória: brk, mmap e overcommit"
+part: 2
+order: 6
+description: "A biblioteca C obtém memória do kernel com duas chamadas, brk e mmap. Esta lição mostra o que elas fazem e por que o kernel aceita prometer mais memória do que a máquina tem."
+quiz:
+  question: "Com a configuração padrão de overcommit, uma máquina com 16 GB de RAM e sem swap recebe três pedidos de `mmap` de 10 GB, de processos diferentes. O que acontece?"
+  options:
+    - text: "Os três são aceitos."
+      correct: true
+      why: "No modo padrão, cada pedido é comparado sozinho com o total de RAM e swap. Nenhum deles passa de 16 GB, e a soma não é considerada."
+    - text: "O primeiro é aceito e os outros dois falham."
+      correct: false
+      why: "Isso aconteceria no modo 2, que mantém a soma das promessas abaixo de um limite. No modo padrão, os pedidos não são somados."
+    - text: "Os três falham, porque juntos passam do total."
+      correct: false
+      why: "O modo padrão não olha para o conjunto. Ele só recusa um pedido que, sozinho, não caberia na máquina."
+---
+
+## O que o malloc faz
+
+A biblioteca C mais usada no Linux, a glibc, atende pedidos pequenos com o heap. O heap é uma região contínua, e a chamada `brk` move o fim dela. Quando falta espaço, a biblioteca avança esse limite, por padrão em passos de 132 kB, e divide a memória nova entre os próximos `malloc`.
+
+Pedidos grandes, a partir de 128 kB por padrão, recebem uma região própria, criada com `mmap`. A vantagem aparece no `free`: uma região separada pode ser devolvida ao kernel na hora, com `munmap`. O heap só encolhe quando a parte livre está no fim, e um único bloco em uso no alto dele impede a devolução de tudo o que está abaixo.
+
+Para o kernel, `brk` e `mmap` fazem um trabalho parecido, que é criar ou esticar uma VMA. A diferença é que a `brk` só trabalha com uma região, a do heap:
+
+```c lx="mm/mmap.c:155,156,157,158,159,160,0,194,0,196,197,198,0,200" {1,3,10,14}
+newbrk = PAGE_ALIGN(brk);
+oldbrk = PAGE_ALIGN(mm->brk);
+if (oldbrk == newbrk) {
+    mm->brk = brk;
+    goto success;
+}
+// ...
+brkvma = vma_prev_limit(&vmi, mm->start_brk);
+// ...
+if (do_brk_flags(&vmi, brkvma, oldbrk, newbrk - oldbrk,
+         EMPTY_VMA_FLAGS) < 0)
+    goto out;
+// ...
+mm->brk = brk;
+```
+
+O limite pedido pelo programa é arredondado para o fim da página. Se o limite novo e o antigo caírem na mesma página, não há nada a fazer além de guardar o número.
+
+## O caminho de um mmap
+
+A `mmap` recebe o tamanho, as permissões e o tipo da região, e devolve o endereço escolhido:
+
+```c lx="mm/mmap.c:372,373,374,0,381,382,0,415,416,417,0,573" {1,5,8,12}
+len = PAGE_ALIGN(len);
+if (!len)
+    return -ENOMEM;
+// ...
+if (mm->map_count > get_sysctl_max_map_count())
+    return -ENOMEM;
+// ...
+addr = __get_unmapped_area(file, addr, len, pgoff, flags, vma_flags);
+if (IS_ERR_VALUE(addr))
+    return addr;
+// ...
+addr = mmap_region(file, addr, len, vma_flags, pgoff, uf);
+```
+
+O tamanho é arredondado para páginas inteiras. Em seguida vem o limite de regiões por processo. A função `__get_unmapped_area` encontra um intervalo livre, de preferência logo abaixo das regiões existentes, e `mmap_region` registra a faixa. Essa última tenta primeiro esticar uma VMA vizinha e só cria outra se não conseguir:
+
+```c lx="mm/vma.c:2895,2896,2897,2898,2899,2900,2901,2902,2903,2904,2905,2906,2907,2908" {2,5,9,10}
+/* Attempt to merge with adjacent VMAs... */
+if (map.prev || map.next) {
+    VMG_MMAP_STATE(vmg, &map, /* vma = */ NULL);
+
+    vma = vma_merge_new_range(&vmg);
+}
+
+/* ...but if we can't, allocate a new VMA. */
+if (!vma) {
+    error = __mmap_new_vma(&map, &vma, &desc.action);
+    if (error)
+        goto unacct_error;
+    allocated_new = true;
+}
+```
+
+O código não menciona páginas físicas em nenhum momento, e por isso o custo não depende do tamanho. Nos testes desta trilha, um `mmap` de 1 GB levou entre 5 e 10 microssegundos.
+
+<Terms>
+<Term name="MAP_ANONYMOUS">Memória sem arquivo, que começa zerada. É o tipo usado pelo malloc.</Term>
+<Term name="MAP_PRIVATE">As escritas ficam só no processo. Se houver um arquivo por trás, ele não é alterado.</Term>
+<Term name="MAP_SHARED">As escritas são vistas por todos que mapearem o mesmo objeto, e chegam ao arquivo.</Term>
+<Term name="MAP_POPULATE">Entrega as páginas na própria chamada, em vez de esperar o primeiro acesso.</Term>
+</Terms>
+
+## Prometer mais do que existe
+
+Como a entrega é adiada, a soma das regiões de todos os processos pode passar do total de RAM. O nome dessa prática é **overcommit**. Ela existe porque os programas pedem bem mais do que usam: um processo que se divide com `fork` duplica as próprias regiões, e uma thread reserva 8 MB de pilha e costuma usar alguns kB.
+
+Antes de aceitar um pedido, o kernel consulta esta função:
+
+```c lx="mm/util.c:969,970,0,972,973,974,975,976,0,978,0,994,995" {1,4,5,9,11}
+if (sysctl_overcommit_memory == OVERCOMMIT_ALWAYS)
+    return 0;
+// ...
+if (sysctl_overcommit_memory == OVERCOMMIT_GUESS) {
+    if (pages > totalram_pages() + total_swap_pages)
+        goto error;
+    return 0;
+}
+// ...
+allowed = vm_commit_limit();
+// ...
+if (percpu_counter_read_positive(&vm_committed_as) < allowed)
+    return 0;
+```
+
+São três políticas, escolhidas em `vm.overcommit_memory`:
+
+<Terms>
+<Term name="0, padrão">Recusa só o pedido que, sozinho, é maior que toda a RAM somada ao swap. Os pedidos já aceitos antes não entram na conta.</Term>
+<Term name="1">Aceita qualquer pedido.</Term>
+<Term name="2">Mantém a soma de todas as promessas abaixo de um limite, que por padrão é o swap mais metade da RAM. Um `mmap` que faria a soma passar desse limite falha.</Term>
+</Terms>
+
+O modo padrão pode ser visto em ação em uma máquina virtual com 512 MB e sem swap. Um `mmap` de 480 MB foi recusado, porque o kernel e a inicialização já tinham ficado com parte da memória. A mensagem no log veio da função acima:
+
+```text
+__vm_enough_memory: pid: 182, comm: lab, bytes: 503316480
+not enough memory for the allocation
+```
+
+O total prometido fica em `Committed_AS`, no arquivo `/proc/meminfo`. No computador usado nas medições, com 16 GB de RAM, ele marcava 19,3 GB. A máquina não estava com problemas: os programas tinham pedido tudo isso, mas usavam bem menos.
+
+<Note>
+A consequência do overcommit é que `malloc` raramente devolve `NULL` no Linux. Se a memória acabar de verdade, isso só será descoberto em uma falta de página, quando não há mais como recusar o pedido. É nessa hora que entra o OOM killer, assunto do fim da parte 5. O modo 2 troca esse risco por outro: pedidos falham mesmo com bastante RAM livre.
+</Note>
+
+## Devolver
+
+A chamada `munmap` remove a faixa. As VMAs são retiradas da árvore, as entradas das tabelas são apagadas, a TLB é limpa e, só depois disso, as páginas voltam ao alocador. A ordem importa. Uma página liberada antes do flush poderia ser entregue a outro processo enquanto uma CPU ainda tem a tradução antiga.
+
+Existe também um meio-termo. Com `madvise` e a opção `MADV_DONTNEED`, o programa mantém a região e devolve só as páginas. O próximo acesso causa uma falta e recebe uma página zerada. As bibliotecas de alocação usam essa chamada para reduzir o consumo sem desfazer as regiões.
+
+<Sources>
+<Src p="mm/mmap.c#L338-L579">A criação de um mapeamento</Src>
+<Src p="mm/mmap.c#L117-L215">A chamada brk</Src>
+<Src p="mm/vma.c#L2861-L2938">Esticar ou criar uma VMA</Src>
+<Src p="mm/util.c#L945-L1003">A política de overcommit</Src>
+</Sources>

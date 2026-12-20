@@ -1,0 +1,143 @@
+---
+title: "A falta de página"
+part: 2
+order: 7
+description: "No primeiro acesso a um endereço, o processador interrompe o programa e o kernel decide o que fazer. Esta lição acompanha essa interrupção, do sinal do hardware até a página entregue, e separa os casos possíveis."
+quiz:
+  question: "Um programa lê, sem nunca ter escrito, três páginas de uma região anônima nova. Quantas páginas de RAM ele recebe?"
+  options:
+    - text: "Três, todas com zeros."
+      correct: false
+      why: "Seriam três páginas iguais, com o mesmo conteúdo. O kernel evita o gasto enquanto ninguém escreve."
+    - text: "Nenhuma que seja só dele."
+      correct: true
+      why: "As três entradas apontam para a página de zeros, que é uma só para o sistema inteiro. Cada escrita futura trocará uma delas por uma página própria."
+    - text: "Uma, compartilhada entre as três."
+      correct: false
+      why: "A página é mesmo compartilhada, mas não foi entregue ao processo. Ela já existia e é usada por todos."
+---
+
+## A interrupção
+
+Quando o processador não consegue completar uma tradução, ele para a instrução no meio, guarda o endereço problemático em um registrador e passa a executar uma função do kernel. Junto vai um código que descreve a tentativa: se era leitura ou escrita, se vinha de um programa ou do kernel, se a página existia e a permissão é que faltava.
+
+A falta de página é um evento comum. Abrir um programa causa centenas delas. Um erro de verdade, como usar um ponteiro nulo, chega pelo mesmo caminho e só é distinguido de uma falta comum depois que o kernel consulta as VMAs:
+
+```c lx="arch/x86/mm/fault.c:1334,1335,1336,1337,1338,1339,1340,1341,1342,1343" {1,5,6,10}
+vma = lock_vma_under_rcu(mm, address);
+if (!vma)
+    goto lock_mmap;
+
+if (unlikely(access_error(error_code, vma))) {
+    bad_area_access_error(regs, error_code, address, NULL, vma);
+    count_vm_vma_lock_event(VMA_LOCK_SUCCESS);
+    return;
+}
+fault = handle_mm_fault(vma, address, flags | FAULT_FLAG_VMA_LOCK, regs);
+```
+
+O código procura a região, confere a permissão e segue. A função `access_error` compara o tipo do acesso com as permissões da VMA. Se uma escrita chega a uma região só de leitura, o resultado é um `SIGSEGV`.
+
+## Qual é o caso
+
+Passada a verificação, o kernel percorre as tabelas da maneira já descrita, cria as que faltam e chega à entrada do último nível. O conteúdo dela diz o que fazer:
+
+```c lx="mm/memory.c:6557,6558,6559,6560,6561,0,6580,6581,6582,0,6586" {1,2,4,5,8,9}
+if (!vmf->pte)
+    return do_pte_missing(vmf);
+
+if (!pte_present(vmf->orig_pte))
+    return do_swap_page(vmf);
+// ...
+if (vmf->flags & (FAULT_FLAG_WRITE|FAULT_FLAG_UNSHARE)) {
+    if (!pte_write(entry))
+        return do_wp_page(vmf);
+// ...
+entry = pte_mkyoung(entry);
+```
+
+<Diagram id="lx-falta">
+Os casos de uma falta de página em uma região válida. O estado da entrada leva a um deles.
+</Diagram>
+
+<Terms>
+<Term name="entrada vazia">A página nunca foi usada. O conteúdo vem de zeros ou de um arquivo, conforme a região.</Term>
+<Term name="entrada ausente, mas não vazia">A página existiu e saiu da RAM. A entrada guarda a posição da área de swap em que o conteúdo dela foi gravado.</Term>
+<Term name="entrada presente, sem permissão de escrita">A VMA permite escrever, mas a entrada não. O caso mais comum é o copy-on-write, tema da próxima lição.</Term>
+</Terms>
+
+## Memória anônima
+
+Em uma região anônima, a primeira decisão depende do tipo de acesso. Para uma leitura, não há por que gastar uma página: o conteúdo é todo zero. O kernel mantém uma única página de zeros e aponta para ela todas as leituras de memória nunca escrita:
+
+```c lx="mm/memory.c:5447,5448,5449,5450,5451,0,5470,0,5477,5478,5479,5480,5481,5482,0,5496,0,5519,5520" {2,4,7,13,17}
+/* Use the zero-page for reads */
+if (!(vmf->flags & FAULT_FLAG_WRITE) &&
+        !mm_forbids_zeropage(vma->vm_mm)) {
+    entry = pte_mkspecial(pfn_pte(zero_pfn(vmf->address),
+                    vma->vm_page_prot));
+    // ...
+    set_pte_at(vma->vm_mm, addr, vmf->pte, entry);
+// ...
+/* Allocate our own private page. */
+ret = vmf_anon_prepare(vmf);
+if (ret)
+    return ret;
+/* Returns NULL on OOM or ERR_PTR(-EAGAIN) if we must retry the fault */
+folio = alloc_anon_folio(vmf);
+// ...
+__folio_mark_uptodate(folio);
+// ...
+map_anon_folio_pte_pf(folio, vmf->pte, vma, addr,
+              vmf_orig_pte_uffd_wp(vmf));
+```
+
+A entrada que aponta para a página de zeros não permite escrita. Se o programa escrever mais tarde, haverá outra falta, e aí sim uma página será entregue. O teste confirma os dois passos. O número é o da página física, o PFN:
+
+```text
+                     página 0   página 1   página 2
+depois de ler           8f68e      8f68e      8f68e
+depois de escrever      bffc7      8f68e
+```
+
+No caso da escrita, `alloc_anon_folio` pede uma página ao alocador e a preenche com zeros. A limpeza é uma exigência de segurança, já que a página pode ter pertencido a outro programa. Depois a entrada é gravada na tabela, sob uma trava, porque outra thread pode ter causado a mesma falta ao mesmo tempo. Quem chega em segundo descobre que a entrada já está preenchida e devolve a página que tinha separado.
+
+## Memória de um arquivo
+
+Se a VMA tem um arquivo, há três variações, conforme o acesso e o tipo da região:
+
+```c lx="mm/memory.c:6133,6134,6135,6136,6137,6138" {1,3,5}
+} else if (!(vmf->flags & FAULT_FLAG_WRITE))
+    ret = do_read_fault(vmf);
+else if (!(vma->vm_flags & VM_SHARED))
+    ret = do_cow_fault(vmf);
+else
+    ret = do_shared_fault(vmf);
+```
+
+Na leitura, a página vem da cópia do arquivo mantida em memória, o page cache, e é compartilhada por todos que usam o mesmo arquivo. É assim que o código da biblioteca C ocupa a RAM uma vez só, por mais programas que estejam abertos. Na escrita em uma região particular, o kernel copia a página e entrega a cópia. Na escrita em uma região compartilhada, o kernel entrega a própria página do page cache, e as mudanças chegam ao arquivo.
+
+Para uma leitura, o kernel aproveita a viagem. Ele associa também as páginas vizinhas que já estejam em memória, até 16 por vez. No teste, um programa leu as 256 páginas de um arquivo mapeado e sofreu apenas 21 faltas, contando as poucas causadas por outras partes do programa.
+
+## Faltas menores e maiores
+
+O custo de uma falta varia enormemente. Quando tudo se resolve na memória, ela é chamada de **menor** e leva de um a poucos microssegundos. No computador usado nas medições, entregar 100 mil páginas levou 1,5 µs por página, contra 0,02 µs por página em uma segunda escrita, quando as páginas já tinham sido entregues. Se for preciso ler do disco, a falta é **maior**, e a thread dorme até os dados chegarem. Isso leva cerca de cem microssegundos em um SSD e vários milissegundos em um disco mecânico.
+
+Os dois contadores aparecem em `/usr/bin/time -v` e nos campos `min_flt` e `maj_flt` do `ps`. Um programa parado que começa a acumular faltas maiores está, quase sempre, sofrendo com falta de memória.
+
+## Experimente
+
+O laboratório permite criar um processo, ler, escrever e dividir em dois com `fork`. Observe quando uma página física é de fato entregue.
+
+<FaultLab />
+
+## Quando o próprio kernel causa a falta
+
+O kernel também acessa endereços de programas, por exemplo para copiar os dados de um `write`. Se a página ainda não foi entregue, a falta é tratada como as outras. Se o endereço for inválido, o kernel não pode ser encerrado com um sinal. As instruções que fazem essas cópias ficam registradas em uma tabela, cada uma com um ponto de recuperação, e a chamada de sistema termina com o erro `EFAULT`. Um acesso inválido fora dessa tabela é um defeito do kernel, e produz a mensagem conhecida como *oops*.
+
+<Sources>
+<Src p="arch/x86/mm/fault.c#L1216-L1457">A entrada da falta de página no x86</Src>
+<Src p="mm/memory.c#L6514-L6596">A decisão pelo estado da entrada</Src>
+<Src p="mm/memory.c#L5427-L5530">Memória anônima</Src>
+<Src p="mm/memory.c#L5934-L6146">Memória de arquivo</Src>
+</Sources>

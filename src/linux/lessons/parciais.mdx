@@ -1,0 +1,107 @@
+---
+title: "Slabs parciais"
+part: 4
+order: 20
+description: "Um slab só volta ao alocador de páginas quando todos os seus objetos estão livres. Esta lição mede o que acontece quando isso demora e mostra como o SLUB escolhe os slabs para que eles esvaziem mais cedo."
+quiz:
+  question: "Um cache tinha 10 mil objetos em 257 slabs, e 95% deles foram devolvidos, espalhados por igual. Quantos slabs o teste encontrou depois?"
+  options:
+    - text: "Cerca de 13, que bastam para os 500 restantes."
+      correct: false
+      why: "Seria o ideal, mas exigiria mover objetos de um slab para outro. O SLUB não pode fazer isso, porque há ponteiros para eles em lugares desconhecidos."
+    - text: "Os mesmos 257."
+      correct: true
+      why: "Cada slab ainda tinha um ou dois objetos em uso, e um só basta para segurar a página inteira."
+    - text: "Nenhum, porque eles são devolvidos em conjunto."
+      correct: false
+      why: "Slabs com objetos em uso nunca são devolvidos. Isso invalidaria a memória de quem os está usando."
+---
+
+## Um experimento
+
+Um módulo de teste criou o cache `arkbit`, com objetos de 104 bytes e 39 por página, e executou quatro passos. Os números vieram de `/sys/kernel/slab/arkbit`:
+
+```text
+                                   slabs    objetos fora dos slabs    slabs parciais
+10.000 objetos alocados              257                    10.020                 1
+devolve 19 de cada 20                257                     1.200               242
+devolve o restante                    81                       720                81
+kmem_cache_shrink                      0                         0                 0
+```
+
+<Diagram id="lx-parciais">
+Doze slabs do cache nos quatro momentos. Cada linha é um slab, e cada quadrado é um objeto.
+</Diagram>
+
+Depois do segundo passo, restavam 500 objetos em uso, que caberiam em 13 páginas. O cache continuou com 257. Como os sobreviventes estavam espalhados, quase todo slab tinha ao menos um, e nenhum pôde ser devolvido. A memória ocupada ficou 20 vezes maior que a necessária.
+
+Esse é o ponto fraco de qualquer alocador que não move objetos. Na prática, ele aparece depois de um pico de uso: o número de objetos cai, mas a memória do cache não acompanha.
+
+## Os objetos que faltam na conta
+
+Os números também revelam o trabalho dos sheaves. A segunda coluna conta os objetos que saíram dos slabs, estejam eles em uso ou parados no estoque de uma CPU ou no barn. No segundo passo, eram 1.200, dos quais 500 estavam em uso e 700 nos estoques. No terceiro, o módulo já tinha devolvido tudo, e ainda assim 720 objetos continuavam fora dos slabs:
+
+```text
+barn             10 sheaves cheios × 60     600
+CPU, principal    1 sheaf × 60               60
+CPU, reserva      1 sheaf × 60               60
+                                            720
+```
+
+Como esses ponteiros apontavam para 81 slabs diferentes, 81 páginas ficaram presas. O `kmem_cache_shrink` esvaziou todos os estoques e devolveu tudo ao buddy. O kernel também esvazia os estoques quando a memória está acabando e as tentativas mais leves não bastaram.
+
+## Escolher de onde tirar
+
+O SLUB não move objetos, mas pode escolher de que slab tira os próximos. A lista de slabs parciais de um nó NUMA é percorrida a partir do começo:
+
+```c lx="mm/slub.c:3835,0,3856,3857,0,3860,3861,3862,0,3864,3865,3866,3867,0,3869,3870,3871,3872" {1,4,6,11,15}
+list_for_each_entry_safe(slab, slab2, &n->partial, slab_list) {
+    // ...
+    flc.counters = data_race(READ_ONCE(slab->counters));
+    slab_free = flc.objects - flc.inuse;
+    // ...
+    if (total_free >= pc->min_objects
+        && total_free + slab_free > pc->max_objects)
+        break;
+    // ...
+    if (!first)
+        first = slab;
+    last = slab;
+    clear_node_partial_state(n, slab);
+    // ...
+    total_free += slab_free;
+    if (total_free >= pc->max_objects)
+        break;
+}
+```
+
+O código soma os objetos livres de cada slab até juntar o suficiente para encher um sheaf e retira todos de uma vez da lista, com uma única aquisição da trava. A leitura dos contadores é feita sem proteção. Se outra CPU devolver objetos durante a contagem, a soma ficará menor que a quantidade real de objetos livres, e o código está preparado para receber um pouco mais.
+
+A posição em que um slab entra na lista faz diferença. Um slab que estava cheio e acaba de receber um objeto de volta vai para o fim da lista. Ele tem só um objeto livre, e retirá-lo da lista logo em seguida renderia pouco. Ficar no fim também lhes dá tempo: se os outros objetos forem devolvidos enquanto isso, o slab poderá esvaziar e voltar ao buddy.
+
+## Reordenar
+
+O `kmem_cache_shrink` faz mais do que esvaziar os estoques. Ele devolve os slabs vazios e reorganiza a lista de parciais, com os mais cheios no começo. Os próximos pedidos serão atendidos por eles, e os quase vazios terão mais chance de esvaziar por completo. Qualquer cache pode ser reorganizado manualmente, com um `echo 1` no arquivo `shrink` do diretório dele em `/sys/kernel/slab`.
+
+## Ver o desperdício
+
+O `/proc/slabinfo` mostra, para cada cache, quantos objetos foram entregues e quantos cabem nos slabs existentes. O comando `slabtop` apresenta os mesmos dados ordenados. A coluna que interessa é a relação entre os dois:
+
+```text
+name              active_objs   num_objs   objsize   objperslab   pagesperslab
+inode_cache               700        700       568           28              4
+dentry                  1.500      1.512       192           21              1
+kmalloc-64                847        896        64           64              1
+```
+
+Dividindo `active_objs` por `num_objs`, obtém-se a ocupação do cache. Valores próximos de 100% são comuns. Um cache de muitos megabytes com ocupação de 20% indica que houve um pico de uso, já encerrado. Como os objetos em sheaves contam como ativos, a ocupação verdadeira pode ser um pouco menor que a mostrada.
+
+## Esperar ou agir
+
+Há casos em que o dono do cache pode ajudar. Os nomes de arquivos e os inodes, por exemplo, são mantidos só para acelerar acessos futuros, e podem ser descartados. Quando a memória falta, o kernel pede a esses donos que liberem objetos, por um mecanismo chamado *shrinker*, tema de uma lição da parte 5. Ainda assim, quem libera escolhe os objetos menos usados, e não os que estão no slab mais vazio. Pode ser preciso descartar muitos até que uma página fique livre.
+
+<Sources>
+<Src p="mm/slub.c#L3814-L3880">A retirada de slabs parciais</Src>
+<Src p="mm/slub.c#L4478-L4524">O destino do que sobra em um slab novo</Src>
+<Src p="mm/slub.c#L5793-L5824">A decisão de manter um slab vazio</Src>
+</Sources>
