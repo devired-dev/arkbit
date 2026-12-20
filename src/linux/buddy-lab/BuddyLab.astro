@@ -1,0 +1,58 @@
+---
+import '~/lesson/lab.css';
+const sizes = [1, 2, 4, 8, 16];
+---
+<ark-buddy-lab class="lab">
+  <div class="lab-ops" role="group" aria-label="Pedir um bloco">
+    <span class="bud-ask">pedir</span>
+    {sizes.map((n, order) => <button type="button" data-order={order}>{n === 1 ? '1 página' : n}</button>)}
+    <button type="button" class="bud-reset" data-reset>Recomeçar</button>
+  </div>
+  <div class="bud-map" data-map role="group" aria-label="As 32 páginas. Clique em um bloco em uso para devolvê-lo."></div>
+  <dl class="bud-lists" data-lists aria-label="Blocos livres por ordem"></dl>
+  <p class="bud-note" aria-live="polite" data-note></p>
+</ark-buddy-lab>
+<style is:global>
+  .bud-ask { align-self: center; margin-right: 6px; color: var(--muted); font-size: 15px; }
+  .lab-ops .bud-reset { margin-left: auto; }
+  .bud-map { display: grid; grid-template-columns: repeat(16, minmax(0, 1fr)); gap: 6px 4px; padding: 20px; border-bottom: 1px solid var(--line); }
+  .bud-map > * { min-height: 62px; padding: 8px 4px; border: 1px solid transparent; border-radius: 2px; background: #14265a; color: var(--head); font: 400 17px/1.3 var(--display); text-align: center; overflow: hidden; }
+  .bud-map span { display: grid; place-content: center; background: #0f1d47; color: #8fa9e6; }
+  .bud-map button { background: var(--blue); color: #fff; }
+  .bud-map button:hover { border-color: var(--accent); }
+  .bud-map .now { outline: 2px solid var(--ivory); outline-offset: -2px; }
+  .prose .bud-lists { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 4px; margin: 0; padding: 14px 20px; border-bottom: 1px solid var(--line); }
+  .bud-lists div { padding: 6px 10px; background: #0b1430; }
+  .bud-lists dt { color: var(--muted); font-size: 14px; font-weight: 400; }
+  .prose .bud-lists dd { margin: 0; color: var(--head); font: 400 20px/1.3 var(--display); }
+  .bud-lists .none dd { color: #4a5c8c; }
+  .prose .bud-note { max-width: none; min-height: 6.2em; margin: 0; padding: 16px 20px 18px; color: var(--head); font-size: 17px; line-height: 1.55; }
+  @media (max-width: 640px) { .bud-map { padding: 14px 12px; gap: 4px 2px; } .bud-map > * { font-size: 14px; padding-inline: 0; } .prose .bud-lists { grid-template-columns: repeat(3, minmax(0, 1fr)); padding-inline: 12px; } .prose .bud-note { padding-inline: 12px; min-height: 10em; } .lab-ops .bud-reset { margin-left: 0; } }
+</style>
+<script>
+  import { give, lists, start, take, type State } from './engine';
+  customElements.define('ark-buddy-lab', class extends HTMLElement {
+    state: State = start();
+    connectedCallback() {
+      this.addEventListener('click', (e) => {
+        const b = (e.target as HTMLElement).closest<HTMLElement>('button');
+        if (!b) return;
+        if (b.dataset.order) this.state = take(this.state, Number(b.dataset.order));
+        else if (b.dataset.at) this.state = give(this.state, Number(b.dataset.at));
+        else this.state = start();
+        this.draw();
+      });
+      this.draw();
+    }
+    draw() {
+      const s = this.state;
+      this.querySelector('[data-map]')!.innerHTML = s.blocks.map((b) => {
+        const n = 2 ** b.order, now = s.touched.includes(b.at) ? 'now' : '';
+        const place = `style="grid-column:span ${Math.min(n, 16)};${n === 32 ? 'grid-row:span 2' : ''}"`;
+        return b.used ? `<button type="button" class="${now}" data-at="${b.at}" ${place} aria-label="Devolver o bloco de ${n} na página ${b.at}">${n}</button>` : `<span class="${now}" ${place}>${n}</span>`;
+      }).join('');
+      this.querySelector('[data-lists]')!.innerHTML = lists(s).map((n, o) => `<div class="${n ? '' : 'none'}"><dt>livres de ${2 ** o}</dt><dd>${n}</dd></div>`).join('');
+      this.querySelector('[data-note]')!.textContent = s.note;
+    }
+  });
+</script>

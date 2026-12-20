@@ -1,0 +1,66 @@
+---
+import '~/lesson/lab.css';
+---
+<ark-sheaf-lab class="lab">
+  <div class="lab-ops" role="group" aria-label="Operações">
+    {[0, 1].map((cpu) => <><button type="button" data-alloc={cpu}>CPU {cpu}: alocar</button><button type="button" data-free={cpu}>CPU {cpu}: devolver</button></>)}
+    <button type="button" class="shf-reset" data-reset>Recomeçar</button>
+  </div>
+  <div class="shf-levels" data-levels></div>
+  <div class="shf-held"><h4>em uso pelo kernel</h4><p data-held></p></div>
+  <p class="shf-note" aria-live="polite" data-note></p>
+  <p class="shf-count" data-count></p>
+</ark-sheaf-lab>
+<style is:global>
+  .lab-ops .shf-reset { margin-left: auto; }
+  .shf-levels { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; padding: 18px 20px; border-bottom: 1px solid var(--line); }
+  .shf-box { padding: 12px 14px 14px; background: #0f1d47; }
+  .shf-box.hit { outline: 2px solid var(--accent); outline-offset: -2px; }
+  .shf-box.wide { grid-column: 1 / -1; }
+  .shf-box h4, .shf-held h4 { margin: 0 0 10px; color: var(--head); font: 400 17px/1.4 var(--display); }
+  .shf-box .sets { display: flex; flex-wrap: wrap; gap: 10px 18px; min-height: 58px; }
+  .shf-box small { display: block; margin-bottom: 4px; color: var(--muted); font-size: 14px; }
+  .shf-box .cells { display: flex; gap: 3px; }
+  .shf-box i, .shf-held i { display: grid; place-content: center; width: 34px; height: 30px; background: #0b1430; color: #5c70a6; font: 400 14px/1 var(--mono); font-style: normal; }
+  .shf-box i.on { background: var(--blue); color: #fff; }
+  .shf-box i.free { background: #8fbcff; color: var(--ink); }
+  .shf-held { padding: 14px 20px 16px; border-bottom: 1px solid var(--line); }
+  .prose .shf-held p { display: flex; flex-wrap: wrap; gap: 3px; min-height: 30px; max-width: none; margin: 0; color: var(--muted); font-size: 15px; }
+  .shf-held i { background: #2a5bd0; color: #fff; }
+  .shf-held i.last { background: var(--ivory); color: var(--ink); }
+  .prose .shf-note { max-width: none; min-height: 6.4em; margin: 0; padding: 16px 20px 0; color: var(--head); font-size: 17px; line-height: 1.55; }
+  .prose .shf-count { max-width: none; margin: 0; padding: 4px 20px 18px; color: var(--muted); font-size: 16px; }
+  @media (max-width: 640px) { .shf-levels { grid-template-columns: minmax(0, 1fr); padding-inline: 12px; } .shf-held, .prose .shf-note, .prose .shf-count { padding-inline: 12px; } .prose .shf-note { min-height: 11em; } .lab-ops .shf-reset { margin-left: 0; } }
+</style>
+<script>
+  import { BARN, SIZE, alloc, free, name, start, type State } from './engine';
+  const sheaf = (objects: number[] | null) => `<span class="cells">${Array.from({ length: SIZE }, (_, i) => `<i class="${objects?.[i] !== undefined ? 'on' : ''}">${objects?.[i] !== undefined ? name(objects[i]) : ''}</i>`).join('')}</span>`;
+  customElements.define('ark-sheaf-lab', class extends HTMLElement {
+    state: State = start();
+    cpu = 0;
+    connectedCallback() {
+      this.addEventListener('click', (e) => {
+        const b = (e.target as HTMLElement).closest<HTMLElement>('button');
+        if (!b) return;
+        if (b.dataset.alloc) { this.cpu = Number(b.dataset.alloc); this.state = alloc(this.state, this.cpu); }
+        else if (b.dataset.free) {
+          if (!this.state.held.length) this.state = { ...this.state, level: '', note: 'Nenhum objeto está em uso, e não há o que devolver.' };
+          else { this.cpu = Number(b.dataset.free); this.state = free(this.state, this.cpu, this.state.held[0]); }
+        } else this.state = start();
+        this.draw();
+      });
+      this.draw();
+    }
+    draw() {
+      const s = this.state, hit = (level: string, cpu?: number) => (s.level === level || (level === 'cpu' && (s.level === 'main' || s.level === 'spare'))) && (cpu === undefined || cpu === this.cpu) ? ' hit' : '';
+      const cpus = s.cpus.map((c, i) => `<div class="shf-box${hit('cpu', i)}"><h4>CPU ${i}</h4><div class="sets"><div><small>principal</small>${sheaf(c.main)}</div><div><small>${c.spare ? 'reserva' : 'sem reserva'}</small>${sheaf(c.spare)}</div></div></div>`).join('');
+      const barn = `<div class="shf-box wide${hit('barn')}"><h4>barn</h4><div class="sets">${Array.from({ length: BARN }, (_, i) => `<div><small>${s.full[i] ? 'cheio' : 'lugar livre'}</small>${sheaf(s.full[i] ?? null)}</div>`).join('')}<div><small>vazios guardados</small>${s.empty} de ${BARN}</div></div></div>`;
+      const slabs = `<div class="shf-box wide${hit('slabs')}"><h4>slabs</h4><div class="sets">${s.slabs.map((x) => `<div><small>slab ${name(x.id * SIZE)[0]}</small><span class="cells">${Array.from({ length: SIZE }, (_, i) => { const o = x.id * SIZE + i, f = x.free.includes(o); return `<i class="${f ? 'free' : ''}">${f ? name(o) : ''}</i>`; }).join('')}</span></div>`).join('') || '<small>nenhum</small>'}</div></div>`;
+      this.querySelector('[data-levels]')!.innerHTML = cpus + barn + slabs;
+      this.querySelector('[data-held]')!.innerHTML = s.held.map((o) => `<i class="${o === s.last ? 'last' : ''}">${name(o)}</i>`).join('') || 'nenhum objeto';
+      this.querySelector('[data-note]')!.textContent = s.note;
+      const stock = s.cpus.reduce((n, c) => n + c.main.length + (c.spare?.length ?? 0), 0) + s.full.flat().length;
+      this.querySelector('[data-count]')!.textContent = `Em uso: ${s.held.length}. Parados nos estoques: ${stock}. Livres nos slabs: ${s.slabs.reduce((n, x) => n + x.free.length, 0)}. Páginas ocupadas: ${s.slabs.length}.`;
+    }
+  });
+</script>

@@ -1,0 +1,64 @@
+---
+import '~/lesson/lab.css';
+import { PRESETS, STEPS } from './engine';
+---
+<ark-walk-lab class="lab">
+  <div class="lab-ops" role="group" aria-label="Endereços do processo">
+    {PRESETS.map(([name], i) => <button type="button" data-preset={i} aria-pressed="false">{name}</button>)}
+  </div>
+  <div class="walk-address">
+    <label>endereço <input type="text" data-address spellcheck="false" autocomplete="off" maxlength="18" /></label>
+    <div role="group" aria-label="Somar ao endereço">{STEPS.map(([name], i) => <button type="button" data-step={i}>{name}</button>)}</div>
+  </div>
+  <ol class="walk-levels" data-levels aria-label="Tabelas percorridas"></ol>
+  <p class="walk-note" aria-live="polite" data-note></p>
+</ark-walk-lab>
+<style is:global>
+  .walk-address { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 20px; padding: 14px 20px; border-bottom: 1px solid var(--line); color: var(--muted); font-size: 15px; }
+  .walk-address input { width: 230px; margin-left: 10px; padding: 8px 12px; border: 1px solid var(--line-2); border-radius: 2px; background: #0b1430; color: var(--head); font: 400 17px/1.4 var(--mono); }
+  .walk-address input[aria-invalid='true'] { border-color: var(--hit); }
+  .walk-address div { display: flex; flex-wrap: wrap; gap: 6px; }
+  .walk-address button { padding: 7px 12px; border: 1px solid transparent; border-radius: 2px; background: #14265a; color: var(--head); font: 400 15px/1.5 var(--mono); }
+  .walk-address button:hover { border-color: var(--accent); }
+  .prose .walk-levels { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 8px; margin: 0; padding: 20px; list-style: none; border-bottom: 1px solid var(--line); }
+  .prose .walk-levels li { margin: 0; padding: 12px 14px; background: #14265a; color: var(--head); font-size: 15px; line-height: 1.5; }
+  .prose .walk-levels strong { display: block; color: inherit; font: 400 28px/1.3 var(--display); }
+  .walk-levels small { display: block; font-size: 14px; }
+  .prose .walk-levels li.ok { background: var(--blue); color: #fff; }
+  .prose .walk-levels li.stop { background: #5a2138; color: #fff; }
+  .prose .walk-levels li.skip { background: #0b1430; color: var(--muted); }
+  .prose .walk-levels li.changed { box-shadow: inset 0 -6px var(--ivory); }
+  .prose .walk-note { max-width: none; min-height: 6.2em; margin: 0; padding: 16px 20px 18px; color: var(--head); font-size: 17px; line-height: 1.55; }
+  @media (max-width: 640px) { .prose .walk-levels { grid-template-columns: repeat(2, minmax(0, 1fr)); padding: 14px 12px; } .walk-address, .prose .walk-note { padding-inline: 12px; } .walk-address input { width: 210px; } .prose .walk-note { min-height: 9.4em; } }
+</style>
+<script>
+  import { PRESETS, STEPS, add, hex, parse, walk } from './engine';
+  customElements.define('ark-walk-lab', class extends HTMLElement {
+    address = PRESETS[0][1];
+    previous: number[] = [];
+    connectedCallback() {
+      const input = this.querySelector<HTMLInputElement>('[data-address]')!;
+      this.addEventListener('click', (e) => {
+        const b = (e.target as HTMLElement).closest<HTMLElement>('button');
+        if (b) this.go(b.dataset.preset ? PRESETS[Number(b.dataset.preset)][1] : add(this.address, STEPS[Number(b.dataset.step)][1]));
+      });
+      input.addEventListener('input', () => {
+        const value = parse(input.value);
+        input.setAttribute('aria-invalid', String(value === null));
+        if (value !== null) this.go(value, false);
+      });
+      this.go(this.address);
+    }
+    go(address: bigint, write = true) {
+      this.address = address;
+      const w = walk(address), now = [...w.levels.map((l) => l.index), w.offset];
+      const changed = now.map((n, i) => this.previous.length > 0 && n !== this.previous[i]);
+      this.previous = now;
+      const input = this.querySelector<HTMLInputElement>('[data-address]')!;
+      if (write) { input.value = hex(address); input.setAttribute('aria-invalid', 'false'); }
+      this.querySelectorAll<HTMLElement>('[data-preset]').forEach((b) => b.setAttribute('aria-pressed', String(PRESETS[Number(b.dataset.preset)][1] === address)));
+      this.querySelector('[data-levels]')!.innerHTML = w.levels.map((l, i) => `<li class="${l.state}${changed[i] ? ' changed' : ''}">${l.name}<strong>${l.index}</strong><small>${l.state === 'stop' ? 'para aqui' : l.state === 'skip' ? 'não consultada' : `cobre ${l.covers}`}</small></li>`).join('') + `<li class="${w.ok ? 'ok' : 'skip'}${changed[4] ? ' changed' : ''}">posição<strong>${w.offset}</strong><small>na página</small></li>`;
+      this.querySelector('[data-note]')!.textContent = w.note;
+    }
+  });
+</script>

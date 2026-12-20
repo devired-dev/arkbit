@@ -1,0 +1,72 @@
+---
+import '~/lesson/lab.css';
+---
+<ark-fault-lab class="lab">
+  <div class="lab-ops" role="group" aria-label="Operação">
+    <button type="button" data-mode="read" aria-pressed="false">Ler</button>
+    <button type="button" data-mode="write" aria-pressed="true">Escrever</button>
+    <button type="button" data-fork><code>fork</code></button>
+    <button type="button" class="flt-reset" data-reset>Recomeçar</button>
+  </div>
+  <div class="flt-procs" data-procs></div>
+  <div class="flt-ram"><span>memória física</span><ol data-frames></ol></div>
+  <p class="flt-note" aria-live="polite" data-note></p>
+  <p class="flt-count" data-count></p>
+</ark-fault-lab>
+<style is:global>
+  .lab-ops .flt-reset { margin-left: auto; }
+  .flt-procs { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; padding: 18px 20px; border-bottom: 1px solid var(--line); }
+  .flt-procs span, .flt-ram span { display: block; margin-bottom: 8px; color: var(--head); font: 400 17px/1.4 var(--display); }
+  .flt-procs div { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; }
+  .flt-procs .off { opacity: .35; }
+  .flt-procs button { min-height: 92px; padding: 10px 8px; border: 1px solid transparent; border-radius: 2px; background: #14265a; color: var(--head); font-size: 14px; line-height: 1.45; text-align: left; }
+  .flt-procs button:hover:not(:disabled) { border-color: var(--accent); }
+  .flt-procs button strong { display: block; color: inherit !important; font: 400 22px/1.3 var(--display); }
+  .flt-procs button.rw { background: var(--blue); color: #fff; }
+  .flt-procs button.last { background: var(--ivory); color: var(--ink); }
+  .flt-ram { padding: 14px 20px 18px; border-bottom: 1px solid var(--line); }
+  .prose .flt-ram ol { display: grid; grid-template-columns: repeat(8, minmax(0, 1fr)); gap: 6px; margin: 0; padding: 0; list-style: none; }
+  .prose .flt-ram li { min-height: 58px; margin: 0; padding: 8px; background: #0b1430; color: var(--muted); font-size: 14px; line-height: 1.4; }
+  .prose .flt-ram li.in { background: #2a5bd0; color: #fff; }
+  .prose .flt-ram li.two { background: #8fbcff; color: var(--ink); }
+  .flt-ram strong { display: block; color: inherit !important; font: 400 19px/1.3 var(--display) !important; }
+  .prose .flt-note { max-width: none; min-height: 6.4em; margin: 0; padding: 16px 20px 0; color: var(--head); font-size: 17px; line-height: 1.55; }
+  .prose .flt-count { max-width: none; margin: 0; padding: 4px 20px 18px; color: var(--muted); font-size: 16px; }
+  @media (max-width: 640px) { .flt-procs { grid-template-columns: 1fr; padding-inline: 12px; } .flt-ram, .prose .flt-note, .prose .flt-count { padding-inline: 12px; } .prose .flt-ram ol { grid-template-columns: repeat(4, minmax(0, 1fr)); } .prose .flt-note { min-height: 11em; } .lab-ops .flt-reset { margin-left: 0; } }
+</style>
+<script>
+  import { PAGES, ZERO, access, exit, fork, letter, start, users, type State } from './engine';
+  customElements.define('ark-fault-lab', class extends HTMLElement {
+    state: State = start();
+    write = true;
+    connectedCallback() {
+      this.addEventListener('click', (e) => {
+        const b = (e.target as HTMLElement).closest<HTMLElement>('button');
+        if (!b) return;
+        if (b.dataset.mode) this.write = b.dataset.mode === 'write';
+        else if (b.dataset.page) this.state = access(this.state, Number(b.dataset.who), Number(b.dataset.page), this.write);
+        else if ('fork' in b.dataset) this.state = this.state.tables[1] ? exit(this.state) : fork(this.state);
+        else this.state = start();
+        this.draw();
+        if (b.dataset.page) this.querySelector<HTMLElement>(`[data-who="${b.dataset.who}"][data-page="${b.dataset.page}"]`)?.focus();
+      });
+      this.draw();
+    }
+    draw() {
+      const s = this.state;
+      this.querySelectorAll<HTMLElement>('[data-mode]').forEach((b) => b.setAttribute('aria-pressed', String((b.dataset.mode === 'write') === this.write)));
+      this.querySelector('[data-fork]')!.innerHTML = s.tables[1] ? 'Encerrar o filho' : '<code>fork</code>';
+      this.querySelector('[data-procs]')!.innerHTML = [0, 1].map((who) => {
+        const t = s.tables[who];
+        const name = who ? 'filho' : s.tables[1] ? 'pai' : 'processo';
+        return `<section class="${t ? '' : 'off'}"><span>${name}</span><div role="group" aria-label="Páginas do ${name}">${Array.from({ length: PAGES }, (_, p) => {
+          const e = t?.[p], last = s.last?.[0] === who && s.last[1] === p;
+          return `<button type="button" data-who="${who}" data-page="${p}" ${t ? '' : 'disabled'} class="${last ? 'last' : e?.write ? 'rw' : ''}">pág. ${p}<strong>${e ? (e.frame === ZERO ? 'zeros' : letter(e.frame)) : '—'}</strong>${e ? (e.write ? 'escrita' : 'só leitura') : 'vazia'}</button>`;
+        }).join('')}</div></section>`;
+      }).join('');
+      this.querySelector('[data-frames]')!.innerHTML = s.frames.map((f, i) => { const n = users(s, i); return `<li class="${n > 1 ? 'two' : f ? 'in' : ''}">${f ? `<strong>${f}</strong>${n > 1 ? '2 usam' : '1 usa'}` : 'livre'}</li>`; }).join('');
+      this.querySelector('[data-note]')!.textContent = s.note;
+      this.querySelector('[data-count]')!.textContent = `Faltas de página: ${s.faults}. Páginas copiadas: ${s.copies}. Páginas físicas em uso: ${s.frames.filter(Boolean).length}.`;
+    }
+  });
+</script>
