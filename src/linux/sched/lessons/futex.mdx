@@ -1,0 +1,141 @@
+---
+title: "Mutex, futex e inversão de prioridade"
+part: 5
+order: 20
+description: "Quando um mutex está livre, um programa o adquire sem chamar o kernel. O kernel só participa quando alguém precisa esperar, por meio de uma chamada chamada `futex`."
+quiz:
+  question: "Por que o `futex_wait` recebe o valor que o programa viu na variável, além do endereço dela?"
+  options:
+    - text: "Para gravá-lo de volta quando a espera terminar."
+      correct: false
+      why: "O kernel não altera a variável nessa operação. Ele apenas a lê."
+    - text: "Para só dormir se a variável ainda tiver esse valor, e não perder um aviso enviado no intervalo."
+      correct: true
+      why: "Se o dono liberou o mutex entre a leitura do programa e a chamada, o valor mudou, e o kernel devolve um erro em vez de dormir."
+    - text: "Para identificar qual mutex está sendo usado."
+      correct: false
+      why: "A identificação é feita pelo endereço."
+---
+
+## Esperar custa, verificar não
+
+Threads que compartilham dados precisam evitar que duas os alterem ao mesmo tempo. O recurso mais comum é o **mutex**, uma trava que só uma thread segura por vez. As outras esperam.
+
+Na maior parte das vezes não há ninguém esperando. Uma thread adquire o mutex, altera os dados e o devolve, sem que nenhuma outra o tenha tentado. Se cada uma dessas operações fosse uma chamada de sistema, o custo seria enorme. Por isso o mutex é só um número na memória do programa, alterado com uma instrução atômica, que lê e grava sem que outra CPU possa interferir no meio:
+
+```text
+adquirir e liberar um mutex livre          6 ns
+a chamada de sistema mais simples        289 ns
+```
+
+O kernel só é necessário em um caso: quando o mutex está ocupado e a thread precisa dormir. Para isso existe a chamada `futex`, contração de *fast userspace mutex*. Ela tem duas operações principais: esperar em um endereço e acordar quem espera nele.
+
+## Um mutex em três valores
+
+Uma implementação simples usa um número com três valores possíveis: 0 para livre, 1 para ocupado, e 2 para ocupado com alguém esperando.
+
+```c
+// adquirir
+if (trocar_se_igual(&m, 0, 1) == 0)   // estava livre
+    return;
+while (trocar(&m, 2) != 0)            // marca que há espera
+    futex_wait(&m, 2);                // dorme enquanto for 2
+
+// liberar
+if (trocar(&m, 0) == 2)               // havia alguém esperando
+    futex_wake(&m, 1);                // acorda uma thread
+```
+
+Sem disputa, o valor vai de 0 a 1 e volta, e o kernel não participa. O valor 2 existe para que quem libera saiba se precisa chamar o `futex_wake`.
+
+## A espera dentro do kernel
+
+O kernel não conhece o mutex e não guarda nada sobre ele enquanto ninguém espera. Quando uma thread chama `futex_wait`, o endereço é convertido em uma chave, e a chave leva a uma lista de quem espera. Antes de dormir, há uma verificação:
+
+```c lx="kernel/futex/waitwake.c:657,0,659,0,675,676,677,678,0,693,694,695" {1,5,8,11}
+futex_q_lock(q, hb);
+// ...
+ret = futex_get_value_locked(&uval, uaddr);
+// ...
+if (uval != val) {
+    futex_q_unlock(hb);
+    __release(q->lock_ptr);
+    return -EWOULDBLOCK;
+// ...
+if (task == current)
+    set_current_state(TASK_INTERRUPTIBLE|TASK_FREEZABLE);
+futex_queue(q, hb, task);
+```
+
+É o mesmo problema do despertar perdido. Entre o momento em que o programa viu o valor 2 e o momento em que o kernel vai dormir, o dono pode ter liberado o mutex e enviado o aviso. A solução também é parecida: com a trava da lista na mão, o kernel lê a variável de novo. Se o valor mudou, devolve um erro, e o programa tenta outra vez. Se não mudou, a tarefa entra na lista e muda o estado antes de soltar a trava. Quem for avisar precisa da mesma trava, e por isso a encontrará na lista.
+
+O despertar percorre a lista e acorda as primeiras que usam o mesmo endereço, até a quantidade pedida:
+
+```c lx="kernel/futex/waitwake.c:207,208,0,218,219,220,0,224,225" {2,4,8}
+plist_for_each_entry_safe(this, next, &hb->chain, list) {
+    if (futex_match (&this->key, &key)) {
+        // ...
+        this->wake(&wake_q, this);
+        if (++ret >= nr_wake)
+            break;
+// ...
+spin_unlock(&hb->lock);
+wake_up_q(&wake_q);
+```
+
+As tarefas são primeiro anotadas em `wake_q` e só acordadas depois que a trava da lista é solta. Se fossem acordadas antes, poderiam executar em outra CPU e esbarrar na mesma trava.
+
+<Diagram id="ls-futex">
+Os dois caminhos de um mutex. O de cima é feito inteiro no programa, e é o mais comum.
+</Diagram>
+
+Com essas duas operações, as bibliotecas constroem mutexes, semáforos, variáveis de condição e barreiras. O kernel oferece só a espera.
+
+## Inversão de prioridade
+
+As travas criam um problema com as prioridades de tempo real. Considere três tarefas na mesma CPU:
+
+- **Baixa** segura um mutex e precisa de 20 ms para terminar.
+- **Alta** acorda, tenta adquirir o mesmo mutex e dorme, porque ele está ocupado.
+- **Média** acorda. Ela não usa o mutex e vai executar por 200 ms.
+
+A tarefa média tem prioridade sobre a baixa e toma a CPU. A baixa não avança e não libera o mutex. A alta, que deveria ser a primeira de todas, espera a média, com a qual não tem nenhuma relação. O nome disso é **inversão de prioridade**.
+
+O caso mais conhecido foi em 1997, na sonda Mars Pathfinder. O computador reiniciava em Marte porque uma tarefa de prioridade alta esperava por uma trava segurada por outra de prioridade baixa, e uma terceira, de prioridade intermediária, ocupava o processador.
+
+## Herdar a prioridade
+
+A solução é emprestar a prioridade. Enquanto a tarefa alta espera pelo mutex, a baixa, que é a dona dele, executa com a prioridade da alta. A média não consegue mais interrompê-la. A baixa termina, libera o mutex e volta à prioridade original.
+
+O programa pede isso ao criar o mutex, com a opção `PTHREAD_PRIO_INHERIT`. Nesse caso, o kernel precisa saber quem é o dono, e o TID dele é gravado na própria variável. Ao entrar na espera, a tarefa ajusta a prioridade do dono:
+
+```c lx="kernel/locking/rtmutex.c:544,545,546,547" {2,4}
+if (task_has_pi_waiters(p))
+    pi_task = task_top_pi_waiter(p)->task;
+
+rt_mutex_setprio(p, pi_task);
+```
+
+A função procura, entre todas as tarefas que esperam por algum mutex deste dono, a de maior prioridade, e `rt_mutex_setprio` a aplica. Se o dono também estiver esperando por outro mutex, o ajuste é repetido para o dono seguinte, e assim por diante.
+
+O teste reproduziu a situação das três tarefas na máquina virtual:
+
+<Diagram id="ls-inversao">
+Acima, sem herança. Abaixo, com ela. A tarefa alta é a que espera.
+</Diagram>
+
+```text
+sem herança       a tarefa alta esperou 218,0 ms
+com herança       a tarefa alta esperou  17,1 ms
+```
+
+No primeiro caso, ela esperou os 17 ms que faltavam à baixa e mais os 200 ms da média. No segundo, só os 17 ms.
+
+Um mutex comum, sem essa opção, não faz nada disso. Entre tarefas comuns o efeito é mais leve, já que a divisão por pesos garante que a dona da trava vá executar em algum momento.
+
+<Sources>
+<Src p="kernel/futex/waitwake.c#L622-L699">A verificação antes de dormir</Src>
+<Src p="kernel/futex/waitwake.c#L178-L227">O despertar</Src>
+<Src p="kernel/locking/rtmutex.c#L535-L548">O ajuste da prioridade do dono</Src>
+<Src p="kernel/sched/core.c#L7693-L7799">A aplicação da prioridade emprestada</Src>
+</Sources>

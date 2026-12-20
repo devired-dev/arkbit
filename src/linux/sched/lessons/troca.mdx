@@ -1,0 +1,134 @@
+---
+title: "A troca de contexto"
+part: 2
+order: 9
+description: "Trocar a tarefa de uma CPU é trocar duas coisas: as tabelas de páginas e a pilha do kernel. O resto do estado já estava guardado nessa pilha."
+quiz:
+  question: "A tarefa A chama `__switch_to_asm` e o registrador de pilha passa a apontar para a pilha da tarefa B. Para onde vai a execução quando a função termina?"
+  options:
+    - text: "Volta para A, que chamou a função."
+      correct: false
+      why: "O endereço de retorno é lido da pilha, e a pilha agora é a de B."
+    - text: "Vai para o ponto em que B tinha chamado a mesma função, na última vez em que deixou a CPU."
+      correct: true
+      why: "B deixou na própria pilha os registradores e o endereço de retorno. Com a pilha trocada, é esse endereço que será usado."
+    - text: "Vai para o início do programa de B."
+      correct: false
+      why: "B continua de onde parou, dentro do kernel, e só depois volta ao programa."
+---
+
+## O que precisa ser guardado
+
+Uma CPU tem um único conjunto de registradores. Para que duas tarefas se alternem nela, os valores de uma precisam ser guardados antes que os da outra sejam carregados. Essa operação se chama **troca de contexto**.
+
+Boa parte do trabalho já foi feita quando a troca começa. A tarefa que vai sair está executando código do kernel, porque chamou uma função de sistema ou foi interrompida, e os registradores do programa foram gravados na pilha do kernel dela na entrada. Resta trocar o que a entrada não trocou: a memória visível e a própria pilha.
+
+## Trocar a memória
+
+A função `context_switch` recebe a tarefa que sai, `prev`, e a que entra, `next`:
+
+```c lx="kernel/sched/core.c:5494,5495,0,5497,0,5502,0,5512,0,5533,0,5536" {2,8,10}
+if (!next->mm) {                // to kernel
+    enter_lazy_tlb(prev->active_mm, next);
+    // ...
+    next->active_mm = prev->active_mm;
+// ...
+} else {                    // to user
+    // ...
+    switch_mm_irqs_off(prev->active_mm, next->mm, next);
+// ...
+switch_to(prev, next, prev);
+// ...
+return finish_task_switch(prev);
+```
+
+O caso normal é o segundo. O `switch_mm_irqs_off` grava no registrador CR3 o endereço das tabelas de páginas da tarefa nova, e a partir desse instante os endereços de programa passam a significar outra coisa. Os endereços do kernel continuam valendo, porque essa parte das tabelas é igual em todos os processos. Se as duas tarefas são threads do mesmo processo, as tabelas são as mesmas, e o registrador não é alterado.
+
+O primeiro caso é o das threads do kernel, que não têm memória de programa. Como elas só usam endereços do kernel, qualquer tabela serve, e o kernel deixa a da tarefa anterior no lugar. O campo `active_mm` registra de quem ela é, para que não seja liberada enquanto estiver em uso. Assim, uma ida rápida a uma thread do kernel e de volta ao mesmo programa não mexe no CR3.
+
+## Trocar a pilha
+
+O `switch_to` é a parte mais curiosa. São poucas instruções em assembly:
+
+```c lx="arch/x86/entry/entry_64.S:183,184,185,186,187,188,0,191,192,0,209,210,211,212,213,214,0,216" {8,9}
+pushq   %rbp
+pushq   %rbx
+pushq   %r12
+pushq   %r13
+pushq   %r14
+pushq   %r15
+// ...
+movq    %rsp, TASK_threadsp(%rdi)
+movq    TASK_threadsp(%rsi), %rsp
+// ...
+popq    %r15
+popq    %r14
+popq    %r13
+popq    %r12
+popq    %rbx
+popq    %rbp
+// ...
+jmp __switch_to
+```
+
+Os seis `pushq` gravam na pilha da tarefa que sai os registradores que uma função deve preservar. A convenção da linguagem C garante que os outros já foram salvos, se tinham algo importante.
+
+As duas linhas do meio fazem a troca. A primeira guarda o registrador de pilha na `task_struct` de quem sai. A segunda carrega nele o valor que estava na `task_struct` de quem entra. Entre uma e outra, a CPU muda de tarefa.
+
+Os seis `popq` seguintes parecem desfazer o que os `pushq` fizeram, mas leem de outra pilha. Os valores que eles recuperam foram gravados pela tarefa que entra, na última vez em que ela saiu, por este mesmo trecho de código.
+
+<Diagram id="ls-troca">
+As pilhas do kernel de duas tarefas durante a troca. As pilhas crescem para a direita no desenho.
+</Diagram>
+
+A função chamada em seguida, `__switch_to`, cuida do restante: o registrador que aponta para os dados particulares da thread, os registradores de ponto flutuante e as variáveis da CPU que dizem qual é a tarefa atual e onde começa a pilha dela:
+
+```c lx="arch/x86/kernel/process_64.c:670,671,0,713" {1,2}
+raw_cpu_write(current_task, next_p);
+raw_cpu_write(cpu_current_top_of_stack, task_top_of_stack(next_p));
+// ...
+return prev_p;
+```
+
+Quando `__switch_to` retorna, o processador lê da pilha o endereço de retorno. Como a pilha é a da tarefa nova, a execução continua no ponto em que ela havia chamado `switch_to`, talvez há alguns milissegundos, talvez há horas.
+
+## A tarefa que nunca saiu
+
+Uma tarefa recém-criada nunca passou por esse código e não tem nada guardado. A lição sobre a criação de tarefas mostrou a solução: `copy_thread` monta na pilha da tarefa nova os mesmos dados que ela teria deixado se tivesse saído de uma CPU, com o endereço de `ret_from_fork_asm` como ponto de retorno. Para o código da troca, as duas situações são iguais.
+
+## Terminar o trabalho da outra
+
+Depois do `switch_to`, quem executa é a tarefa nova, e a primeira coisa que ela faz é concluir a saída da anterior, em `finish_task_switch`. É nessa função que a trava da fila é liberada e que a tarefa anterior deixa de ser marcada como "em uma CPU". Isso não poderia ter sido feito antes: enquanto a tarefa anterior ainda usava a própria pilha, outra CPU não podia começar a executá-la.
+
+Se a anterior tinha terminado, com o estado `TASK_DEAD`, é aqui que a pilha dela é devolvida:
+
+```c lx="kernel/sched/core.c:5418,0,5431,0,5433" {1,3}
+if (unlikely(prev_state == TASK_DEAD)) {
+    // ...
+    put_task_stack(prev);
+    // ...
+    put_task_struct_rcu_user(prev);
+```
+
+Uma tarefa não pode liberar a pilha sobre a qual está executando. A seguinte faz isso por ela.
+
+## Quanto custa
+
+Um teste clássico usa dois processos que trocam um byte por dois pipes. Cada um escreve e dorme até o outro responder. O tempo de ida e volta inclui quatro chamadas de sistema, dois despertares e as trocas de contexto que eles provocam:
+
+```text
+os dois na mesma CPU                   6,9 µs
+em duas CPUs do mesmo núcleo           7,8 µs
+em dois núcleos diferentes             6,7 µs
+```
+
+O custo direto da troca é uma fração desse tempo. Há também um custo indireto, que não aparece no teste. A tarefa que entra encontra os caches do processador cheios de dados de outra, e os primeiros acessos à memória são mais lentos. Para um programa que usa muitos dados, essa perda costuma ser maior do que a da própria troca, e é um dos motivos para não alternar tarefas com frequência exagerada.
+
+O arquivo `/proc/PID/status` conta as trocas em duas linhas. Em `voluntary_ctxt_switches` estão as vezes em que a tarefa dormiu por conta própria. Em `nonvoluntary_ctxt_switches`, as vezes em que o escalonador a tirou da CPU. Um valor alto na segunda indica que há mais tarefas prontas do que CPUs.
+
+<Sources>
+<Src p="kernel/sched/core.c#L5473-L5537">A troca</Src>
+<Src p="arch/x86/entry/entry_64.S#L171-L218">A troca da pilha</Src>
+<Src p="arch/x86/kernel/process_64.c#L610-L714">O restante dos registradores</Src>
+<Src p="kernel/sched/core.c#L5341-L5437">A conclusão, feita pela tarefa nova</Src>
+</Sources>

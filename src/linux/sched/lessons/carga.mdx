@@ -1,0 +1,109 @@
+---
+title: "Medir a carga"
+part: 4
+order: 17
+description: "Para escolher CPUs e frequências, o kernel precisa saber quanto cada tarefa costuma executar. Ele usa uma média que dá mais importância ao passado recente, atualizada a cada milissegundo."
+quiz:
+  question: "Uma tarefa que estava parada há muito tempo começa a usar 100% de uma CPU. Quanto vale a utilização dela, em uma escala até 1024, depois de 32 ms?"
+  options:
+    - text: "Cerca de 512."
+      correct: true
+      why: "Em 32 ms, o peso do passado cai à metade. A outra metade foi preenchida com execução contínua."
+    - text: "1.024, já que ela está usando a CPU inteira."
+      correct: false
+      why: "A média ainda inclui o período em que a tarefa estava parada. Ela só chega perto de 1.024 depois de algumas centenas de milissegundos."
+    - text: "Cerca de 32."
+      correct: false
+      why: "O valor não é o tempo em milissegundos. É uma fração da capacidade da CPU."
+---
+
+## O que fez há pouco
+
+Para decidir onde pôr uma tarefa, contar quantas há em cada fila não basta. Uma tarefa que executa o tempo todo e outra que usa 2% do processador contam igual. O kernel precisa de uma estimativa do comportamento de cada uma, e a melhor disponível é o que ela fez nos últimos instantes.
+
+O mecanismo se chama **PELT**, de *per-entity load tracking*. Ele divide o tempo em períodos de 1.024 µs, cerca de 1 ms. Em cada período, anota quanto tempo a tarefa esteve executando. O valor final é uma soma de todos os períodos passados, em que os mais antigos contam menos.
+
+## A média que esquece
+
+A cada período, tudo o que já estava somado é multiplicado por um número um pouco menor que 1, chamado *y*. Ele foi escolhido para que 32 multiplicações reduzam o valor à metade. Assim, o que aconteceu há 32 ms vale metade do que acontece agora, o que aconteceu há 64 ms vale um quarto, e há 320 ms vale menos de um milésimo.
+
+A vantagem é que nenhuma lista precisa ser guardada. Basta um número, que é reduzido e somado:
+
+```c lx="kernel/sched/pelt.c:109,110,0,115,116,0,119,0,142,143,0,146,147" {2,5,7,12}
+delta += sa->period_contrib;
+periods = delta / 1024; /* A period is 1024us (~1ms) */
+// ...
+if (periods) {
+    sa->load_sum = decay_load(sa->load_sum, periods);
+    // ...
+    sa->util_sum = decay_load((u64)(sa->util_sum), periods);
+// ...
+if (load)
+    sa->load_sum += load * contrib;
+// ...
+if (running)
+    sa->util_sum += contrib << SCHED_CAPACITY_SHIFT;
+```
+
+São mantidas três somas. A `util_sum` cresce quando a tarefa está executando. A `runnable_sum` cresce também enquanto ela espera na fila. A `load_sum` é multiplicada pelo peso. Divididas pelo valor máximo possível, elas dão os números usados no resto do escalonador, chamados `util_avg`, `runnable_avg` e `load_avg`.
+
+A redução de vários períodos de uma vez aproveita a escolha dos 32:
+
+```c lx="kernel/sched/pelt.c:49,50,51,52,0,54" {2,5}
+if (unlikely(local_n >= LOAD_AVG_PERIOD)) {
+    val >>= local_n / LOAD_AVG_PERIOD;
+    local_n %= LOAD_AVG_PERIOD;
+}
+// ...
+val = mul_u64_u32_shr(val, runnable_avg_yN_inv[local_n], 32);
+```
+
+Cada grupo de 32 períodos é uma divisão por dois, que no processador é um deslocamento de bits. O que sobra, entre 0 e 31, é consultado em uma tabela pronta.
+
+## Uma subida medida
+
+O `util_avg` de uma tarefa vai de 0 a 1.024, em que 1.024 é uma CPU inteira. Um programa dormiu por 400 ms e depois executou sem parar, enquanto outro lia o arquivo `/proc/PID/sched`:
+
+<Diagram id="ls-pelt">
+A utilização de uma tarefa que começa a executar sem parar. Cada coluna é uma leitura, a cada 16 ms, e cada quadrado na vertical vale 102.
+</Diagram>
+
+```text
+tempo executando       util_avg      previsto pela regra
+     32 ms                  489                      512
+     64 ms                  747                      768
+     96 ms                  881                      896
+    160 ms                  987                      992
+    320 ms                 1023                     1023
+```
+
+O previsto sai da conta da metade: depois de 32 ms, falta metade do caminho até 1.024. Depois de 64 ms, falta um quarto. Os valores medidos ficam um pouco abaixo porque a leitura foi feita com algum atraso.
+
+Durante o sono, o arquivo mostrou 512 o tempo todo, o que não é uma medida. Uma tarefa nova não tem passado, e o kernel começa com metade da capacidade livre da CPU, um palpite intermediário. O valor só é recalculado quando algo acontece com a tarefa, e quando ela acordou a média caiu para quase zero de uma vez.
+
+## Para que serve
+
+**Escolher CPUs.** O balanceamento compara a soma da utilização e da carga de cada grupo. Em processadores com núcleos de potências diferentes, como os de celulares, o kernel verifica se a tarefa cabe em um núcleo pequeno antes de ocupar um grande.
+
+**Escolher a frequência.** Um processador com pouco trabalho pode operar mais devagar e gastar menos. O módulo `schedutil` calcula a frequência a partir da utilização, com uma folga:
+
+```c lx="include/linux/sched/cpufreq.h:34"
+return util + (util >> 2);
+```
+
+A expressão soma 25%. Uma CPU com utilização de 512, a metade, recebe uma frequência de 62,5% da máxima. A folga existe para que haja espaço se a tarefa passar a precisar de mais. Sem ela, uma CPU na frequência justa estaria sempre ocupada, e o kernel não teria como perceber que falta velocidade.
+
+No computador das medições, o `schedutil` não é usado. O módulo `amd-pstate-epp` passa ao próprio processador apenas uma preferência entre desempenho e economia, e ele escolhe a frequência sozinho.
+
+## A carga do uptime é outra
+
+A média mostrada pelo `uptime`, a *load average*, não vem do PELT. Ela é mais antiga e mais simples: a cada 5 segundos, o kernel conta as tarefas prontas e as que estão em espera ininterrupta, e mantém médias de 1, 5 e 15 minutos.
+
+Como inclui o estado `D`, ela pode estar alta com os processadores parados, se muitas tarefas esperam um disco lento. No computador das medições, a carga era 2,76 em um momento em que só uma tarefa estava pronta. Para saber se falta processador, a pressão de CPU, explicada na última lição, é uma medida melhor.
+
+<Sources>
+<Src p="kernel/sched/pelt.c#L26-L150">A redução e a soma</Src>
+<Src p="kernel/sched/pelt.c#L180-L268">A atualização e o resultado</Src>
+<Src p="kernel/sched/fair.c#L1330-L1402">O palpite inicial</Src>
+<Src p="kernel/sched/cpufreq_schedutil.c#L205-L236">Da utilização à frequência</Src>
+</Sources>

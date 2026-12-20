@@ -1,0 +1,165 @@
+---
+title: "EEVDF: quem é a próxima"
+part: 3
+order: 13
+description: "Entre as tarefas que ainda não receberam a sua parte, o kernel escolhe a que tem o prazo mais próximo. O prazo depende do tamanho da fatia que a tarefa pede."
+quiz:
+  question: "Três tarefas têm o mesmo peso. Duas são elegíveis, com prazos em 12,5 e 12,8. A terceira tem prazo em 11, mas já recebeu mais do que a sua parte. Qual é escolhida?"
+  options:
+    - text: "A terceira, que tem o menor prazo."
+      correct: false
+      why: "Ela não é elegível. O prazo só é comparado entre tarefas que ainda têm tempo a receber."
+    - text: "A que tem prazo em 12,5."
+      correct: true
+      why: "Entre as elegíveis, ganha o prazo mais próximo."
+    - text: "A elegível com o menor `vruntime`, seja qual for o prazo."
+      correct: false
+      why: "Essa era a regra do escalonador anterior, o CFS. No EEVDF o `vruntime` decide quem pode concorrer, e o prazo decide quem ganha."
+---
+
+## Justo não é suficiente
+
+O escalonador anterior, o CFS, usava uma regra só: escolher a tarefa com o menor `vruntime`. A divisão ficava correta, mas não havia como dizer que uma tarefa precisa de pouco tempo e com rapidez. Um programa de áudio que usa 0,2 ms a cada 5 ms e um compilador que usa tudo o que recebe esperavam a vez do mesmo modo.
+
+Desde a versão 6.6, o Linux usa o **EEVDF**, sigla em inglês para "primeiro o menor prazo virtual entre os elegíveis". O nome descreve a regra inteira, e ela tem duas etapas.
+
+<Terms>
+<Term name="V">A média dos `vruntime` de todas as tarefas da fila, em que cada uma conta de acordo com o seu peso. É onde cada tarefa deveria estar se a divisão fosse perfeita.</Term>
+<Term name="lag">A diferença entre V e o `vruntime` da tarefa. Positivo, a tarefa tem tempo a receber. Negativo, ela recebeu mais do que devia.</Term>
+<Term name="fatia">O tempo que a tarefa pede por vez (*slice*). No computador usado nas medições, 2,8 ms por padrão.</Term>
+</Terms>
+
+## Primeira etapa: quem pode concorrer
+
+Uma tarefa é **elegível** se o lag dela é zero ou positivo, ou seja, se o `vruntime` dela não passou da média. Quem já recebeu mais do que a sua parte espera os outros alcançarem.
+
+Ao menos uma tarefa é sempre elegível, porque em qualquer conjunto de números há um que não é maior do que a média.
+
+## Segunda etapa: quem ganha
+
+Cada tarefa tem um **prazo virtual**. Ele é calculado quando a tarefa começa um novo pedido, e é o ponto em que ela terá recebido a fatia inteira, se a divisão for perfeita:
+
+```c lx="kernel/sched/fair.c:1291,1292,0,1305,0,1311" {4}
+if (vruntime_cmp(se->vruntime, "<", se->deadline))
+    return false;
+// ...
+se->deadline = se->vruntime + calc_delta_fair(se->slice, se);
+// ...
+return true;
+```
+
+```text
+prazo = vruntime + fatia × 1024 ÷ peso
+```
+
+Entre as elegíveis, ganha o menor prazo. Uma fatia curta gera um prazo próximo, e por isso a tarefa é escolhida antes. Um peso maior também aproxima o prazo, porque o tempo virtual dela anda mais devagar.
+
+## Um exemplo com números
+
+Três tarefas têm nice 0. A e C usam a fatia padrão, de 2,8 ms. B pediu fatias de 0,5 ms.
+
+| tarefa | `vruntime` | lag (V − `vruntime`) | elegível | prazo |
+| --- | --- | --- | --- | --- |
+| A | 10 | +3 | sim | 12,8 |
+| B | 12 | +1 | sim | 12,5 |
+| C | 17 | −4 | não | 19,8 |
+
+A média V é (10 + 12 + 17) ÷ 3 = 13. A tarefa C está adiante da média e fica de fora. Entre A e B, o menor prazo é o de B, e ela é escolhida, embora A esteja mais atrasada.
+
+B executa 0,5 ms. O `vruntime` dela passa a 12,5, o que encerra o pedido, e o prazo seguinte é 13,0. A média sobe para 13,17. A continua elegível, com prazo 12,8, e agora é a menor. A recebe a vez e executa 2,8 ms.
+
+No fim, B não recebeu mais tempo do que teria direito. Ela recebeu o mesmo tempo em pedaços menores e mais cedo.
+
+<Diagram id="ls-eevdf">
+As três tarefas do exemplo no tempo virtual. Cada barra vai do `vruntime` ao prazo, e a faixa marca a média V.
+</Diagram>
+
+## Experimente
+
+O quadro faz a conta para três tarefas. Cada clique em "escolher e executar" aplica as duas etapas e dá à vencedora uma fatia inteira. É possível mudar o nice e a fatia de cada uma e observar como a divisão final depende só do nice, enquanto a ordem depende dos dois.
+
+<EevdfLab />
+
+## Encontrar sem percorrer todas
+
+As tarefas ficam em uma árvore binária ordenada pelo prazo. A menor está no extremo esquerdo, e se ela for elegível a procura termina ali. Se não for, seria preciso olhar a seguinte, e a seguinte. Para não visitar uma a uma, cada nó guarda também o menor `vruntime` de toda a subárvore abaixo dele:
+
+```c lx="kernel/sched/fair.c:1224,1225,0,1231,1232,1233,1234,1235,0,1237,0,1244,1245,1246,1247,0,1249,1250" {4,10,15}
+while (node) {
+    struct rb_node *left = node->rb_left;
+    // ...
+    if (left && vruntime_eligible(cfs_rq,
+                __node_2_se(left)->min_vruntime)) {
+        node = left;
+        continue;
+    }
+    // ...
+    se = __node_2_se(node);
+    // ...
+    if (entity_eligible(cfs_rq, se)) {
+        best = se;
+        break;
+    }
+    // ...
+    node = node->rb_right;
+}
+```
+
+Se o menor `vruntime` do lado esquerdo é elegível, há pelo menos uma candidata ali, e todas naquele lado têm prazos menores do que o do nó atual. A procura desce por esse lado. Caso contrário, o lado esquerdo inteiro é descartado de uma vez. Com mil tarefas na fila, são cerca de dez passos.
+
+A elegibilidade também é verificada sem divisão. Em vez de calcular a média e comparar, o kernel guarda a soma dos `vruntime` multiplicados pelos pesos e a soma dos pesos, e compara os produtos:
+
+```c lx="kernel/sched/fair.c:925,926,0,935,0,949" {5}
+s64 key, avg = cfs_rq->sum_w_vruntime;
+long load = cfs_rq->sum_weight;
+// ...
+key = vruntime_op(vruntime, "-", cfs_rq->zero_vruntime);
+// ...
+return avg >= (__int128)key * load;
+```
+
+## A fatia e a proteção
+
+O valor padrão da fatia é calculado na inicialização: 0,7 ms multiplicado por 1 mais o logaritmo de base 2 do número de CPUs, considerando no máximo 8. Com 12 CPUs, o fator é 4, e a fatia é de 2,8 ms. Na máquina virtual de teste, com 4 CPUs, o fator é 3, e o resultado é 2,1 ms.
+
+Depois que uma tarefa é escolhida, o kernel evita trocá-la antes do fim da fatia, mesmo que ela deixe de ser elegível no caminho. Sem essa proteção, duas tarefas com valores parecidos se alternariam sem parar, e cada troca custa tempo. O registro da máquina virtual, com duas tarefas iguais, mostra os turnos próximos da fatia de 2,1 ms:
+
+```text
+41,649 ms   sai 224, entra 223
+41,651 ms   sai 223, entra 224      2,1 ms depois
+41,654 ms   sai 224, entra 223      2,9 ms
+41,656 ms   sai 223, entra 224      2,1 ms
+41,658 ms   sai 224, entra 223      2,1 ms
+```
+
+A proteção tem uma exceção: quando acorda uma tarefa com a fatia mais curta que a da atual, e ela é elegível, a atual perde a vez.
+
+## Pedir uma fatia menor
+
+Um programa escolhe a própria fatia com a chamada `sched_setattr`, no campo `sched_runtime`, de 0,1 ms a 100 ms. Não é preciso ser administrador, porque a divisão do tempo não muda. Dois programas iguais, por 6 segundos na mesma CPU:
+
+| fatia pedida | trocas de cada um | tempo de cada um |
+| --- | --- | --- |
+| 0,5 ms | 3.690 | 2,98 s |
+| 2,8 ms (padrão) | 1.165 | 2,99 s |
+| 20 ms | 240 | 2,99 s |
+
+O efeito na resposta é grande. Neste teste, um programa dormia 5 ms por vez e media o atraso ao acordar, disputando a CPU com quatro programas que só fazem contas:
+
+```text
+fatia do programa     atraso em metade das vezes     atraso nos 1% piores
+padrão, 2,8 ms                             57 µs                6.264 µs
+0,2 ms                                     55 µs                   62 µs
+```
+
+Os 50 µs que aparecem em todos os casos não são do escalonador. O kernel atrasa de propósito os temporizadores dos programas em até 50 µs, para juntar vários em uma interrupção só.
+
+Com a fatia curta, o programa interrompe quem estiver executando e começa quase na hora. Com a padrão, em algumas vezes ele espera que os outros terminem os turnos.
+
+<Sources>
+<Src p="kernel/sched/fair.c#L1162-L1256">A escolha</Src>
+<Src p="kernel/sched/fair.c#L905-L965">A elegibilidade sem divisão</Src>
+<Src p="kernel/sched/fair.c#L1289-L1312">O prazo</Src>
+<Src p="kernel/sched/fair.c#L1128-L1160">A proteção da fatia</Src>
+<Src p="Documentation/scheduler/sched-eevdf.rst">A descrição do método na documentação do kernel</Src>
+</Sources>

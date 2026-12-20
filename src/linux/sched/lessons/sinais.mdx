@@ -1,0 +1,132 @@
+---
+title: "Sinais"
+part: 1
+order: 6
+description: "Um sinal é um aviso curto enviado a um processo. O kernel anota que ele chegou e só o entrega quando a tarefa está prestes a voltar do kernel para o programa."
+quiz:
+  question: "Um processo bloqueia o sinal `SIGUSR1`, recebe cinco deles e depois desbloqueia. Quantas vezes a função de tratamento é executada?"
+  options:
+    - text: "Cinco."
+      correct: false
+      why: "Os sinais comuns são guardados em um bit por número. Cinco envios ligam o mesmo bit."
+    - text: "Uma."
+      correct: true
+      why: "Enquanto há um `SIGUSR1` pendente, os envios seguintes são descartados. No teste da lição, a função foi executada uma vez."
+    - text: "Nenhuma, porque sinais bloqueados são perdidos."
+      correct: false
+      why: "Bloquear só adia a entrega. O primeiro sinal ficou guardado."
+---
+
+## Um aviso com um número
+
+Um **sinal** é uma forma de interromper um processo para informar que algo aconteceu. Ele não carrega uma mensagem, apenas um número. O Ctrl+C no terminal envia o sinal 2, `SIGINT`. O comando `kill` envia o 15, `SIGTERM`, se nenhum outro for pedido. Um acesso inválido à memória faz o kernel enviar o 11, `SIGSEGV`, ao próprio programa que errou.
+
+Para cada sinal, o processo tem três opções: aceitar o comportamento padrão, que em muitos casos é terminar, ignorar o sinal, ou registrar uma função que será chamada quando ele chegar. Dois sinais não dão escolha. O `SIGKILL` sempre encerra, e o `SIGSTOP` sempre para o processo.
+
+## Enviar é só anotar
+
+A entrega de um sinal tem duas partes, separadas no tempo. Quem envia não executa nada no processo de destino. Apenas deixa uma anotação:
+
+```c lx="kernel/signal.c:1079,0,1086,1087,0,1110,0,1112,1113,0,1160,0,1176" {1,3,11,13}
+pending = (type != PIDTYPE_PID) ? &t->signal->shared_pending : &t->pending;
+// ...
+if (legacy_queue(pending, sig))
+    goto ret;
+// ...
+q = sigqueue_alloc(sig, t, GFP_ATOMIC, override_rlimit);
+// ...
+if (q) {
+    list_add_tail(&q->list, &pending->list);
+// ...
+sigaddset(&pending->signal, sig);
+// ...
+complete_signal(sig, t, type);
+```
+
+A primeira linha escolhe onde anotar. Um sinal enviado ao processo inteiro vai para `shared_pending`, que pertence a todas as threads, e qualquer uma delas poderá tratá-lo. Um sinal enviado a uma thread específica vai para a lista só dela.
+
+Depois vem uma verificação que surpreende muita gente. Para os sinais comuns, de 1 a 31, `legacy_queue` responde se já existe um igual esperando. Se existe, o novo é descartado. O conjunto de sinais pendentes é um número com um bit para cada sinal, e um bit ligado duas vezes continua ligado. Os sinais de número 32 em diante, chamados de sinais de tempo real, não têm essa limitação: cada envio entra em uma lista.
+
+O teste enviou cinco vezes o mesmo sinal enquanto ele estava bloqueado, e depois o desbloqueou:
+
+```text
+SIGUSR1  (sinal comum)          enviado 5 vezes, tratado 1 vez
+SIGRTMIN (sinal de tempo real)  enviado 5 vezes, tratado 5 vezes
+```
+
+Portanto, um programa não pode contar acontecimentos contando sinais comuns. Um pai que recebe um `SIGCHLD` precisa verificar todos os filhos, porque três deles podem ter terminado e gerado um único aviso.
+
+## Chamar a atenção da tarefa
+
+Anotado o sinal, `complete_signal` escolhe uma thread que possa recebê-lo e chama `signal_wake_up`, que termina aqui:
+
+```c lx="kernel/signal.c:731,0,740,741" {1,3}
+set_tsk_thread_flag(t, TIF_SIGPENDING);
+// ...
+if (!wake_up_state(t, state | TASK_INTERRUPTIBLE))
+    kick_process(t);
+```
+
+A marca `TIF_SIGPENDING` na tarefa quer dizer "há um sinal para você". Se ela dorme em um estado que aceita sinais, `wake_up_state` a acorda. Se está executando em outra CPU, `kick_process` envia uma interrupção a essa CPU, para obrigá-la a passar pelo kernel.
+
+Um sinal fatal recebe um tratamento especial. O `complete_signal` anota um `SIGKILL` em cada thread do processo e acorda todas de uma vez, para que nenhuma continue trabalhando.
+
+## A entrega acontece na saída do kernel
+
+O programa só pode ser desviado para a função de tratamento em um momento seguro. Esse momento é o retorno do kernel para o programa, que ocorre ao fim de cada chamada de sistema e de cada interrupção. Antes de voltar, o kernel verifica se há trabalho pendente, e a marca `TIF_SIGPENDING` é um dos casos:
+
+```c lx="kernel/entry/common.c:49,0,64,0,66" {3,5}
+while (ti_work & EXIT_TO_USER_MODE_WORK_LOOP) {
+    // ...
+    if (ti_work & (_TIF_SIGPENDING | _TIF_NOTIFY_SIGNAL)) {
+        // ...
+        arch_do_signal_or_restart(regs);
+```
+
+A função `get_signal` retira o sinal da lista e aplica a escolha do processo. Se for ignorar, ela passa para o próximo. Se for o comportamento padrão de encerrar, a tarefa termina ali mesmo. Se houver uma função registrada, é preciso fazer com que o programa a execute.
+
+<Diagram id="ls-sinal">
+O caminho de um sinal. Quem envia faz os dois primeiros passos, e quem recebe faz os outros, quando volta do kernel.
+</Diagram>
+
+## Desviar o programa
+
+O kernel não chama a função do programa, porque isso executaria código do usuário com os poderes do kernel. Em vez disso, ele altera o lugar para onde o programa vai voltar. A função `setup_rt_frame` faz três coisas:
+
+1. Grava na pilha do programa os valores atuais dos registradores.
+2. Troca o endereço de retorno pelo endereço da função de tratamento.
+3. Deixa na pilha o endereço de um trecho que chama `rt_sigreturn`.
+
+Ao sair do kernel, o processador cai na função de tratamento. Quando ela termina, o trecho final chama `rt_sigreturn`, e o kernel recupera os registradores guardados no passo 1. O programa continua do ponto em que estava, sem perceber o desvio.
+
+Enviar um sinal para si mesmo e tratá-lo levou 2,8 µs no computador usado nas medições, contando a ida, o desvio e a volta.
+
+## Chamadas interrompidas
+
+Se o programa estava dormindo em um `read` quando o sinal chegou, a chamada precisa ser abandonada para que ele possa ser tratado. O que acontece depois depende de como a função foi registrada:
+
+```c lx="arch/x86/kernel/signal.c:272,273,274,275,276,0,278,279,280,281" {2,3,8,9}
+case -ERESTARTSYS:
+    if (!(ksig->ka.sa.sa_flags & SA_RESTART)) {
+        regs->ax = -EINTR;
+        break;
+    }
+// ...
+case -ERESTARTNOINTR:
+    regs->ax = regs->orig_ax;
+    regs->ip -= 2;
+    break;
+```
+
+Sem a opção `SA_RESTART`, o `read` devolve o erro `EINTR`, e o programa tem que decidir se tenta de novo. Com ela, o kernel recupera o número da chamada em `ax` e recua o endereço de retorno em dois bytes. A instrução `syscall` ocupa exatamente dois bytes, e o programa a executará outra vez, repetindo o `read` sem saber que foi interrompido.
+
+<Note>
+O programa pode ser interrompido por um sinal entre duas instruções quaisquer. Por isso a função de tratamento só pode usar funções consideradas seguras. Chamar `malloc` dentro dela, por exemplo, pode travar o programa, se o sinal tiver chegado no meio de outro `malloc`.
+</Note>
+
+<Sources>
+<Src p="kernel/signal.c#L1061-L1180">O envio</Src>
+<Src p="kernel/signal.c#L969-L1039">A escolha da thread e o caso fatal</Src>
+<Src p="kernel/signal.c#L2876-L3060">A decisão na entrega</Src>
+<Src p="arch/x86/kernel/signal.c#L254-L313">O desvio e as chamadas interrompidas</Src>
+</Sources>

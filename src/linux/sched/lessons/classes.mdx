@@ -1,0 +1,138 @@
+---
+title: "Filas e classes"
+part: 3
+order: 11
+description: "Cada CPU tem a sua própria fila de tarefas prontas. As tarefas são divididas em seis classes, e uma classe só é consultada quando todas as anteriores estão vazias."
+quiz:
+  question: "Uma tarefa comum, com nice −20, e uma tarefa `SCHED_FIFO` com a menor prioridade de tempo real estão prontas na mesma CPU. Qual executa?"
+  options:
+    - text: "A comum, porque −20 é o melhor nice possível."
+      correct: false
+      why: "O nice só é comparado entre tarefas comuns. A classe é decidida antes."
+    - text: "As duas, com mais tempo para a comum."
+      correct: false
+      why: "A divisão proporcional existe só dentro da classe das tarefas comuns."
+    - text: "A `SCHED_FIFO`, porque a classe de tempo real é consultada antes."
+      correct: true
+      why: "Enquanto houver uma tarefa de tempo real pronta, a classe das comuns não é consultada, com exceção de uma pequena reserva."
+---
+
+## Uma fila por CPU
+
+Se houvesse uma fila única para o computador inteiro, todas as CPUs disputariam a mesma trava a cada troca. O Linux tem uma fila por CPU, descrita pela estrutura `rq`, de *run queue*. Uma CPU escolhe a próxima tarefa olhando apenas a fila dela, e na maior parte das vezes nenhuma outra CPU interfere.
+
+O preço é que as filas podem ficar desiguais, com cinco tarefas em uma e nenhuma na vizinha. Corrigir isso é um trabalho à parte, explicado na lição sobre balanceamento.
+
+Uma tarefa pronta está sempre em exatamente uma fila. A que está executando também conta: ela pertence à fila da CPU em que executa.
+
+## Seis classes
+
+Nem todas as tarefas seguem as mesmas regras. Um programa comum quer uma parte justa do processador. Um programa que controla o som precisa executar no momento certo, mesmo que isso seja injusto com os outros. O kernel separa esses casos em **classes**, e cada uma tem as suas funções para guardar e escolher tarefas.
+
+A ordem entre elas é definida de um jeito incomum, pela posição na memória. Cada classe é uma estrutura posta em uma seção própria do arquivo do kernel, e um arquivo do ligador diz em que sequência as seções ficam:
+
+```c lx="include/asm-generic/vmlinux.lds.h:155,156,157,158,159,160,161,162" {2,4,5}
+__sched_class_highest = .;      \
+*(__stop_sched_class)           \
+*(__dl_sched_class)         \
+*(__rt_sched_class)         \
+*(__fair_sched_class)           \
+*(__ext_sched_class)            \
+*(__idle_sched_class)           \
+__sched_class_lowest = .;
+```
+
+Para saber se uma classe tem prioridade sobre outra, o kernel compara os endereços das duas estruturas.
+
+| classe | quem usa |
+| --- | --- |
+| `stop` | Só o kernel. Serve para parar uma CPU e, por exemplo, levar a tarefa dela para outra. |
+| `dl` | `SCHED_DEADLINE`: a tarefa declara de quanto tempo precisa e até quando. |
+| `rt` | `SCHED_FIFO` e `SCHED_RR`: prioridades fixas, de 1 a 99. |
+| `fair` | `SCHED_NORMAL`, `SCHED_BATCH` e `SCHED_IDLE`: quase tudo o que executa no computador. |
+| `ext` | `SCHED_EXT`: regras escritas em BPF e carregadas com o sistema ligado. |
+| `idle` | A tarefa que executa quando não há nenhuma outra. |
+
+<Diagram id="ls-classes">
+A ordem de consulta. A seta só continua se a classe não tiver nenhuma tarefa pronta.
+</Diagram>
+
+## Escolher a classe
+
+A escolha começa por um atalho. Quase sempre, todas as tarefas da fila são comuns:
+
+```c lx="kernel/sched/core.c:6170,6171,0,6173,0,6178,6179,0,6181,6182" {2,4}
+if (likely(!sched_class_above(rq->donor->sched_class, &fair_sched_class) &&
+       rq->nr_running == rq->cfs.h_nr_queued)) {
+    // ...
+    p = pick_task_fair(rq, rf);
+    // ...
+    if (!p)
+        p = pick_task_idle(rq, rf);
+    // ...
+    put_prev_set_next_task(rq, rq->donor, p);
+    return p;
+```
+
+O número total de tarefas, `nr_running`, é comparado com o número de tarefas comuns, `h_nr_queued`. Se os dois são iguais, não há tarefas de outras classes, e o kernel pergunta direto à classe `fair`. Se ela também não tiver nenhuma, sobra a tarefa `idle`.
+
+Quando o atalho não serve, as classes são consultadas em ordem:
+
+```c lx="kernel/sched/core.c:6188,6189,0,6192,6193,6194,6195,6196,0,6198" {1,2,10}
+for_each_active_class(class) {
+    p = class->pick_task(rq, rf);
+    // ...
+    if (p) {
+        put_prev_set_next_task(rq, rq->donor, p);
+        return p;
+    }
+}
+// ...
+BUG(); /* The idle class should always have a runnable task. */
+```
+
+A primeira que devolver uma tarefa encerra a procura. O `BUG()` depois do laço declara que aquele ponto nunca deve ser alcançado, porque a última classe sempre tem uma tarefa.
+
+## A classe de cada tarefa
+
+Uma tarefa nova herda a política de quem a criou, e a classe é definida em `sched_fork`:
+
+```c lx="kernel/sched/core.c:4872,4873,0,4875,4876,0,4878,4879,4880" {1,5}
+if (rt_prio(p->prio)) {
+    p->sched_class = &rt_sched_class;
+// ...
+} else if (task_should_scx(p->policy)) {
+    p->sched_class = &ext_sched_class;
+// ...
+} else {
+    p->sched_class = &fair_sched_class;
+}
+```
+
+Para mudar depois, existe a chamada `sched_setattr`, usada pelo comando `chrt`. Sair da classe comum para uma de tempo real exige permissão de administrador, porque uma tarefa assim pode monopolizar uma CPU.
+
+No computador usado nas medições, quase todas as tarefas são da classe `fair`. As exceções são do próprio sistema:
+
+```text
+$ ps -eo cls,rtprio,comm | grep -v TS
+ FF     99  migration/0      uma por CPU, leva tarefas de uma CPU a outra
+ FF      1  psimon           mede a falta de recursos
+IDL      0  alsactl          guarda o volume do som, sem pressa
+```
+
+As threads `migration` aparecem como `FF` com prioridade 99, mas pertencem à classe `stop`. O `ps` não tem um código para ela.
+
+## Escalonadores em BPF
+
+A classe `ext` é a mais nova. Com ela, um programa em BPF, a linguagem restrita que o kernel aceita executar depois de verificar, define como as tarefas são distribuídas. É possível experimentar uma regra nova sem recompilar o kernel, e há projetos que a usam para jogos e para servidores de grandes empresas.
+
+Se o escalonador em BPF falhar, por exemplo se deixar uma tarefa pronta sem executar por muito tempo, o kernel o descarrega e devolve as tarefas à classe `fair`. No computador das medições não há nenhum carregado.
+
+As próximas lições tratam da classe `fair`, que decide o destino de quase todas as tarefas. As de tempo real têm uma lição própria mais adiante.
+
+<Sources>
+<Src p="include/asm-generic/vmlinux.lds.h#L148-L162">A ordem das classes</Src>
+<Src p="kernel/sched/core.c#L6153-L6199">A consulta</Src>
+<Src p="kernel/sched/sched.h#L2821-L2865">A comparação de endereços</Src>
+<Src p="kernel/sched/core.c#L4826-L4890">A classe de uma tarefa nova</Src>
+</Sources>

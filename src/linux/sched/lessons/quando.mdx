@@ -1,0 +1,147 @@
+---
+title: "Quando o escalonador é chamado"
+part: 3
+order: 10
+description: "Uma tarefa deixa a CPU porque decidiu dormir ou porque o kernel pediu que ela cedesse. O segundo caso é feito com um aviso, que a tarefa só obedece em certos pontos."
+quiz:
+  question: "No modo de preempção *lazy*, uma tarefa executa código do kernel quando sua fatia de tempo termina. O que acontece?"
+  options:
+    - text: "Ela é trocada no mesmo instante, no meio da função do kernel."
+      correct: false
+      why: "É o que aconteceria no modo *full*. O modo *lazy* evita interromper o código do kernel por um motivo que não é urgente."
+    - text: "Ela recebe um aviso, e cede a CPU ao voltar para o programa ou, no máximo, no tick seguinte."
+      correct: true
+      why: "O aviso preguiçoso é obedecido na saída do kernel. Se a tarefa demorar, o tick o transforma em um aviso comum."
+    - text: "Ela continua até dormir por conta própria."
+      correct: false
+      why: "Isso permitiria que uma função longa do kernel atrasasse as outras tarefas sem limite."
+---
+
+## A função schedule
+
+A troca de tarefa acontece sempre dentro da função `schedule`, executada pela própria tarefa que vai sair. Não existe um programa separado que observe as tarefas e as retire da CPU. O que existe são momentos em que a tarefa atual, já dentro do kernel, chama essa função.
+
+A parte principal se chama `__schedule`:
+
+```c lx="kernel/sched/core.c:7177,0,7185,0,7192,7193,7194,0,7199,0,7239,0,7244,7245,7246,0,7284" {1,3,8,15}
+prev_state = READ_ONCE(prev->__state);
+// ...
+} else if (!preempt && prev_state) {
+    // ...
+    try_to_block_task(rq, prev, &prev_state,
+              !task_is_blocked(prev));
+    switch_count = &prev->nvcsw;
+// ...
+next = pick_next_task(rq, &rf);
+// ...
+clear_tsk_need_resched(prev);
+// ...
+is_switch = prev != next;
+if (likely(is_switch)) {
+    rq->nr_switches++;
+    // ...
+    rq = context_switch(rq, prev, next, &rf);
+```
+
+1. Lê o estado da tarefa atual, chamada de `prev`.
+2. Se o estado não é `TASK_RUNNING`, e se ela não está sendo retirada à força, a tarefa quer dormir. O `try_to_block_task` a tira da fila.
+3. O `pick_next_task` escolhe a próxima. As lições seguintes tratam dessa escolha.
+4. A marca que pedia a troca é apagada.
+5. Se a escolhida é outra, `context_switch` faz a troca. Se é a mesma, nada muda.
+
+A condição `!preempt` do segundo passo evita um erro sutil. Uma tarefa que vai dormir grava o estado primeiro e chama `schedule` depois. Se uma interrupção a retirar da CPU entre as duas operações, o estado já não será `TASK_RUNNING`, mas ela ainda não terminou de verificar se deve mesmo dormir. Por isso uma tarefa retirada à força permanece na fila, seja qual for o estado.
+
+## Ceder por vontade própria
+
+O caso mais comum é a espera. A tarefa lê de uma conexão vazia, o kernel a põe para dormir e chama `schedule`. Essas trocas são chamadas de **voluntárias**, e o contador `nvcsw` as registra. Programas interativos e servidores com pouca carga quase só têm trocas desse tipo.
+
+## Ceder a pedido
+
+Quando o kernel quer que uma tarefa saia, ele liga uma marca nela. Há dois motivos principais: a fatia de tempo da tarefa acabou, ou acordou outra que deve executar antes. A função `__resched_curr` faz isso:
+
+```c lx="kernel/sched/core.c:1210,1211,0,1216,1217,1218,1219,1220,0,1223,1224,1225" {1,4,10}
+if (cti->flags & ((1 << tif) | _TIF_NEED_RESCHED))
+    return;
+// ...
+if (cpu == smp_processor_id()) {
+    set_ti_thread_flag(cti, tif);
+    if (tif == TIF_NEED_RESCHED)
+        set_preempt_need_resched();
+    return;
+// ...
+if (set_nr_and_not_polling(cti, tif)) {
+    if (tif == TIF_NEED_RESCHED)
+        smp_send_reschedule(cpu);
+```
+
+Se a tarefa está na mesma CPU que executa esse código, basta ligar a marca. Se está em outra, é preciso avisar a outra CPU, e `smp_send_reschedule` envia uma interrupção a ela. São essas as interrupções da linha RES de `/proc/interrupts`.
+
+Ligar a marca não troca nada. A tarefa continua executando até passar por um ponto em que a marca é verificada. Os principais são dois:
+
+- **A volta ao programa**, no fim de uma chamada de sistema ou de uma interrupção. O laço que trata o trabalho pendente chama `schedule`.
+- **O fim de uma interrupção que chegou durante código do kernel**, se a preempção não estiver desligada:
+
+```c lx="kernel/entry/common.c:139,0,144,145,146" {1,3}
+if (!preempt_count()) {
+    // ...
+    if (need_resched() && arch_irqentry_exit_need_resched())
+        preempt_schedule_irq();
+}
+```
+
+Há ainda um terceiro ponto, menos visível. Quando um trecho que tinha desligado a preempção a liga de novo, ele verifica se um aviso chegou nesse meio-tempo.
+
+A verificação de `preempt_count` protege os trechos que não podem ser interrompidos. Quem segura uma trava do tipo *spinlock*, por exemplo, tem a preempção desligada. Se essa tarefa perdesse a CPU com a trava na mão, as outras CPUs ficariam girando à espera de alguém que não está executando.
+
+## Dois tipos de aviso
+
+Interromper uma tarefa no meio do código do kernel tem um custo escondido. Ela pode ter adquirido recursos, como um semáforo, que outras tarefas vão querer. Se perder a CPU nesse ponto, as outras vão dormir à espera dela, e haverá mais trocas do que o necessário.
+
+Por outro lado, esperar demais prejudica quem precisa de resposta rápida. Por isso há duas marcas:
+
+<Pair>
+<Side title="TIF_NEED_RESCHED">
+Obedecida em qualquer ponto permitido, até no meio do código do kernel. É usada quando a tarefa que espera é urgente, como uma de tempo real.
+</Side>
+<Side title="TIF_NEED_RESCHED_LAZY">
+Obedecida só na volta ao programa. É usada para tarefas comuns, quando uma fatia termina ou quando outra tarefa comum acorda.
+</Side>
+</Pair>
+
+O segundo aviso precisa de um limite, já que uma função do kernel pode demorar. O tick faz essa verificação:
+
+```c lx="kernel/sched/core.c:5807,5808,0,5810" {1,2}
+if (dynamic_preempt_lazy() && tif_test_bit(TIF_NEED_RESCHED_LAZY))
+    resched_curr(rq);
+// ...
+donor->sched_class->task_tick(rq, donor, 0);
+```
+
+Se a marca preguiçosa ainda está ligada quando o tick chega, ela já foi ignorada por algum tempo, e o kernel liga a outra. Com o tick a cada 1 ms, o atraso máximo fica perto desse valor.
+
+<Diagram id="ls-preempcao">
+O aviso preguiçoso durante uma chamada longa. A tarefa A não é interrompida em 2,4 ms, quando recebe o aviso, e cede a CPU no tick de 3 ms.
+</Diagram>
+
+Essa é a configuração chamada de *lazy*, usada pelo computador das medições. Na outra, chamada de *full*, as duas situações usam `TIF_NEED_RESCHED`. No x86, o Linux 7.3 só oferece essas duas. Os modos antigos, `none` e `voluntary`, deixaram de ser aceitos nas arquiteturas que têm o modo preguiçoso.
+
+A opção é escolhida na inicialização, com `preempt=full` ou `preempt=lazy`. O efeito aparece em programas que passam muito tempo dentro do kernel. Em um teste na máquina virtual, com programas que só fazem contas, os dois modos tiveram praticamente o mesmo número de trocas, porque esses programas estão sempre no ponto em que qualquer um dos avisos é obedecido.
+
+## Quantas trocas por segundo
+
+Dois processos que só fazem contas, presos à mesma CPU por 6 segundos:
+
+```text
+processo    tempo de CPU    trocas voluntárias    trocas involuntárias
+   1             2.989 ms                     0                   1.168
+   2             2.986 ms                     0                   1.161
+```
+
+Nenhum dos dois dormiu, então todas as trocas foram involuntárias. Dividindo os 6 segundos pelas 2.329 trocas, cada turno durou em média 2,6 ms. A fatia configurada nesse computador é de 2,8 ms, e a lição sobre o EEVDF explica de onde vem esse número.
+
+<Sources>
+<Src p="kernel/sched/core.c#L7111-L7292">A função que troca de tarefa</Src>
+<Src p="kernel/sched/core.c#L1195-L1270">Os dois avisos</Src>
+<Src p="kernel/sched/core.c#L5782-L5831">O trabalho do escalonador em cada tick</Src>
+<Src p="kernel/entry/common.c#L137-L147">A preempção no meio do código do kernel</Src>
+</Sources>

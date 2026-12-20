@@ -1,0 +1,132 @@
+---
+title: "Tempo real e prazos"
+part: 5
+order: 19
+description: "Algumas tarefas precisam executar no momento certo, e não apenas receber a sua parte. Para elas há prioridades fixas, que passam na frente de tudo, e reservas de tempo com prazo."
+quiz:
+  question: "Duas tarefas `SCHED_FIFO` com a mesma prioridade estão prontas na mesma CPU, e nenhuma dorme. Como o tempo é dividido?"
+  options:
+    - text: "Metade para cada uma, em turnos de 100 ms."
+      correct: false
+      why: "Os turnos existem em `SCHED_RR`. Em `SCHED_FIFO` não há turnos."
+    - text: "A primeira executa até terminar ou dormir, e só então a segunda começa."
+      correct: true
+      why: "No teste da lição, a segunda só começou depois que a primeira terminou os seus 2 segundos."
+    - text: "Conforme o nice de cada uma."
+      correct: false
+      why: "O nice não se aplica às tarefas de tempo real."
+---
+
+## Quando justo não serve
+
+Uma placa de som consome amostras em um ritmo fixo. Se o programa que as produz atrasar 10 ms, há um estalo. Não adianta que ele receba a sua parte do tempo ao longo de um segundo: ele precisa executar agora. O mesmo vale para o controle de um braço mecânico ou de um motor.
+
+Essas tarefas são chamadas de **tempo real**. O termo não quer dizer rápido, e sim previsível. O Linux oferece duas formas de tratá-las, e as duas têm preferência sobre as tarefas comuns.
+
+## Prioridades fixas
+
+Em `SCHED_FIFO` e `SCHED_RR`, cada tarefa tem uma prioridade de 1 a 99. A maior prioridade pronta executa, sempre. Não há pesos nem tempo virtual, e uma tarefa de prioridade 50 não cede nada a uma de 49.
+
+A estrutura da fila é simples: uma lista para cada prioridade e um conjunto de bits que diz quais não estão vazias. Escolher é encontrar o primeiro bit ligado:
+
+```c lx="kernel/sched/rt.c:1690,0,1693,0,1696" {1}
+idx = sched_find_first_bit(array->bitmap);
+// ...
+queue = array->queue + idx;
+// ...
+next = list_entry(queue->next, struct sched_rt_entity, run_list);
+```
+
+O custo é o mesmo com duas tarefas ou com duas mil. Por dentro, o kernel inverte os números, de modo que a prioridade 99 do usuário corresponde ao índice 0, o primeiro a ser encontrado.
+
+A diferença entre as duas políticas aparece quando há empate:
+
+```c lx="kernel/sched/rt.c:2554,2555,0,2557,2558,0,2560,0,2568,2569" {1,4,9}
+if (p->policy != SCHED_RR)
+    return;
+// ...
+if (--p->rt.time_slice)
+    return;
+// ...
+p->rt.time_slice = sched_rr_timeslice;
+        // ...
+        requeue_task_rt(rq, p, 0);
+        resched_curr(rq);
+```
+
+Em `SCHED_FIFO`, a função retorna na segunda linha. A tarefa executa até dormir, terminar ou ser interrompida por uma de prioridade maior. Em `SCHED_RR`, de *round robin*, há turnos de 100 ms, e ao fim de cada um a tarefa vai para o fim da lista da mesma prioridade.
+
+Os testes na máquina virtual confirmam. Cada tarefa executava por 2 segundos de relógio, contados a partir do próprio início:
+
+```text
+duas SCHED_FIFO:   a primeira usou 1.997 ms, e a segunda só começou depois
+                   e usou 1.998 ms
+duas SCHED_RR:     alternaram em turnos e usaram 999 ms e 1.098 ms
+```
+
+## O risco e a reserva
+
+Uma tarefa `SCHED_FIFO` em um laço infinito não deixa nada mais executar naquela CPU, nem o terminal que serviria para encerrá-la. Para evitar isso, o kernel reserva uma parte de cada CPU para as tarefas comuns, com um mecanismo chamado `fair_server`. Por padrão, são 50 ms a cada segundo, ou 5%.
+
+No teste, uma tarefa comum e uma `SCHED_FIFO` disputaram uma CPU por 4 segundos:
+
+```text
+comum            201 ms        5,0%
+SCHED_FIFO     3.793 ms       95,0%
+```
+
+A reserva só é usada quando há tarefas comuns esperando. Sem elas, a de tempo real fica com tudo.
+
+## Reservas com prazo
+
+Prioridades fixas são difíceis de combinar. Se duas equipes escrevem programas de tempo real, cada uma escolhe a prioridade sem conhecer a outra, e não há como saber se as duas cabem na mesma máquina.
+
+A política `SCHED_DEADLINE` usa outra descrição. A tarefa informa três números: quanto tempo precisa (*runtime*), de quanto em quanto tempo (*period*) e em quanto tempo, a partir do início do período, o trabalho deve estar pronto (*deadline*). Por exemplo, 10 ms a cada 100 ms. Entre as tarefas prontas, executa a que tem o prazo mais próximo. É a mesma ideia do EEVDF, mas com tempo real no lugar do virtual.
+
+<Diagram id="ls-rt">
+Uma CPU com tarefas de três classes. A de prazo e a de prioridade fixa passam na frente da comum, que fica com o que sobra.
+</Diagram>
+
+O que torna isso confiável são duas regras. A primeira é que a tarefa não pode gastar mais do que pediu. Quando o tempo acaba, ela é suspensa até o período seguinte. No teste, uma tarefa que reservou 10 ms a cada 100 ms e tentou executar sem parar usou 301 ms em 3 segundos, exatamente os 10%.
+
+A segunda é que o kernel só aceita o que consegue cumprir. Ele soma todas as reservas e recusa a que passaria do limite:
+
+```c lx="kernel/sched/deadline.c:209,210" {2}
+return dl_b->bw != -1 &&
+       cap_scale(dl_b->bw, cap) < dl_b->total_bw - old_bw + new_bw;
+```
+
+Seis tarefas pediram 90 ms a cada 100 ms em um computador com 4 CPUs. As quatro primeiras somam 3,6 CPUs e foram aceitas. A quinta levaria o total a 4,5, e ela e a sexta receberam um erro:
+
+```text
+chrt: failed to set pid 0's policy: Device or resource busy
+```
+
+## Várias CPUs
+
+Para as tarefas comuns, o equilíbrio entre CPUs é aproximado e feito aos poucos. Para as de tempo real, isso não é aceitável: se há duas tarefas de prioridade alta em uma CPU e uma comum na vizinha, uma das duas deve mudar imediatamente.
+
+As classes `rt` e `dl` fazem isso em toda troca. Uma CPU que fica com mais de uma tarefa dessas procura outra que esteja executando algo menos importante e empurra a excedente para lá. Uma CPU que está prestes a executar algo menos importante verifica se há uma tarefa de tempo real esperando em outro lugar e a puxa.
+
+## Usar com cuidado
+
+O comando `chrt` define a política de um programa:
+
+```text
+$ sudo chrt -f 50 ./programa          SCHED_FIFO, prioridade 50
+$ sudo chrt -d --sched-runtime 10000000 --sched-deadline 100000000 \
+       --sched-period 100000000 0 ./programa
+```
+
+No segundo exemplo, os tempos estão em nanossegundos. O zero ocupa o lugar da prioridade, que não existe nessa política.
+
+Dar prioridade de tempo real a um programa que faz muitas contas não o acelera e prejudica os demais. O uso correto é em tarefas que executam por pouco tempo, dormem e não podem atrasar.
+
+Mesmo assim, a garantia do kernel comum é limitada, porque interrupções, softirqs e trechos com a preempção desligada podem atrasar qualquer tarefa. A opção de compilação `PREEMPT_RT` transforma quase todos esses trechos em tarefas comuns, que podem ser interrompidas, e é usada quando um atraso máximo precisa ser garantido.
+
+<Sources>
+<Src p="kernel/sched/rt.c#L1683-L1699">A escolha pela prioridade</Src>
+<Src p="kernel/sched/rt.c#L2541-L2573">Os turnos</Src>
+<Src p="kernel/sched/rt.c#L1960-L2076">Empurrar para outra CPU</Src>
+<Src p="kernel/sched/deadline.c#L1013-L1045">A renovação do prazo</Src>
+</Sources>

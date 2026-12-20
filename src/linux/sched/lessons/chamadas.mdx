@@ -1,0 +1,137 @@
+---
+title: "Chamadas de sistema"
+part: 2
+order: 7
+description: "Um programa não pode executar código do kernel diretamente. Ele usa a instrução `syscall`, que troca o nível de privilégio do processador e desvia para um único endereço, escolhido pelo kernel."
+quiz:
+  question: "Quem escolhe o endereço do kernel que será executado quando um programa usa `syscall`?"
+  options:
+    - text: "O programa, que coloca o endereço em um registrador."
+      correct: false
+      why: "O programa coloca um número, e não um endereço. Se pudesse escolher o endereço, poderia pular para o meio de qualquer função do kernel."
+    - text: "O kernel, que gravou o endereço no processador quando o sistema foi ligado."
+      correct: true
+      why: "O registrador `MSR_LSTAR` guarda o endereço de `entry_SYSCALL_64`, e só o kernel pode alterá-lo."
+    - text: "A biblioteca do C, quando o programa é aberto."
+      correct: false
+      why: "A biblioteca apenas prepara os registradores e executa a instrução. Ela não tem permissão para mudar o destino."
+---
+
+## Dois níveis de privilégio
+
+O processador executa cada instrução em um nível de privilégio. O kernel usa o nível 0, em que tudo é permitido. Os programas usam o nível 3, em que são proibidas as instruções que controlam o computador, como trocar as tabelas de páginas ou falar com um dispositivo. Quando um programa tenta uma delas, o processador gera um erro, e o kernel encerra o programa.
+
+Quase tudo o que um programa faz de útil depende do kernel: abrir arquivos, usar a rede, reservar memória. Para pedir esses serviços, ele usa uma **chamada de sistema**, ou *syscall*. A lista tem algumas centenas de operações, e cada uma tem um número fixo. No x86 de 64 bits, `read` é a 0, `write` é a 1 e `execve` é a 59.
+
+## A instrução
+
+O programa coloca o número da operação no registrador `rax` e os argumentos em outros registradores. Depois executa a instrução `syscall`. O processador faz três coisas de uma vez: guarda o endereço de retorno em `rcx`, passa para o nível 0 e pula para o endereço gravado em um registrador especial chamado `MSR_LSTAR`.
+
+O kernel preenche esse registrador quando o sistema é ligado:
+
+```c lx="arch/x86/kernel/cpu/common.c:2276"
+wrmsrq(MSR_LSTAR, (unsigned long)entry_SYSCALL_64);
+```
+
+O programa escolhe apenas um número. O lugar por onde se entra no kernel é sempre o mesmo, e só o kernel pode alterá-lo. Essa é a garantia de que nenhum programa consegue pular para o meio de uma função do kernel e evitar uma verificação.
+
+## A entrada
+
+A função que recebe a execução é escrita em assembly, porque neste momento ainda não há uma pilha que se possa usar. O registrador de pilha aponta para a pilha do programa, e o kernel não confia nela:
+
+```c lx="arch/x86/entry/entry_64.S:91,0,93,94,95,0,101,102,103,104,105,0,107,0,109,0,121" {4,5,17}
+swapgs
+// ...
+movq    %rsp, PER_CPU_VAR(cpu_tss_rw + TSS_sp2)
+SWITCH_TO_KERNEL_CR3 scratch_reg=%rsp
+movq    PER_CPU_VAR(cpu_current_top_of_stack), %rsp
+// ...
+pushq   $__USER_DS              /* pt_regs->ss */
+pushq   PER_CPU_VAR(cpu_tss_rw + TSS_sp2)   /* pt_regs->sp */
+pushq   %r11                    /* pt_regs->flags */
+pushq   $__USER_CS              /* pt_regs->cs */
+pushq   %rcx                    /* pt_regs->ip */
+// ...
+pushq   %rax                    /* pt_regs->orig_ax */
+// ...
+PUSH_AND_CLEAR_REGS rax=$-ENOSYS
+// ...
+call    do_syscall_64       /* returns with IRQs disabled */
+```
+
+Passo a passo:
+
+1. O `swapgs` troca o valor de um registrador que o kernel usa para achar os dados da CPU atual. É a primeira coisa a fazer, porque as linhas seguintes dependem desses dados.
+2. O endereço da pilha do programa é guardado em um lugar reservado da CPU.
+3. `SWITCH_TO_KERNEL_CR3` troca as tabelas de páginas, nos processadores em que é preciso esconder a memória do kernel enquanto o programa executa.
+4. O registrador `rsp` recebe o topo da pilha do kernel da tarefa atual. A partir daqui há uma pilha segura.
+5. Os `pushq` gravam nessa pilha os registradores do programa. Na ordem em que estão, eles formam uma estrutura chamada `pt_regs`, que o código em C consegue ler.
+6. O `call` entra em C.
+
+## Escolher a função
+
+O código em C recebe a estrutura com os registradores e o número pedido:
+
+```c lx="arch/x86/entry/syscall_64.c:59,60,61,62,63,64" {1,2,3}
+if (likely(nr < NR_syscalls)) {
+    nr = array_index_nospec(nr, NR_syscalls);
+    regs->ax = x64_sys_call(regs, (unsigned int)nr);
+    return true;
+}
+return false;
+```
+
+A comparação com `NR_syscalls` recusa números que não existem. A linha seguinte parece desnecessária depois dela, mas protege contra um efeito do próprio processador. Para ganhar tempo, ele executa instruções adiante antes de saber o resultado de uma comparação, e um número inválido poderia ser usado nesse intervalo para ler memória que deveria ser secreta. O `array_index_nospec` transforma em zero qualquer número fora do limite, sem depender da comparação.
+
+Por fim, `x64_sys_call` é um `switch` gerado a partir da tabela de chamadas, e leva à função correspondente. Para `read`, por exemplo, é `__x64_sys_read`. O valor devolvido é gravado em `regs->ax`, e o programa o encontrará em `rax`.
+
+<Diagram id="ls-syscall">
+A ida e a volta de uma chamada. A verificação de trabalho pendente é feita na volta de todas elas.
+</Diagram>
+
+## A volta
+
+Antes de devolver o controle, o kernel aproveita para resolver o que ficou pendente. É o laço que a lição anterior mostrou:
+
+```c lx="kernel/entry/common.c:49,0,53,0,55,56,0,64,0,66,67,0,69,70" {3,5,8}
+while (ti_work & EXIT_TO_USER_MODE_WORK_LOOP) {
+    // ...
+    if (ti_work & (_TIF_NEED_RESCHED | _TIF_NEED_RESCHED_LAZY)) {
+            // ...
+            schedule();
+    }
+    // ...
+    if (ti_work & (_TIF_SIGPENDING | _TIF_NOTIFY_SIGNAL)) {
+        // ...
+        arch_do_signal_or_restart(regs);
+    }
+    // ...
+    if (ti_work & _TIF_NOTIFY_RESUME)
+        resume_user_mode_work(regs);
+```
+
+Se alguém pediu que esta tarefa ceda a CPU, o escalonador é chamado aqui. Se chegou um sinal, ele é tratado aqui. Grande parte das trocas de tarefa do Linux acontece neste ponto, pouco antes de a tarefa voltar ao programa.
+
+A saída usa a instrução `sysret`, o inverso da `syscall`. Em alguns casos raros, por exemplo quando um depurador alterou os registradores, o kernel usa uma instrução mais lenta e mais completa, a `iret`.
+
+## O custo
+
+A chamada mais simples possível, que só devolve um número, mostra o preço da ida e da volta:
+
+```text
+getppid, uma chamada de sistema          289 ns
+clock_gettime, sem entrar no kernel       20 ns
+```
+
+A 4 GHz, 289 ns são mais de mil ciclos do processador. Parte deles paga proteções contra falhas de segurança em processadores, como o `UNTRAIN_RET` e o `CLEAR_BRANCH_HISTORY`, que aparecem na rotina de entrada do kernel e limpam dados internos usados para prever desvios.
+
+Por isso os programas evitam chamadas pequenas. A função `printf` junta o texto em um buffer e faz um único `write`, e quem lê um arquivo byte por byte com `read` paga os 289 ns em cada byte.
+
+A segunda linha mostra um atalho. O kernel põe na memória de todo processo uma página com funções prontas, chamada **vDSO**, e uma página de dados com a hora, que ele mantém atualizada. Ler o relógio não exige nenhum privilégio, e a função apenas lê esses dados e faz a conta, sem sair do programa.
+
+<Sources>
+<Src p="arch/x86/entry/entry_64.S#L87-L170">A entrada e a saída em assembly</Src>
+<Src p="arch/x86/entry/syscall_64.c#L37-L130">A escolha da função</Src>
+<Src p="kernel/entry/common.c#L42-L107">O trabalho pendente na volta</Src>
+<Src p="arch/x86/entry/syscalls/syscall_64.tbl">A tabela de chamadas</Src>
+</Sources>

@@ -1,0 +1,130 @@
+---
+title: "execve: trocar de programa"
+part: 1
+order: 4
+description: "A chamada `execve` não cria um processo. Ela substitui o programa que o processo atual executa, e mantém o PID, o pai e quase todos os arquivos abertos."
+quiz:
+  question: "Um processo chama `execve` e o programa pedido não existe. O que acontece?"
+  options:
+    - text: "O processo termina, porque a memória antiga já foi descartada."
+      correct: false
+      why: "A memória antiga só é descartada depois que o arquivo foi aberto e reconhecido. Antes disso a chamada ainda pode falhar."
+    - text: "A chamada devolve um erro, e o programa antigo continua na linha seguinte."
+      correct: true
+      why: "O kernel prepara tudo o que pode falhar antes de tocar no processo. Um arquivo inexistente é descoberto muito antes do ponto sem volta."
+    - text: "O kernel cria um processo vazio com outro PID."
+      correct: false
+      why: "O `execve` nunca cria processos. Quem faz isso é o `fork` ou o `clone`."
+---
+
+## Dois passos para abrir um programa
+
+Em outros sistemas, uma única função cria um processo e abre nele um programa. No Linux são duas. O `fork` duplica o processo atual, e o `execve` troca o programa que está em execução. Entre uma e outra, o filho ainda executa o código do pai e pode preparar o que quiser: fechar arquivos, mudar de usuário, redirecionar a saída.
+
+É assim que um terminal executa `ls > lista.txt`. Ele faz um `fork`. O filho abre `lista.txt` e o coloca no lugar da saída padrão. Depois o filho chama `execve` com o caminho do `ls`. O programa `ls` escreve na saída padrão, sem saber que ela agora é um arquivo.
+
+<Terms>
+<Term name="ELF">O formato dos programas e das bibliotecas no Linux. O começo do arquivo traz uma tabela que diz quais trechos devem ser postos na memória, em que endereço e com quais permissões.</Term>
+<Term name="ld.so">O carregador dinâmico, um programa pequeno que encontra as bibliotecas de que outro programa precisa e as coloca na memória.</Term>
+</Terms>
+
+## Preparar antes de destruir
+
+O processo atual tem um programa funcionando, e o kernel só pode descartá-lo quando tiver certeza de que o novo pode ser carregado. Por isso a troca tem duas fases.
+
+Na primeira, o kernel abre o arquivo, verifica as permissões e cria uma `mm_struct` nova, ainda sem uso. Nela é reservada a pilha do programa novo, e para lá são copiados os argumentos e as variáveis de ambiente. O processo continua com a memória antiga, e qualquer erro faz o `execve` devolver um código e o programa atual seguir em frente.
+
+Em seguida, o kernel descobre o formato do arquivo. Existe uma lista de formatos conhecidos, e cada um recebe a chance de reconhecê-lo:
+
+```c lx="fs/exec.c:1774,0,1779,0,1783,0,1785" {3}
+list_for_each_entry(fmt, &formats, lh) {
+    // ...
+    retval = fmt->load_binary(bprm);
+    // ...
+    if (bprm->point_of_no_return || (retval != -ENOEXEC)) {
+        // ...
+        return retval;
+```
+
+O formato mais comum é o ELF. A primeira verificação dele compara os quatro primeiros bytes do arquivo com o valor `7F 45 4C 46`, em que os três últimos são as letras "ELF". Outro formato trata dos scripts: se o arquivo começa com `#!`, o resto da linha é o caminho de um interpretador, e o kernel recomeça o processo com esse interpretador no lugar do arquivo.
+
+## O ponto sem volta
+
+Quando o formato foi reconhecido, o carregador chama `begin_new_exec`. É aqui que o processo deixa de ser o que era:
+
+```c lx="fs/exec.c:1161,0,1164,0,1201,0,1221,0,1234,0,1303" {1,7}
+bprm->point_of_no_return = true;
+// ...
+retval = de_thread(me);
+// ...
+do_close_on_exec(me->files);
+// ...
+retval = exec_mmap(bprm);
+// ...
+retval = unshare_sighand(me);
+// ...
+flush_signal_handlers(me, 0);
+```
+
+1. A marca `point_of_no_return` registra que não há mais como devolver um erro ao programa antigo. Se algo falhar a partir daqui, o processo é encerrado.
+2. O `de_thread` encerra todas as outras threads. O programa novo começa sempre com uma só.
+3. O `do_close_on_exec` fecha os arquivos que foram abertos com a opção `O_CLOEXEC`. Os outros continuam abertos e são herdados pelo programa novo.
+4. O `exec_mmap` troca a memória.
+5. O `unshare_sighand` e o `flush_signal_handlers` descartam as funções que o programa antigo tinha registrado para tratar sinais. Elas eram endereços na memória que acabou de sair.
+
+A troca da memória, dentro de `exec_mmap`, são poucas linhas:
+
+```c lx="fs/exec.c:881,882,883,884,0,897" {3,4,6}
+local_irq_disable();
+active_mm = tsk->active_mm;
+tsk->active_mm = mm;
+tsk->mm = mm;
+// ...
+activate_mm(active_mm, mm);
+```
+
+O ponteiro `mm` passa a indicar a memória nova, e `activate_mm` manda o processador usar as tabelas de páginas dela. O resto da `task_struct` continua o mesmo. O PID não mudou, o pai não mudou, e os arquivos sobreviveram.
+
+<Diagram id="ls-exec">
+A troca de programa. Tudo o que vem antes do ponto sem volta pode falhar sem prejudicar o processo.
+</Diagram>
+
+## Colocar o programa na memória
+
+De volta ao carregador ELF, resta preencher a memória nova. O arquivo tem uma tabela de segmentos, e os do tipo `PT_LOAD` são os que devem ir para a memória. Um programa típico tem quatro: um com os cabeçalhos, um com as instruções, um com dados que não mudam e um com as variáveis globais.
+
+Nenhum é lido do disco nesse momento. O kernel registra em VMAs, as anotações sobre regiões de memória, que tais endereços correspondem a tais trechos do arquivo. As páginas são trazidas quando o programa as acessa pela primeira vez. Por isso um programa de 200 MB abre quase tão rápido quanto um de 20 kB.
+
+Se o programa usa bibliotecas, o arquivo traz um segmento do tipo `PT_INTERP` com o caminho do `ld.so`. O kernel põe também o `ld.so` na memória e começa a execução por ele:
+
+```c lx="fs/binfmt_elf.c:1253,1254,1255,1256,0,1376" {2,6}
+if (interpreter) {
+    elf_entry = load_elf_interp(interp_elf_ex,
+                    interpreter,
+                    load_bias, interp_elf_phdata,
+// ...
+START_THREAD(elf_ex, regs, elf_entry, bprm->p);
+```
+
+A última linha grava nos registradores salvos o endereço inicial, em `elf_entry`, e o topo da pilha, em `bprm->p`. Quando a chamada termina, o processador "volta" para esse endereço. O `execve` é uma chamada que, quando dá certo, não retorna ao programa que a fez, porque esse programa deixou de existir.
+
+Nas medições, criar um processo com `vfork`, abrir o `/bin/true`, um programa que não faz nada, e esperar que ele terminasse levou 380 µs. Boa parte desse tempo é gasta já no programa novo, pelo `ld.so`, que procura e prepara a biblioteca do C.
+
+## O que muda e o que fica
+
+| continua | é substituído |
+| --- | --- |
+| PID, pai e grupo de processos | memória, pilha e instruções |
+| arquivos sem `O_CLOEXEC` | threads, que são encerradas |
+| diretório atual | funções para tratar sinais |
+| prioridade e limites | nome em `comm` |
+| usuário, em geral | usuário, se o arquivo tiver a marca setuid |
+
+A última linha explica como programas como o `sudo` funcionam. O arquivo pertence ao root e tem uma marca, chamada setuid, que manda o kernel executá-lo com as permissões do dono do arquivo, e não de quem o abriu.
+
+<Sources>
+<Src p="fs/exec.c#L1760-L1791">A procura de quem reconhece o formato</Src>
+<Src p="fs/exec.c#L1136-L1356">O ponto sem volta</Src>
+<Src p="fs/exec.c#L843-L913">A troca da memória</Src>
+<Src p="fs/binfmt_elf.c#L829-L1380">O carregador de arquivos ELF</Src>
+</Sources>

@@ -1,0 +1,147 @@
+---
+title: "Interrupções e softirqs"
+part: 2
+order: 8
+description: "Uma interrupção faz a CPU largar o que está fazendo e executar uma função do kernel. O kernel faz o mínimo na hora e deixa o resto para logo depois."
+quiz:
+  question: "Por que o kernel não processa um pacote de rede inteiro dentro da interrupção que avisa da chegada dele?"
+  options:
+    - text: "Porque a interrupção não pode acessar a memória."
+      correct: false
+      why: "Ela pode. O que ela não pode é demorar nem dormir."
+    - text: "Porque a CPU fica sem atender outras interrupções enquanto executa a função, e por isso ela deve ser curta."
+      correct: true
+      why: "O trabalho demorado é adiado para um softirq, que executa com as interrupções ligadas."
+    - text: "Porque só o programa de destino pode ler o pacote."
+      correct: false
+      why: "O kernel processa o pacote antes de saber qual programa deve recebê-lo."
+---
+
+## Parar a CPU no meio
+
+Um programa que faz contas não chama o kernel por vontade própria. Se dependesse dele, o kernel nunca voltaria a executar naquela CPU. Quem resolve isso são as **interrupções**: sinais elétricos que fazem o processador abandonar a instrução seguinte, guardar onde estava e pular para uma função do kernel. Quando a função termina, o programa continua do mesmo ponto.
+
+As interrupções vêm de três lugares. Os dispositivos avisam que terminaram algo: o disco leu os dados, a placa de rede recebeu um pacote. Uma CPU pode interromper outra, com uma **IPI** (*inter-processor interrupt*). E cada CPU tem um temporizador próprio, que o kernel programa para interrompê-la depois de um tempo.
+
+<Terms>
+<Term name="tick">A interrupção periódica do temporizador, usada para a contabilidade do kernel. No computador das medições, o intervalo é de 1 ms.</Term>
+<Term name="softirq">Um trabalho que uma interrupção deixou para depois. É executado logo em seguida, com as interrupções ligadas.</Term>
+<Term name="preempção">Tirar a CPU de uma tarefa sem que ela tenha pedido.</Term>
+</Terms>
+
+## O tick
+
+A interrupção do temporizador é a mais importante para esta trilha. Ela termina em `update_process_times`:
+
+```c lx="kernel/time/timer.c:2473,2474,2475,0,2480,2481,2482" {1,5}
+account_process_tick(p, user_tick);
+run_local_timers();
+rcu_sched_clock_irq(user_tick);
+// ...
+sched_tick();
+if (IS_ENABLED(CONFIG_POSIX_TIMERS))
+    run_posix_cpu_timers();
+```
+
+A `account_process_tick` registra que a tarefa atual usou mais um pedaço do processador. A `run_local_timers` verifica se algum temporizador do kernel venceu. E a `sched_tick` dá ao escalonador a chance de decidir se a tarefa atual já executou o bastante. É aqui que um programa que nunca chama o kernel pode perder a CPU.
+
+O intervalo entre dois ticks é fixado quando o kernel é compilado, na opção `CONFIG_HZ`. O kernel das medições usa 1.000 por segundo. Uma CPU sem nada para fazer desliga o tick, para não acordar mil vezes por segundo à toa e gastar energia.
+
+## Fazer pouco agora
+
+Enquanto executa a função de uma interrupção, a CPU não atende outras. Uma função demorada faria o computador perder pacotes ou atrasar o relógio. Além disso, ela não pertence a nenhuma tarefa. Ela tomou emprestada a CPU de uma tarefa qualquer, e por isso não pode dormir: não haveria o que acordar depois.
+
+A solução é dividir o trabalho. A interrupção faz o mínimo, por exemplo anotar que chegaram pacotes, e liga um bit que significa "há trabalho deste tipo a fazer". O resto é feito por um **softirq**. Cada CPU tem um número com um bit para cada tipo:
+
+```c lx="include/linux/interrupt.h:552,553,554,555,556,0,558,559,560,561" {2,4,8}
+HI_SOFTIRQ=0,
+TIMER_SOFTIRQ,
+NET_TX_SOFTIRQ,
+NET_RX_SOFTIRQ,
+BLOCK_SOFTIRQ,
+// ...
+TASKLET_SOFTIRQ,
+SCHED_SOFTIRQ,
+HRTIMER_SOFTIRQ,
+RCU_SOFTIRQ,    /* Preferable RCU should always be the last softirq */
+```
+
+Na saída da interrupção, o kernel verifica se algum bit ficou ligado:
+
+```c lx="kernel/softirq.c:750,751,752,0,758" {3,5}
+account_hardirq_exit(current);
+preempt_count_sub(HARDIRQ_OFFSET);
+if (!in_interrupt() && local_softirq_pending()) {
+    // ...
+    invoke_softirq();
+```
+
+A condição `!in_interrupt()` evita que um softirq comece dentro de outra interrupção. Se a interrupção que está terminando havia interrompido um softirq, o trabalho novo fica para o laço que já está em andamento.
+
+<Diagram id="ls-irq">
+A chegada de um pacote enquanto um programa executa. A parte com as interrupções desligadas é a mais curta.
+</Diagram>
+
+## O laço dos softirqs
+
+A função `handle_softirqs` copia o número com os bits, zera o original e executa a ação de cada bit ligado:
+
+```c lx="kernel/softirq.c:627,0,629,0,633,0,645,0,654,655" {1,3,5,7}
+set_softirq_pending(0);
+// ...
+local_irq_enable();
+// ...
+while ((softirq_bit = ffs(pending))) {
+    // ...
+    h->action();
+    // ...
+    pending >>= softirq_bit;
+}
+```
+
+Com `local_irq_enable`, as interrupções voltam a ser aceitas, e elas podem ligar novos bits durante o laço. Em um servidor com muito tráfego, isso poderia durar para sempre: enquanto o kernel processa os pacotes, chegam outros, e os programas nunca voltam a executar. Há um limite para evitar esse caso:
+
+```c lx="kernel/softirq.c:662,663,664,665,666,667,668" {3,6}
+pending = local_softirq_pending();
+if (pending) {
+    if (time_before(jiffies, end) && !need_resched() &&
+        --max_restart)
+        goto restart;
+
+    wakeup_softirqd();
+```
+
+O laço é repetido no máximo dez vezes, ou por 2 ms, ou até que o escalonador peça a CPU. Se ainda sobrar trabalho, ele passa para a `ksoftirqd`, uma thread do kernel que existe em cada CPU. Ela é uma tarefa comum, e o escalonador divide o tempo entre ela e os programas. Uma `ksoftirqd` no topo da lista do `top` indica que a máquina recebe mais trabalho de rede do que consegue processar de passagem.
+
+## Saber onde se está
+
+Muitas funções do kernel precisam saber se podem dormir. A resposta está em um contador por CPU chamado `preempt_count`, dividido em campos:
+
+```text
+bits  0 a 7     quantas vezes a preempção foi desligada
+bits  8 a 15    dentro de um softirq, ou com eles desligados
+bits 24 a 27    dentro de uma interrupção
+```
+
+Quando o contador inteiro é zero, a CPU executa o código de uma tarefa, em um ponto em que ela pode dormir ou ser trocada. Se qualquer campo for diferente de zero, não pode. A mensagem `scheduling while atomic`, que às vezes aparece em relatos de erro, vem dessa verificação: alguém tentou dormir com o contador acima de zero.
+
+## Ver na prática
+
+O arquivo `/proc/interrupts` conta as interrupções de cada CPU desde que o sistema foi ligado, e `/proc/softirqs` conta os softirqs. Um trecho do primeiro, com uma hora e vinte minutos de uso:
+
+```text
+            CPU0       CPU1       CPU2
+ LOC:    1671800    1776283    1060013    temporizador local
+ RES:     138041     155023     182341    pedidos para chamar o escalonador
+ CAL:    3235063    3058709    2690520    chamadas de função entre CPUs
+ TLB:     513806     543170     413715    limpezas da TLB
+```
+
+Se o tick estivesse sempre ligado, a linha LOC teria mais de 4,6 milhões em cada CPU. O valor menor mostra quanto tempo as CPUs passaram sem trabalho, com o tick desligado.
+
+<Sources>
+<Src p="arch/x86/kernel/apic/apic.c#L1062-L1072">A interrupção do temporizador</Src>
+<Src p="kernel/time/timer.c#L2468-L2483">O trabalho de cada tick</Src>
+<Src p="kernel/softirq.c#L602-L675">O laço dos softirqs</Src>
+<Src p="include/linux/preempt.h#L14-L90">Os campos do `preempt_count`</Src>
+</Sources>

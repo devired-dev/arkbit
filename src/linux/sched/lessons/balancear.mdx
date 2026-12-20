@@ -1,0 +1,144 @@
+---
+title: "Balancear as filas"
+part: 4
+order: 16
+description: "Com uma fila por CPU, algumas ficam cheias enquanto outras esvaziam. O kernel corrige isso puxando tarefas: a CPU com pouco trabalho busca na mais ocupada."
+quiz:
+  question: "Três tarefas que nunca dormem dividem duas CPUs, e todas têm o mesmo peso. Uma delas ocupa uma CPU sozinha por muito tempo. Por que o balanceamento não corrige isso?"
+  options:
+    - text: "Porque mover uma tarefa só trocaria a CPU que fica com duas."
+      correct: true
+      why: "Com duas em uma CPU e uma na outra, mover uma inverte a situação sem melhorá-la."
+    - text: "Porque o kernel nunca move tarefas que estão prontas."
+      correct: false
+      why: "Ele move. A única que não pode ser movida diretamente é a que está executando."
+    - text: "Porque as três tarefas pertencem ao mesmo usuário."
+      correct: false
+      why: "O dono da tarefa não entra nessa decisão."
+---
+
+## Por que as filas se desequilibram
+
+A escolha feita no despertar já evita boa parte do problema, mas não todo. Uma tarefa que nunca dorme nunca acorda, e por isso a CPU dela não é reavaliada. Se cinco tarefas assim nascem na mesma CPU, ou se as tarefas das outras CPUs terminam, uma fila fica cheia ao lado de CPUs sem trabalho.
+
+O **balanceamento de carga** resolve isso. A regra geral é puxar: quem procura é a CPU menos ocupada, e ela busca tarefas na mais ocupada. Faz sentido, porque a CPU com pouco a fazer tem tempo para procurar.
+
+## Os momentos da procura
+
+**Ao ficar sem tarefas.** Antes de passar para a tarefa `idle`, a CPU tenta trazer alguma de outra fila, com `sched_balance_newidle`. É o caminho mais rápido, mas tem um limite:
+
+```c lx="kernel/sched/fair.c:14900,14901,0,14903,14904" {1,2}
+if (!get_rd_overloaded(this_rq->rd) ||
+    this_rq->avg_idle < sd->max_newidle_lb_cost) {
+    // ...
+    update_next_balance(sd, &next_balance);
+    goto out;
+```
+
+O kernel mede quanto tempo cada CPU costuma ficar sem trabalho, em `avg_idle`, e quanto custa uma procura. Se a CPU costuma receber trabalho novo em 20 µs e a procura leva 30 µs, não vale a pena, e ela passa direto para a espera.
+
+**De tempos em tempos.** A cada tick, o kernel verifica se chegou a hora de balancear, e nesse caso liga o softirq `SCHED_SOFTIRQ`:
+
+```c lx="kernel/sched/fair.c:15040,15041,0,15043" {1,2,4}
+if (time_after_eq(jiffies, rq->next_balance))
+    raise_softirq(SCHED_SOFTIRQ);
+// ...
+nohz_balancer_kick(rq);
+```
+
+O intervalo é de alguns milissegundos nos domínios pequenos e cresce com o número de CPUs. Em uma CPU ocupada, ele é multiplicado por 16, porque ela tem mais o que fazer.
+
+**Em nome das que dormem.** Uma CPU sem trabalho desliga o tick, e por isso não chega à verificação periódica. O `nohz_balancer_kick`, chamado pelas CPUs ocupadas, percebe que há trabalho sobrando e acorda uma das paradas para que ela procure por todas.
+
+## Uma procura
+
+A função `sched_balance_rq` trata um domínio de cada vez:
+
+```c lx="kernel/sched/fair.c:13762,0,13764,13765,0,13775,0,13781,0,13814,0,13826,13827,13828,13829" {1,6,8,10,13}
+if (!should_we_balance(&env)) {
+    // ...
+    goto out_balanced;
+}
+// ...
+group = sched_balance_find_src_group(&env);
+// ...
+busiest = sched_balance_find_src_rq(&env, group);
+    // ...
+    cur_ld_moved = detach_tasks(&env);
+    // ...
+    if (cur_ld_moved) {
+        attach_tasks(&env);
+        ld_moved += cur_ld_moved;
+    }
+```
+
+1. `should_we_balance` decide se é esta a CPU que deve procurar. Em cada grupo só uma o faz, para que doze CPUs não repitam o mesmo trabalho.
+2. `sched_balance_find_src_group` encontra o grupo mais ocupado do domínio e calcula quanto seria preciso mover, em `imbalance`.
+3. `sched_balance_find_src_rq` encontra a fila mais ocupada dentro do grupo.
+4. `detach_tasks` retira tarefas dela, e `attach_tasks` as coloca na fila local.
+
+## Nem toda tarefa pode ir
+
+Antes de levar uma tarefa, `can_migrate_task` verifica se isso é permitido e se compensa. Os três impedimentos mais comuns:
+
+```c lx="kernel/sched/fair.c:11162,0,11191,11192,0,11197,0,11200,11201,0,11233,0,11238" {1,6,13}
+if (!cpumask_test_cpu(env->dst_cpu, p->cpus_ptr)) {
+    // ...
+    return 0;
+}
+// ...
+if (task_on_cpu(env->src_rq, p) ||
+    // ...
+    return 0;
+}
+    // ...
+    hot = task_hot(p, env);
+// ...
+if (!hot || env->sd->nr_balance_failed > env->sd->cache_nice_tries) {
+```
+
+- **A tarefa não pode executar na CPU de destino**, por causa do `taskset`.
+- **Ela está executando neste momento.** Só as que esperam na fila podem ser levadas.
+- **Ela está "quente".** Se executou há menos de 0,5 ms, os dados dela provavelmente ainda estão no cache, e a mudança custaria mais do que a espera.
+
+A última regra cede depois de algumas tentativas frustradas. O contador `nr_balance_failed` cresce a cada fracasso, e quando passa de um limite o kernel leva até as quentes.
+
+O contador também decide quando recorrer ao caso extremo. Se a única tarefa que poderia ser movida está em execução, o kernel acorda a thread `migration` daquela CPU. Como ela pertence à classe `stop`, interrompe qualquer outra, e a tarefa que estava executando volta para a fila e pode ser levada.
+
+## Uma medição
+
+Na máquina virtual com 4 CPUs, oito tarefas que nunca dormem foram presas à CPU 1. Depois a restrição foi retirada, e um programa anotou onde cada uma estava:
+
+<Diagram id="ls-balanco">
+Cada retângulo azul é uma tarefa. O tempo é contado a partir da retirada da restrição.
+</Diagram>
+
+```text
+  0,3 ms    CPU 0: 0    CPU 1: 8    CPU 2: 0    CPU 3: 0
+108,5 ms    CPU 0: 0    CPU 1: 7    CPU 2: 0    CPU 3: 1
+128,7 ms    CPU 0: 0    CPU 1: 6    CPU 2: 1    CPU 3: 1
+148,9 ms    CPU 0: 1    CPU 1: 5    CPU 2: 1    CPU 3: 1
+249,9 ms    CPU 0: 1    CPU 1: 4    CPU 2: 2    CPU 3: 1
+330,8 ms    CPU 0: 1    CPU 1: 3    CPU 2: 2    CPU 3: 2
+```
+
+As filas não se igualam de imediato. O equilíbrio é procurado aos poucos, e o momento do primeiro movimento varia: em outra execução, com cinco tarefas, três delas já tinham saído em 2,5 ms. Um programa que cria várias threads e mede o desempenho no primeiro décimo de segundo pode estar medindo essa fase.
+
+## O equilíbrio tem limites
+
+Quando o número de tarefas não é divisível pelo de CPUs, alguma desigualdade permanece. No teste com três tarefas e duas CPUs, por 4 segundos:
+
+```text
+tarefa 1     1.998 ms
+tarefa 2     3.993 ms
+tarefa 3     1.997 ms
+```
+
+A tarefa 2 ficou com uma CPU inteira, e as outras duas dividiram a segunda. Uma divisão perfeita daria 2.667 ms a cada uma, mas exigiria alternar as tarefas entre as CPUs sem parar. Mover uma delas agora só trocaria o lado que fica com duas, e o kernel não vê ganho. A garantia de divisão justa da classe `fair` vale dentro de uma fila, e entre as filas ela é aproximada.
+
+<Sources>
+<Src p="kernel/sched/fair.c#L14856-L14998">A procura ao ficar sem tarefas</Src>
+<Src p="kernel/sched/fair.c#L13734-L14000">Um balanceamento</Src>
+<Src p="kernel/sched/fair.c#L11121-L11246">As razões para não levar uma tarefa</Src>
+<Src p="kernel/sched/fair.c#L10655-L10694">A tarefa quente</Src>
+</Sources>

@@ -1,0 +1,121 @@
+---
+title: "Os estados de uma tarefa"
+part: 1
+order: 2
+description: "Em um dado momento, a maior parte das tarefas está dormindo, à espera de algo. O campo `__state` diz o que cada uma espera e o que pode acordá-la."
+quiz:
+  question: "Uma tarefa aparece com a letra R no `ps`. O que isso garante?"
+  options:
+    - text: "Que ela está usando uma CPU agora."
+      correct: false
+      why: "O mesmo estado vale para a tarefa em execução e para a que está pronta, na fila, esperando a vez."
+    - text: "Que ela não está esperando nenhum acontecimento e pode usar uma CPU assim que houver uma para ela."
+      correct: true
+      why: "O estado `TASK_RUNNING` significa pronta para executar. Se ela está mesmo em uma CPU é outra informação, guardada em outro campo."
+    - text: "Que ela tem prioridade alta."
+      correct: false
+      why: "O estado não diz nada sobre prioridade. Uma tarefa com a menor prioridade possível também fica em R."
+---
+
+## Quase todas dormem
+
+O computador usado nas medições tinha 1.548 tarefas, e só uma estava pronta para executar no momento da contagem. As outras 1.547 dormiam. Um editor espera uma tecla, um servidor espera uma conexão, um programa espera o disco. Enquanto espera, uma tarefa não gasta processador: ela sai da fila do escalonador e só volta quando o que ela espera acontece.
+
+O campo `__state` da `task_struct` registra essa situação. Os valores são bits, para que possam ser combinados:
+
+```c lx="include/linux/sched.h:107,108,109,110,111,0,118,119,0,121" {1,2,3}
+#define TASK_RUNNING            0x00000000
+#define TASK_INTERRUPTIBLE      0x00000001
+#define TASK_UNINTERRUPTIBLE        0x00000002
+#define __TASK_STOPPED          0x00000004
+#define __TASK_TRACED           0x00000008
+// ...
+#define TASK_DEAD           0x00000080
+#define TASK_WAKEKILL           0x00000100
+// ...
+#define TASK_NOLOAD         0x00000400
+```
+
+Dois deles merecem atenção imediata. O `TASK_RUNNING` vale zero e significa **pronta para executar**. Ele vale tanto para a tarefa que está em uma CPU quanto para a que aguarda na fila. O kernel não distingue as duas situações pelo estado, e sim por outro campo, `on_cpu`.
+
+Os valores que começam com `EXIT_` não ficam em `__state`. Eles pertencem ao campo `exit_state`, usado depois que a tarefa terminou, e serão explicados na lição sobre o fim de um processo.
+
+## Dois jeitos de dormir
+
+Uma tarefa que espera pode dormir de duas formas, e a diferença está no que pode acordá-la.
+
+<Pair>
+<Side title="TASK_INTERRUPTIBLE">
+Acorda quando o que ela espera acontece ou quando chega um **sinal**, um aviso enviado por outro processo ou pelo kernel. Aparece como `S` no `ps`. É a forma normal de esperar por algo que pode demorar: uma tecla, uma conexão, um temporizador.
+</Side>
+<Side title="TASK_UNINTERRUPTIBLE">
+Acorda somente quando o que ela espera acontece. Os sinais ficam guardados até lá. Aparece como `D` no `ps`. É usada em esperas que devem ser curtas e que não podem ser abandonadas pela metade, como a leitura de uma página do disco.
+</Side>
+</Pair>
+
+O estado `D` explica um problema conhecido: um processo que não termina nem com `kill -9`. O sinal foi enviado, mas a tarefa está em uma espera que não aceita sinais. Isso costuma indicar um disco com defeito ou um servidor de arquivos que parou de responder.
+
+Para reduzir esses casos, existe uma terceira forma, que combina dois bits. Ela aparece na primeira linha deste trecho:
+
+```c lx="include/linux/sched.h:137,0,141" {1,3}
+#define TASK_KILLABLE           (TASK_WAKEKILL | TASK_UNINTERRUPTIBLE)
+// ...
+#define TASK_IDLE           (TASK_UNINTERRUPTIBLE | TASK_NOLOAD)
+```
+
+O `TASK_KILLABLE` é uma espera que ignora os sinais comuns, mas aceita um sinal que vá encerrar o processo. Muitas leituras de arquivo usam esse estado. No `ps`, ele também aparece como `D`.
+
+A segunda definição, `TASK_IDLE`, resolve outro problema. A carga do sistema (*load average*), mostrada pelo `uptime`, conta as tarefas prontas e também as que estão em espera ininterrupta. Muitas threads do kernel esperam trabalho sem aceitar sinais, e sem o bit `TASK_NOLOAD` elas fariam a carga parecer alta em um computador parado. No `ps`, elas aparecem como `I`.
+
+## As letras
+
+O arquivo `/proc/PID/stat` e os programas que o leem mostram o estado como uma letra. A tabela está no próprio kernel:
+
+```c lx="fs/proc/array.c:127,130,131,132,133,134,135,136,137,140" {2,3,4}
+static const char * const task_state_array[] = {
+    "R (running)",      /* 0x00 */
+    "S (sleeping)",     /* 0x01 */
+    "D (disk sleep)",   /* 0x02 */
+    "T (stopped)",      /* 0x04 */
+    "t (tracing stop)", /* 0x08 */
+    "X (dead)",     /* 0x10 */
+    "Z (zombie)",       /* 0x20 */
+    "P (parked)",       /* 0x40 */
+    "I (idle)",     /* 0x80 */
+```
+
+| letra | quando aparece |
+| --- | --- |
+| R | em uma CPU ou na fila de uma |
+| S | dormindo, aceita sinais |
+| D | dormindo, não aceita sinais comuns |
+| T | parada por um sinal, como o de Ctrl+Z |
+| t | parada por um depurador |
+| Z | terminou, e o processo pai ainda não leu o resultado |
+| I | thread do kernel sem trabalho |
+
+<Diagram id="ls-estados">
+As mudanças de estado mais comuns. A passagem de "pronta" para "em uma CPU" e a volta são decididas pelo escalonador, e não alteram o campo `__state`.
+</Diagram>
+
+## Experimente
+
+O quadro a seguir simula uma tarefa que lê dados de uma conexão. Os botões provocam acontecimentos, e só ficam disponíveis os que fazem sentido no estado atual.
+
+<StateLab />
+
+Vale testar duas sequências. Na primeira, faça a tarefa esperar o disco e envie um sinal: nada acontece até o disco responder. Na segunda, encerre a tarefa e observe que ela continua existindo até que o processo pai leia o código de saída.
+
+## Quem muda o estado
+
+A própria tarefa altera o seu estado quando decide dormir. Ela grava `TASK_INTERRUPTIBLE` em `__state` e chama o escalonador, que percebe que o valor não é zero e a retira da fila.
+
+Voltar a `TASK_RUNNING` é trabalho de outra tarefa, ou de uma interrupção, já que quem dorme não executa nada. A função que faz isso é `try_to_wake_up`, e ela recebe uma máscara com os estados que aceita acordar. Uma chamada que aceite apenas `TASK_INTERRUPTIBLE` não tem efeito sobre uma tarefa em `TASK_UNINTERRUPTIBLE`. É assim que os sinais "não acordam" uma tarefa no estado `D`: quem envia o sinal tenta acordá-la com uma máscara que não inclui esse estado.
+
+A lição sobre dormir e acordar volta a esse ponto e mostra por que a ordem entre gravar o estado e verificar a condição importa.
+
+<Sources>
+<Src p="include/linux/sched.h#L86-L146">Os estados e as combinações</Src>
+<Src p="fs/proc/array.c#L119-L141">As letras mostradas em `/proc`</Src>
+<Src p="kernel/signal.c#L727-L742">Um sinal acorda a tarefa</Src>
+</Sources>

@@ -1,0 +1,170 @@
+---
+title: "Como uma tarefa nasce"
+part: 1
+order: 3
+description: "Processos e threads são criados pela mesma função do kernel. A diferença está em uma lista de opções que diz o que será copiado e o que será compartilhado."
+quiz:
+  question: "O que diferencia, para o kernel, a criação de uma thread e a de um processo?"
+  options:
+    - text: "Threads são criadas por uma função mais simples, que não passa por `copy_process`."
+      correct: false
+      why: "As duas criações passam por `kernel_clone` e `copy_process`. O que muda são as opções recebidas."
+    - text: "As opções da chamada, que mandam compartilhar a memória, os arquivos e os sinais em vez de copiá-los."
+      correct: true
+      why: "Com `CLONE_VM`, `CLONE_FILES`, `CLONE_SIGHAND` e `CLONE_THREAD`, a tarefa nova aponta para as estruturas de quem a criou."
+    - text: "Threads não recebem uma `task_struct`."
+      correct: false
+      why: "Toda thread tem a sua `task_struct`, a sua pilha do kernel e o seu TID."
+---
+
+## Uma tarefa sempre vem de outra
+
+No Linux, uma tarefa nova é feita a partir de uma que já existe. A chamada de sistema `fork` cria um processo quase idêntico ao que a chamou. Os dois continuam a partir do mesmo ponto do programa, e a única diferença visível é o valor devolvido: quem chamou, o **pai**, recebe o PID do novo processo, e o novo, o **filho**, recebe zero.
+
+```c
+pid_t pid = fork();
+if (pid == 0) {
+    // executado pelo filho
+} else {
+    // executado pelo pai, e pid é o número do filho
+}
+```
+
+A chamada `clone`, mais geral, deixa escolher o que os dois vão compartilhar. É com ela que a biblioteca do C cria threads. Dentro do kernel, as duas terminam na mesma função, `kernel_clone`:
+
+```c lx="kernel/fork.c:2781,0,2784,2785,0,2793,2794,0,2812,0,2823,2824" {1,8,11}
+p = copy_process(NULL, trace, NUMA_NO_NODE, args);
+// ...
+if (IS_ERR(p))
+    return PTR_ERR(p);
+// ...
+pid = get_task_pid(p, PIDTYPE_PID);
+nr = pid_vnr(pid);
+// ...
+wake_up_new_task(p);
+// ...
+put_pid(pid);
+return nr;
+```
+
+A função tem dois passos importantes. O `copy_process` monta a tarefa nova, ainda parada. O `wake_up_new_task` a entrega ao escalonador, e a partir daí ela pode executar em qualquer CPU, antes ou depois de o pai continuar. O valor de `nr` é o número da tarefa nova, devolvido ao pai.
+
+## Montar a tarefa
+
+O `copy_process` tem mais de 600 linhas, mas a estrutura é simples. Primeiro ele duplica a `task_struct` com `dup_task_struct`, que reserva uma estrutura, copia o conteúdo da atual e reserva uma pilha do kernel. Depois percorre cada recurso do processo:
+
+```c lx="kernel/fork.c:2289,0,2307,0,2315,0,2318,0,2321,0,2324,0,2330" {1,3,9,13}
+retval = sched_fork(clone_flags, p);
+// ...
+retval = copy_files(clone_flags, p, args->no_files);
+// ...
+retval = copy_sighand(clone_flags, p);
+// ...
+retval = copy_signal(clone_flags, p);
+// ...
+retval = copy_mm(clone_flags, p);
+// ...
+retval = copy_namespaces(clone_flags, p);
+// ...
+retval = copy_thread(p, args);
+```
+
+Cada função `copy_` recebe as opções da chamada em `clone_flags` e decide entre copiar e compartilhar. A dos arquivos abertos mostra o padrão usado por todas:
+
+```c lx="kernel/fork.c:1686,1687,1688,1689,0,1691,0,1695,1696" {1,2,6}
+if (clone_flags & CLONE_FILES) {
+    atomic_inc(&oldf->count);
+    return 0;
+}
+// ...
+newf = dup_fd(oldf, NULL);
+// ...
+tsk->files = newf;
+return 0;
+```
+
+Com a opção `CLONE_FILES`, a função só aumenta em um o contador de usuários da tabela. O ponteiro já foi copiado junto com a `task_struct`, e as duas tarefas passam a usar a mesma tabela. Sem a opção, `dup_fd` cria uma tabela nova com os mesmos arquivos. Depois disso, um arquivo aberto por uma das tarefas não aparece na outra.
+
+A da memória segue a mesma lógica:
+
+```c lx="kernel/fork.c:1591,1592,1593,1594,1595,1596,1597,1598,0,1600" {1,2,5}
+if (clone_flags & CLONE_VM) {
+    mmget(oldmm);
+    mm = oldmm;
+} else {
+    mm = dup_mm(tsk, current->mm);
+    if (!mm)
+        return -ENOMEM;
+}
+// ...
+tsk->mm = mm;
+```
+
+Com `CLONE_VM`, as duas tarefas usam a mesma `mm_struct`. Sem ela, `dup_mm` cria outra, e as páginas passam a ser compartilhadas por copy-on-write: elas só são copiadas quando um dos dois escreve. A trilha sobre a memória do Linux explica esse mecanismo em detalhe.
+
+<Diagram id="ls-fork">
+Os passos da criação. Até o último deles, a tarefa nova existe, mas não pode ser escolhida pelo escalonador.
+</Diagram>
+
+## Processo ou thread
+
+A tabela mostra o que a biblioteca do C pede em cada caso:
+
+| opção | efeito | `fork` | criação de thread |
+| --- | --- | --- | --- |
+| `CLONE_VM` | mesma memória | não | sim |
+| `CLONE_FS` | mesmo diretório atual | não | sim |
+| `CLONE_FILES` | mesma tabela de arquivos | não | sim |
+| `CLONE_SIGHAND` | mesmas funções para tratar sinais | não | sim |
+| `CLONE_THREAD` | mesmo grupo, mesmo PID | não | sim |
+
+As opções são independentes, com poucas restrições. O kernel recusa `CLONE_THREAD` sem `CLONE_SIGHAND`, e `CLONE_SIGHAND` sem `CLONE_VM`, porque uma função que trata sinais é um endereço de memória e só faz sentido se a memória for a mesma. Fora isso, é possível criar tarefas que não são nem processos nem threads no sentido comum, por exemplo duas que compartilham arquivos mas não a memória. Os contêineres usam outro grupo de opções, as que começam com `CLONE_NEW`, que dão à tarefa uma visão separada dos processos, da rede ou do sistema de arquivos.
+
+## O filho começa devolvendo zero
+
+O filho nunca chamou `fork`, e mesmo assim precisa voltar dessa chamada com o valor zero. Quem prepara isso é `copy_thread`:
+
+```c lx="arch/x86/kernel/process.c:186,187,0,243,244,245,246" {1,5}
+frame->ret_addr = (unsigned long) ret_from_fork_asm;
+p->thread.sp = (unsigned long) fork_frame;
+// ...
+*childregs = *current_pt_regs();
+childregs->ax = 0;
+if (sp)
+    childregs->sp = sp;
+```
+
+Quando um programa entra no kernel, os valores dos registradores dele são guardados na pilha do kernel. A linha que copia `childregs` dá ao filho os mesmos valores que o pai tinha, inclusive o endereço da próxima instrução. A seguinte troca o registrador `ax` por zero. No x86, o valor devolvido por uma chamada de sistema fica nesse registrador, e é por isso que o filho recebe zero.
+
+Nas duas primeiras linhas, o kernel grava o endereço de `ret_from_fork_asm` como se a tarefa tivesse sido interrompida dentro dessa função. Na primeira vez em que o escalonador a escolher, a execução começará ali, seguirá para o programa e encontrará os registradores preparados.
+
+## Quanto custa
+
+As medições incluem criar, esperar terminar e recolher o resultado:
+
+```text
+criar e encerrar uma thread                     21 µs
+fork de um processo pequeno                    157 µs
+fork de um processo com 1 GB em uso         56.340 µs
+vfork do mesmo processo                         29 µs
+```
+
+A diferença entre as três primeiras linhas está na memória. A thread usa a do processo, e não há o que copiar. O `fork` copia as tabelas de páginas, que crescem junto com a memória em uso. Com 1 GB em páginas de 4 kB, são 262.144 entradas para copiar no início e desfazer no fim, e o resultado passa de 56 ms.
+
+A última linha usa `vfork`, uma variante criada para o caso mais comum: um processo que só quer abrir outro programa. O filho usa a memória do pai, com `CLONE_VM`, e o pai fica parado até que o filho termine ou abra o outro programa. A espera está no fim do `kernel_clone`:
+
+```c lx="kernel/fork.c:2818,2819,2820,2821" {2}
+if (clone_flags & CLONE_VFORK) {
+    if (!wait_for_vfork_done(p, &vfork))
+        ptrace_event_pid(PTRACE_EVENT_VFORK_DONE, pid);
+}
+```
+
+Como a memória é a mesma, o pai não poderia continuar sem que os dois se atrapalhassem. Em troca, o tamanho do processo deixa de importar. A função `posix_spawn` da biblioteca do C usa essa técnica, e por isso é a forma recomendada de abrir um programa a partir de um processo grande.
+
+<Sources>
+<Src p="kernel/fork.c#L2727-L2825">A função comum a todas as criações</Src>
+<Src p="kernel/fork.c#L2021-L2340">A montagem da tarefa</Src>
+<Src p="kernel/fork.c#L1568-L1604">A memória, copiada ou compartilhada</Src>
+<Src p="arch/x86/kernel/process.c#L170-L273">Os registradores do filho</Src>
+</Sources>

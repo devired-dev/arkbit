@@ -1,0 +1,135 @@
+---
+title: "O que é uma tarefa"
+part: 1
+order: 1
+description: "O kernel não trata processos e threads como coisas diferentes. Cada thread é representada por uma estrutura chamada `task_struct`, e um processo é um grupo delas que compartilha a mesma memória."
+quiz:
+  question: "Um programa cria três threads além da inicial. O que o kernel guarda para representá-lo?"
+  options:
+    - text: "Uma `task_struct` com uma lista de quatro threads dentro."
+      correct: false
+      why: "A `task_struct` descreve uma única linha de execução. Não existe uma estrutura maior que contenha as threads."
+    - text: "Quatro `task_struct`, com o mesmo `tgid` e apontando para a mesma `mm_struct`."
+      correct: true
+      why: "Cada thread tem a própria `task_struct`. O que faz delas um processo é o `tgid` igual e as estruturas compartilhadas, como a que descreve a memória."
+    - text: "Quatro `task_struct`, cada uma com uma cópia da memória."
+      correct: false
+      why: "Com cópias da memória, seriam quatro processos separados. Threads do mesmo processo enxergam a mesma memória."
+---
+
+## Programa, processo e thread
+
+Um **programa** é um arquivo no disco, com instruções e dados. Um **processo** é um programa em execução, com memória própria, arquivos abertos e um usuário dono. Uma **thread** é uma sequência de instruções sendo executada dentro de um processo. Todo processo começa com uma thread e pode criar outras, que enxergam a mesma memória e os mesmos arquivos.
+
+O kernel do Linux trabalha com uma ideia só, a de **tarefa** (*task*, em inglês). Cada thread é uma tarefa. Um processo com uma thread é uma tarefa, e um processo com quatro threads são quatro tarefas. O escalonador, a parte do kernel que escolhe quem usa o processador, trata as quatro em separado, como trataria quatro processos diferentes.
+
+<Terms>
+<Term name="CPU">Nesta trilha, cada unidade que o kernel pode ocupar com uma tarefa. O computador usado nas medições tem 6 núcleos, e cada núcleo executa duas tarefas ao mesmo tempo. Para o kernel, são 12 CPUs.</Term>
+<Term name="tarefa">Uma linha de execução conhecida pelo kernel. Pode ser a thread de um programa ou uma thread do próprio kernel.</Term>
+<Term name="escalonador">A parte do kernel que decide qual tarefa usa cada CPU e por quanto tempo.</Term>
+</Terms>
+
+## A ficha de cada tarefa
+
+Tudo o que o kernel sabe sobre uma tarefa está em uma `task_struct`, ou é alcançado a partir dela. No computador usado nas medições, essa estrutura ocupa 11.392 bytes. Estes são alguns dos campos, reunidos de pontos diferentes da definição:
+
+```c lx="include/linux/sched.h:835,843,854,0,884,889,896,0,980,0,1080,1081,0,1094,0,1190,0,1207,0,1218" {2,5,9}
+struct task_struct {
+    unsigned int            __state;
+    void                *stack;
+    // ...
+    int             prio;
+    struct sched_entity     se;
+    const struct sched_class    *sched_class;
+    // ...
+    struct mm_struct        *mm;
+    // ...
+    pid_t               pid;
+    pid_t               tgid;
+    // ...
+    struct task_struct __rcu    *real_parent;
+    // ...
+    char                comm[TASK_COMM_LEN];
+    // ...
+    struct files_struct     *files;
+    // ...
+    struct signal_struct        *signal;
+```
+
+Os campos respondem a perguntas diferentes:
+
+- `__state` diz se a tarefa pode executar ou se está esperando alguma coisa.
+- `stack` aponta para a pilha usada quando a tarefa executa código do kernel. No x86 de 64 bits, ela tem 16 kB e é separada da pilha do programa.
+- `prio`, `se` e `sched_class` pertencem ao escalonador. Eles dizem com que prioridade a tarefa disputa o processador, quanto já executou e quais regras se aplicam a ela.
+- `mm` aponta para a `mm_struct`, que descreve a memória do processo.
+- `pid` e `tgid` são os números de identificação, explicados na próxima seção.
+- `real_parent` aponta para a tarefa que criou esta.
+- `comm` guarda um nome curto, de até 15 letras, que aparece em ferramentas como o `ps` e o `top`.
+- `files` e `signal` apontam para a tabela de arquivos abertos e para os dados que o processo usa para tratar sinais.
+
+Note que `mm`, `files` e `signal` são ponteiros. A memória e os arquivos não ficam dentro da `task_struct`. Por isso duas tarefas podem compartilhá-los: basta que os ponteiros das duas tenham o mesmo valor.
+
+<Diagram id="ls-tarefa">
+Duas threads do mesmo processo. Cada uma tem a própria `task_struct` e a própria pilha do kernel, e as duas apontam para a mesma memória e a mesma tabela de arquivos.
+</Diagram>
+
+## PID e TGID
+
+O nome do campo `pid` engana. Ele identifica uma tarefa, e não um processo. Duas threads do mesmo processo têm valores diferentes em `pid`. O número que identifica o processo está em `tgid`, sigla de *thread group ID*, e é igual em todas as threads dele.
+
+A confusão aumenta porque os programas usam os mesmos nomes com outro significado. A função `getpid`, chamada por um programa, devolve o `tgid` do kernel. O número que o kernel chama de `pid` é devolvido por `gettid`. Nesta trilha, **PID** é o número do processo, aquele que aparece no `ps`, e **TID** é o número de uma thread.
+
+Um programa de teste criou três threads e listou a si mesmo:
+
+```text
+$ ls /proc/44215/task
+44215  44216  44217  44218
+
+$ grep -E 'Tgid|Pid|Threads' /proc/44215/status
+Tgid:     44215
+Pid:      44215
+Threads:  4
+
+$ ps -L -o pid,lwp,nlwp,comm -p 44215
+    PID     LWP  NLWP  COMMAND
+  44215   44215     4  t
+  44215   44216     4  t
+  44215   44217     4  t
+  44215   44218     4  t
+```
+
+O diretório `task` tem uma entrada por tarefa. Na saída do `ps`, a coluna LWP é o TID. A primeira thread tem o TID igual ao PID, e ela é chamada de **líder do grupo**.
+
+A atribuição desses números acontece quando a tarefa é criada:
+
+```c lx="kernel/fork.c:2396,2397,2398,2399,2400,2401,2402,2403" {2,4}
+p->pid = pid_nr(pid);
+if (clone_flags & CLONE_THREAD) {
+    p->group_leader = current->group_leader;
+    p->tgid = current->tgid;
+} else {
+    p->group_leader = p;
+    p->tgid = p->pid;
+}
+```
+
+O `pid` é sempre um número novo. Se quem pediu a criação quis uma thread, a tarefa nova recebe o `tgid` de quem a criou e entra no mesmo grupo. Se quis um processo, ela se torna líder de um grupo novo, e o `tgid` é igual ao próprio `pid`.
+
+## As tarefas do próprio kernel
+
+Nem toda tarefa pertence a um programa. O kernel cria as suas para trabalhos que precisam continuar mesmo quando nenhum programa os pede, como gravar dados no disco ou liberar memória. Elas são chamadas de **threads do kernel**, aparecem no `ps` com o nome entre colchetes, como `[kswapd0]`, e executam apenas código do kernel.
+
+A diferença está no campo `mm`. Como não têm memória de programa, as threads do kernel têm `mm` igual a `NULL`. A lição sobre troca de contexto mostra que o kernel aproveita esse fato para evitar trabalho.
+
+Há também uma tarefa especial por CPU, chamada `swapper`, que executa quando não há nada para fazer. Ela coloca o processador em um modo de economia de energia até que algo aconteça.
+
+## Encontrar a tarefa atual
+
+Muitas funções do kernel precisam saber qual tarefa está em execução. Elas usam o nome `current`, que parece uma variável e na verdade é uma leitura de um dado reservado da CPU. Cada CPU guarda em um endereço próprio o ponteiro para a tarefa que executa, e o kernel atualiza esse ponteiro sempre que troca de tarefa.
+
+Quando uma lição mostrar `current->mm`, portanto, leia como "a memória da tarefa que está em execução nesta CPU".
+
+<Sources>
+<Src p="include/linux/sched.h#L835-L1700">A definição da `task_struct`</Src>
+<Src p="kernel/fork.c#L2395-L2403">Como `pid` e `tgid` são preenchidos</Src>
+</Sources>

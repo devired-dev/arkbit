@@ -1,0 +1,131 @@
+---
+title: "Investigar o uso da CPU"
+part: 5
+order: 21
+description: "Um programa lento pode estar executando, esperando a CPU, dormindo ou suspenso pelo grupo. Esta lição mostra como distinguir os quatro casos com arquivos e ferramentas que já vêm no sistema."
+quiz:
+  question: "Um programa demora a responder. O segundo número de `/proc/PID/schedstat` quase não cresce, e o programa usa 3% de CPU. O que se pode concluir?"
+  options:
+    - text: "Faltam CPUs, e o programa está na fila."
+      correct: false
+      why: "O segundo número é justamente o tempo na fila. Se ele não cresce, não há espera por CPU."
+    - text: "O programa passa quase todo o tempo dormindo, e é preciso descobrir o que ele espera."
+      correct: true
+      why: "Ele não está executando nem na fila. Resta o sono: disco, rede, uma trava ou um temporizador."
+    - text: "O escalonador está com defeito."
+      correct: false
+      why: "Os dois números descrevem o comportamento normal de um programa que espera algo."
+---
+
+## Quatro situações
+
+Em qualquer momento, uma tarefa está em uma destas situações:
+
+| situação | onde aparece | o que fazer |
+| --- | --- | --- |
+| executando | primeiro número de `schedstat` | descobrir em que função o tempo é gasto |
+| pronta, na fila | segundo número de `schedstat` | reduzir a disputa ou mudar pesos |
+| dormindo | o tempo que sobra | descobrir o que ela espera |
+| suspensa pelo teto | `cpu.stat` do grupo | rever o `cpu.max` |
+
+Uma investigação que começa por separar esses casos evita o erro mais comum, que é otimizar o código de um programa que passa a maior parte do tempo dormindo.
+
+## Primeiro passo: onde o tempo foi gasto
+
+O arquivo `/proc/PID/schedstat` tem três números: o tempo executando e o tempo na fila, em nanossegundos, e a quantidade de turnos. Duas leituras com um intervalo de 10 segundos bastam:
+
+```text
+$ cat /proc/4711/schedstat; sleep 10; cat /proc/4711/schedstat
+52000000000  1200000000  88000
+52300000000  9100000000  91000
+```
+
+Neste exemplo, em 10 segundos, o programa executou 0,3 s e ficou 7,9 s na fila. Os 1,8 s restantes foram de sono. O problema é a disputa pela CPU, e acelerar o programa não ajudaria quase nada.
+
+Em um processo com várias threads, o arquivo de cada uma fica em `/proc/PID/task/TID/schedstat`. O da raiz mostra só a primeira.
+
+## Segundo passo: o computador inteiro
+
+O arquivo `/proc/pressure/cpu` responde se faltam CPUs:
+
+```text
+some avg10=48.85 avg60=22.62 avg300=11.18 total=75713464
+```
+
+A linha `some` é a porcentagem do tempo em que pelo menos uma tarefa estava pronta e sem CPU, nos últimos 10, 60 e 300 segundos. O valor de 48,85% foi lido logo depois dos testes desta trilha, em que cinco processos disputavam uma CPU enquanto outras onze estavam livres.
+
+O exemplo mostra o cuidado necessário na leitura. A medida não diz que o computador todo estava ocupado, e sim que alguma tarefa esperou. Nesse caso, a causa era o `taskset`, e não a falta de processadores. Cada cgroup tem o próprio arquivo, `cpu.pressure`, que ajuda a localizar quem sofre.
+
+## Terceiro passo: de qual caso se trata
+
+**Se a tarefa está executando**, a ferramenta é o `perf`, que interrompe a CPU muitas vezes por segundo e anota a função em execução:
+
+```text
+$ perf top -p PID            funções mais frequentes, ao vivo
+$ perf record -g -p PID      grava com a sequência de chamadas
+```
+
+**Se está na fila**, é preciso descobrir com quem ela disputa. O `perf sched` grava as trocas e resume a espera de cada tarefa:
+
+```text
+$ perf sched record -- sleep 5
+$ perf sched latency         atraso médio e máximo por tarefa
+$ perf sched timehist        cada troca, com o tempo na fila
+```
+
+**Se está dormindo**, o arquivo `/proc/PID/wchan` diz em que função do kernel ela parou. Um nome como `futex_do_wait` indica uma trava, `anon_pipe_read` indica um pipe, e `ep_poll` indica um programa que espera conexões, o que em geral é normal. O `/proc/PID/stack`, legível pelo administrador, mostra a sequência completa de chamadas.
+
+**Se está suspensa**, o `cpu.stat` do cgroup mostra `nr_throttled` crescendo.
+
+## Seguir os acontecimentos
+
+O kernel tem pontos de registro em cada passo descrito nesta trilha: `sched_process_fork`, `sched_process_exec`, `sched_wakeup`, `sched_switch`, `sched_migrate_task` e `sched_process_exit`. Desligados, custam quase nada. O `bpftrace` permite ligá-los e fazer contas com eles:
+
+```text
+# tempo entre acordar e executar, em histograma
+$ sudo bpftrace -e '
+  tracepoint:sched:sched_wakeup { @t[args.pid] = nsecs; }
+  tracepoint:sched:sched_switch /@t[args.next_pid]/ {
+    @us = hist((nsecs - @t[args.next_pid]) / 1000);
+    delete(@t[args.next_pid]);
+  }'
+```
+
+O programa anota a hora em que cada tarefa acorda e, quando ela recebe a CPU, soma a diferença em um histograma. Se quase tudo está abaixo de 50 µs e há um grupo separado em alguns milissegundos, esse grupo são as tarefas que encontraram a fila ocupada.
+
+O campo `prev_state` do `sched_switch` conta por que a tarefa saiu. Um `R` significa que ela perdeu a vez. Um `S` ou um `D`, que foi dormir. Um `Z`, que terminou.
+
+## Os dados de uma tarefa
+
+O `/proc/PID/sched` reúne o que as lições explicaram:
+
+```text
+se.vruntime                :   603241.526349    tempo virtual, em ms
+se.sum_exec_runtime        :      762.075129    tempo real executando
+nr_voluntary_switches      :               0    vezes em que dormiu
+nr_involuntary_switches    :             301    vezes em que perdeu a CPU
+se.avg.util_avg            :             499    utilização, até 1024
+policy                     :               0    0 é a política comum
+prio                       :             120    120 é o nice 0
+se.slice                   :         2800000    fatia, em ns
+```
+
+Aqui está uma tarefa que nunca dorme, divide a CPU com outra igual e usa metade dela. A utilização de 499 confirma os 50%. O campo `prio` usa uma escala única para todas as classes: de 0 a 99 são as de tempo real, e de 100 a 139, os nices de −20 a 19.
+
+## O que raramente é o problema
+
+Os parâmetros do escalonador costumam receber mais atenção do que merecem. Antes de alterar qualquer um, vale verificar, nesta ordem:
+
+1. Se a tarefa está mesmo esperando pela CPU.
+2. Se há um teto no cgroup dela.
+3. Se o programa tem mais threads do que CPUs para usar.
+4. Se uma restrição de CPUs, como a do `taskset`, concentra tarefas em poucas.
+5. Se há trabalho menos importante que poderia ter um peso menor ou usar `SCHED_IDLE`.
+
+Só depois disso faz sentido pedir uma fatia menor para a tarefa que precisa de resposta rápida ou considerar uma política de tempo real.
+
+<Sources>
+<Src p="kernel/sched/psi.c#L909-L924">A contabilidade da pressão</Src>
+<Src p="kernel/sched/core.c#L7281">O registro de cada troca</Src>
+<Src p="include/linux/sched/prio.h#L5-L28">A escala única de prioridades</Src>
+</Sources>

@@ -1,0 +1,154 @@
+---
+title: "O fim de um processo"
+part: 1
+order: 5
+description: "Quando um processo termina, quase tudo o que ele usava é liberado na hora. Sobra um registro com o código de saída, que o kernel guarda até que o processo pai o leia."
+quiz:
+  question: "Como remover um processo zumbi da lista?"
+  options:
+    - text: "Com `kill -9` no PID dele."
+      correct: false
+      why: "O zumbi já terminou e não executa mais nada. Não há o que encerrar."
+    - text: "Fazendo o pai chamar `wait`, ou encerrando o pai."
+      correct: true
+      why: "O registro some quando o pai lê o código de saída. Se o pai terminar, o zumbi passa a ser filho do processo 1, que faz essa leitura."
+    - text: "Reiniciando o computador, porque a memória do zumbi está presa."
+      correct: false
+      why: "A memória do programa já foi liberada. Do zumbi restam a `task_struct`, o PID e o código de saída."
+---
+
+## Terminar
+
+Um processo termina quando chama `exit`, quando a função `main` retorna ou quando recebe um sinal fatal. Nos três casos, cada uma das threads acaba executando a função `do_exit`. Ela desfaz, na ordem, o que foi montado na criação:
+
+```c lx="kernel/exit.c:928,0,955,0,974,0,981,982,0,998,0,1029" {3,5,10,12}
+exit_signals(tsk);  /* sets PF_EXITING */
+// ...
+tsk->exit_code = code;
+// ...
+exit_mm();
+// ...
+exit_files(tsk);
+exit_fs(tsk);
+// ...
+exit_notify(tsk, group_dead);
+// ...
+do_task_dead();
+```
+
+O `exit_signals` marca a tarefa com `PF_EXITING`, e a partir daí o kernel deixa de entregar sinais a ela. O código de saída é guardado. O `exit_mm` abandona a memória, e o `exit_files` fecha os arquivos. Cada um desses recursos tem um contador de usuários, e só o último a sair os libera de fato. Se uma thread termina e as outras continuam, a memória do processo permanece.
+
+A última linha, `do_task_dead`, grava o estado `TASK_DEAD` e chama o escalonador. Outra tarefa assume a CPU, e esta nunca mais é escolhida. A função não retorna.
+
+## Por que sobra um zumbi
+
+O pai pode querer saber como o filho terminou. Um terminal mostra se o comando falhou, e um servidor precisa saber que um processo auxiliar morreu para criar outro. A informação não pode desaparecer junto com o processo, então o kernel a mantém até que alguém a leia.
+
+Nesse intervalo o processo está no estado `EXIT_ZOMBIE`. Ele não executa, não tem memória nem arquivos, mas ainda ocupa um PID e uma `task_struct`. A decisão está em `exit_notify`:
+
+```c lx="kernel/exit.c:755,0,760,0,766,767,768,769,770,0,775,776,777" {3,7,12}
+forget_original_parent(tsk, &dead);
+// ...
+tsk->exit_state = EXIT_ZOMBIE;
+// ...
+} else if (thread_group_leader(tsk)) {
+    autoreap = thread_group_empty(tsk) &&
+           do_notify_parent(tsk, tsk->exit_signal);
+} else {
+    autoreap = true;
+// ...
+if (autoreap) {
+    tsk->exit_state = EXIT_DEAD;
+    list_add(&tsk->ptrace_entry, &dead);
+```
+
+Toda tarefa que termina passa por `EXIT_ZOMBIE`. Se ela é a líder do grupo, `do_notify_parent` envia ao pai o sinal `SIGCHLD` e responde se o pai quer ler o resultado. Um pai que declarou que ignora `SIGCHLD` não quer, e `autoreap` fica verdadeiro. As threads que não são líderes também não precisam de ninguém, porque o resultado que importa é o do processo. Quando `autoreap` é verdadeiro, a tarefa vai direto para `EXIT_DEAD` e é removida.
+
+Um programa de teste criou um filho, que terminou com o código 7, e esperou antes de ler o resultado:
+
+```text
+    PID    PPID STAT   RSS COMMAND
+  44210   44209 Z        0 t <defunct>
+```
+
+A coluna RSS mostra a memória física em uso, e ela está em zero. O programa já foi liberado.
+
+## O pai lê o resultado
+
+O pai usa uma chamada da família `wait`. Se nenhum filho terminou, ela põe o pai para dormir até que um termine. Quando encontra um zumbi, executa `wait_task_zombie`:
+
+```c lx="kernel/exit.c:1210,1211,0,1274,1275,1276,0,1290,1291" {1,6,9}
+if (cmpxchg(&p->exit_state, EXIT_ZOMBIE, state) != EXIT_ZOMBIE)
+    return 0;
+// ...
+status = (p->signal->flags & SIGNAL_GROUP_EXIT)
+    ? p->signal->group_exit_code : p->exit_code;
+wo->wo_stat = status;
+// ...
+if (state == EXIT_DEAD)
+    release_task(p);
+```
+
+A primeira linha troca `EXIT_ZOMBIE` por `EXIT_DEAD` em uma operação única. Se duas threads do pai chamarem `wait` ao mesmo tempo, só uma conseguirá fazer a troca, e a outra desiste. Depois o código de saída é lido, e `release_task` remove o que restava: a entrada em `/proc`, o PID, que poderá ser reutilizado, e por fim a `task_struct`.
+
+A função também soma o tempo de processador e as faltas de página do filho aos totais do pai. É daí que o comando `time` tira os números que mostra.
+
+<Diagram id="ls-fim">
+Do `exit` à remoção. Entre o terceiro e o quarto passo pode passar qualquer quantidade de tempo, e é nesse intervalo que o processo aparece como zumbi.
+</Diagram>
+
+## Um zumbi, muitos zumbis
+
+Um zumbi ocupa pouco mais que a `task_struct`, cerca de 11 kB, e um número. Um só não faz diferença. O problema aparece quando um programa cria filhos sem parar e nunca lê os resultados, porque os números são limitados. Ao chegar ao limite de processos, o `fork` passa a falhar para o usuário inteiro.
+
+O sintoma está no filho, mas o defeito está no pai. Para corrigir, o pai precisa chamar `wait` ou declarar que ignora `SIGCHLD`.
+
+## Órfãos
+
+Se o pai termina antes do filho, o filho continua normalmente, mas alguém terá que ler o resultado dele no futuro. O `exit_notify` chama `forget_original_parent`, que escolhe um novo pai com esta função:
+
+```c lx="kernel/exit.c:652,653,654,0,656,0,666,0,671,672,673,674,675,0,679" {1,8,14}
+thread = find_alive_thread(father);
+if (thread)
+    return thread;
+// ...
+if (father->signal->has_child_subreaper) {
+    // ...
+    for (reaper = father->real_parent;
+        // ...
+        if (!reaper->signal->is_child_subreaper)
+            continue;
+        thread = find_alive_thread(reaper);
+        if (thread)
+            return thread;
+// ...
+return child_reaper;
+```
+
+A procura tem três etapas. Primeiro, outra thread do mesmo processo, se houver uma viva. Depois, o antepassado mais próximo que tenha se declarado responsável por órfãos, com a opção `PR_SET_CHILD_SUBREAPER`. Gerenciadores de serviços usam essa opção para não perder de vista os processos que iniciaram. Por último, `child_reaper`, que é o processo 1.
+
+O processo 1 é o primeiro iniciado pelo kernel, em geral o systemd. Uma das obrigações dele é chamar `wait` por todos os órfãos. Dentro de um contêiner, o processo 1 é o primeiro programa aberto ali, e muitas vezes ele não foi escrito com essa obrigação em mente. É por isso que alguns contêineres acumulam zumbis, e que existem programas pequenos, como o `tini`, feitos só para ocupar esse lugar.
+
+## A sequência real
+
+O kernel registra cada um desses passos. Este é o resultado de abrir o `/bin/true` a partir do `bash`, dentro da máquina virtual de teste, com os tempos contados a partir do `fork`:
+
+```text
+    0 µs  bash   cria a tarefa 216
+   55 µs  bash   chama wait
+   59 µs  bash   dorme, e a tarefa 216 assume a CPU
+  207 µs  216    execve de /bin/true
+  432 µs  216    exit
+  485 µs  216    acorda o bash, que é o pai
+  489 µs  216    deixa a CPU como zumbi, e o bash assume
+  505 µs  bash   já leu o resultado e volta a chamar wait
+```
+
+Um processo inteiro nasceu, trocou de programa e morreu em meio milésimo de segundo.
+
+<Sources>
+<Src p="kernel/exit.c#L906-L1030">O encerramento de uma tarefa</Src>
+<Src p="kernel/exit.c#L748-L789">O aviso ao pai e o estado zumbi</Src>
+<Src p="kernel/exit.c#L1184-L1308">A leitura do resultado</Src>
+<Src p="kernel/exit.c#L647-L680">Quem adota os órfãos</Src>
+</Sources>

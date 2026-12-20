@@ -1,0 +1,122 @@
+---
+title: "Pesos, nice e tempo virtual"
+part: 3
+order: 12
+description: "Cada tarefa comum tem um peso, e o tempo de CPU é dividido na proporção dos pesos. Para comparar tarefas de pesos diferentes, o kernel usa um relógio próprio para cada uma, o `vruntime`."
+quiz:
+  question: "Uma tarefa com nice 0 (peso 1024) e outra com nice 5 (peso 335) dividem uma CPU. Que parte fica com a primeira?"
+  options:
+    - text: "Cerca de 75%, porque 1024 ÷ (1024 + 335) ≈ 0,75."
+      correct: true
+      why: "A parte de cada tarefa é o peso dela dividido pela soma. A medição da lição deu 75,4%."
+    - text: "Cerca de 55%, porque cada ponto de nice vale 1%."
+      correct: false
+      why: "Cada ponto muda o peso por um fator de 1,25. Cinco pontos multiplicam a diferença por cerca de 3."
+    - text: "100%, porque tem prioridade maior."
+      correct: false
+      why: "Entre tarefas comuns, a de menor peso nunca é excluída. Ela só recebe menos."
+---
+
+## Dividir na proporção
+
+Suponha duas tarefas que nunca dormem e uma CPU. Uma divisão justa dá metade do tempo a cada uma. Se uma delas é menos importante, é razoável que receba menos, mas não que pare. O Linux resolve isso com **pesos**: cada tarefa recebe uma parte do tempo igual ao peso dela dividido pela soma dos pesos de todas as que estão prontas.
+
+Com pesos 1 e 3, a primeira recebe um quarto do tempo, e a segunda, três quartos. Se entrar uma terceira tarefa com peso 4, a soma passa a 8, e as partes ficam em 1/8, 3/8 e 4/8. Ninguém precisa recalcular porcentagens. Quando uma tarefa dorme, ela sai da soma, e as outras passam a dividir o tempo todo.
+
+## Do nice ao peso
+
+O usuário não escolhe o peso diretamente. Ele escolhe um número chamado **nice**, de −20 a 19. Quanto maior, mais "gentil" é a tarefa com as outras, e menos tempo ela recebe. O padrão é 0, e só o administrador pode usar valores negativos. Uma tabela converte o nice em peso:
+
+```c lx="kernel/sched/core.c:10673,10674,10675,10676,10677,10678,10679,10680,10681,10682" {6}
+const int sched_prio_to_weight[40] = {
+ /* -20 */     88761,     71755,     56483,     46273,     36291,
+ /* -15 */     29154,     23254,     18705,     14949,     11916,
+ /* -10 */      9548,      7620,      6100,      4904,      3906,
+ /*  -5 */      3121,      2501,      1991,      1586,      1277,
+ /*   0 */      1024,       820,       655,       526,       423,
+ /*   5 */       335,       272,       215,       172,       137,
+ /*  10 */       110,        87,        70,        56,        45,
+ /*  15 */        36,        29,        23,        18,        15,
+};
+```
+
+Cada linha tem cinco valores, e o comentário à esquerda diz qual é o nice do primeiro. O nice 0 vale 1.024. Entre um nível e o seguinte, o peso muda por um fator de aproximadamente 1,25.
+
+O fator foi escolhido para que um ponto de diferença tenha sempre o mesmo efeito. Entre nice 0 e 1, os pesos são 1.024 e 820, e a divisão é de 55,5% e 44,5%. Entre nice 10 e 11, são 110 e 87, e a divisão é quase a mesma, 55,8% e 44,2%. O que importa é a diferença entre as tarefas, e não o valor absoluto de cada uma.
+
+A medição foi feita com dois processos na mesma CPU por 6 segundos, o primeiro sempre com nice 0:
+
+| nice do segundo | pesos | parte do primeiro, calculada | parte do primeiro, medida |
+| --- | --- | --- | --- |
+| 1 | 1.024 e 820 | 55,5% | 55,5% |
+| 5 | 1.024 e 335 | 75,3% | 75,4% |
+| 19 | 1.024 e 15 | 98,6% | 98,5% |
+
+## Um relógio para cada tarefa
+
+Falta transformar a proporção em uma regra de escolha. O kernel poderia guardar quanto tempo cada tarefa executou, mas com pesos diferentes os valores não são comparáveis: se uma tarefa tem direito ao triplo, ter executado o triplo é o correto, e não um excesso.
+
+A solução é contar o tempo em outra unidade. Cada tarefa tem um **tempo virtual**, o `vruntime`, que avança mais devagar para as tarefas mais pesadas:
+
+```text
+avanço do vruntime = tempo real × 1024 ÷ peso
+```
+
+Para uma tarefa com nice 0, os dois tempos são iguais. Para uma com nice 5, cada milissegundo real conta como 1024 ÷ 335 ≈ 3,06 ms virtuais. Para uma com nice −5, conta como 1024 ÷ 3121 ≈ 0,33 ms.
+
+Com essa unidade, a regra fica simples. Se todas as tarefas tiverem o mesmo `vruntime`, cada uma recebeu exatamente a sua parte. A tarefa com o menor valor é a que está mais atrasada.
+
+Vale conferir com os números da tabela. Em 4 ms reais, a tarefa com nice 0 executa 3 ms e a com nice 5 executa 1 ms. O `vruntime` da primeira avança 3 ms, e o da segunda, 3,06 ms. Os dois relógios andaram quase juntos, embora uma tenha recebido o triplo do tempo da outra.
+
+<Diagram id="ls-pesos">
+A mesma execução contada de dois modos. Em tempo real, A recebe o triplo de B. Em tempo virtual, as duas avançam juntas.
+</Diagram>
+
+## No código
+
+A cada tick e a cada troca, `update_curr` atualiza a conta da tarefa atual:
+
+```c lx="kernel/sched/fair.c:2239,2240,2241,0,2243,0,2250,2251" {1,7}
+delta_exec = update_se(rq, curr);
+if (unlikely(delta_exec <= 0))
+    return;
+// ...
+account_cfs_rq_runtime(cfs_rq, delta_exec);
+// ...
+curr->vruntime += calc_delta_fair(delta_exec, curr);
+resched = update_deadline(cfs_rq, curr);
+```
+
+A variável `delta_exec` é o tempo real desde a última atualização, em nanossegundos. O `calc_delta_fair` faz a conversão:
+
+```c lx="kernel/sched/fair.c:305,306,307,308" {2}
+if (se->h_load.weight != NICE_0_LOAD)
+    delta = __calc_delta(delta, NICE_0_LOAD, &se->h_load);
+
+return delta;
+```
+
+Quando o peso é o de nice 0, não há conta a fazer, e a função devolve o valor recebido. Nos outros casos, `__calc_delta` multiplica por 1.024 e divide pelo peso. A divisão é trocada por uma multiplicação pelo inverso do peso, calculado antes, porque dividir é uma das operações mais lentas do processador e esta conta é feita milhares de vezes por segundo.
+
+## Valores absolutos não importam
+
+O `vruntime` de uma tarefa aparece em `/proc/PID/sched`. Este é o de dois processos que dividiam uma CPU:
+
+```text
+                        processo 1        processo 2
+se.vruntime          603241.526349     603245.609170
+se.sum_exec_runtime     762.075129        765.197958
+nr_switches                    301               299
+```
+
+O primeiro número está em milissegundos virtuais e passa de 600 segundos, embora os processos tivessem menos de um segundo de execução real. Uma tarefa nova não começa do zero. Se começasse, seria a mais atrasada da fila por muito tempo e ficaria com a CPU só para ela. Ela recebe um valor próximo da média da fila, e o que interessa é a diferença entre as tarefas, aqui de 4 ms.
+
+<Note>
+O nice não faz um programa executar mais rápido. Em uma CPU sem disputa, uma tarefa com nice 19 recebe 100% do tempo, do mesmo modo que uma com nice −20.
+</Note>
+
+<Sources>
+<Src p="kernel/sched/core.c#L10660-L10682">A tabela de pesos e a explicação do fator</Src>
+<Src p="kernel/sched/fair.c#L2223-L2272">A atualização da conta</Src>
+<Src p="kernel/sched/fair.c#L303-L309">A conversão para tempo virtual</Src>
+</Sources>

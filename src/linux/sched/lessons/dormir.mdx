@@ -1,0 +1,154 @@
+---
+title: "Dormir e acordar"
+part: 3
+order: 14
+description: "Uma tarefa que vai dormir precisa anunciar isso antes de verificar a condição que espera. Na ordem contrária, um aviso que chegasse no meio se perderia, e ela dormiria para sempre."
+quiz:
+  question: "Por que a tarefa grava `TASK_INTERRUPTIBLE` antes de testar a condição, e não depois?"
+  options:
+    - text: "Para que um aviso que chegue entre o teste e o `schedule` desfaça a decisão de dormir."
+      correct: true
+      why: "Quem avisa volta o estado para `TASK_RUNNING`. Com o estado gravado antes do teste, essa mudança não é apagada, e o `schedule` mantém a tarefa na fila."
+    - text: "Porque o teste da condição exige que a tarefa esteja dormindo."
+      correct: false
+      why: "A tarefa continua executando durante o teste. Gravar o estado não a faz parar."
+    - text: "Para que as ferramentas mostrem o estado certo."
+      correct: false
+      why: "O motivo é a corrida entre quem dorme e quem acorda. A exibição é uma consequência."
+---
+
+## O aviso perdido
+
+Um programa lê de um pipe vazio. O kernel precisa pôr a tarefa para dormir e acordá-la quando outro programa escrever. Uma primeira versão poderia ser:
+
+```c
+if (pipe_vazio())          // 1
+    dormir();              // 2
+```
+
+Entre as linhas 1 e 2 existe um intervalo. Se outra CPU escrever no pipe e enviar o aviso bem nesse ponto, a tarefa ainda não está dormindo, e não há o que acordar. Logo depois ela dorme, com o pipe cheio, e nenhum outro aviso virá. O erro é conhecido como **despertar perdido** (*lost wakeup*).
+
+A correção é inverter a ordem. A tarefa se anuncia como adormecida, e só depois verifica se deve dormir:
+
+```c
+for (;;) {
+    set_current_state(TASK_INTERRUPTIBLE);   // 1
+    if (!pipe_vazio())                       // 2
+        break;
+    schedule();                              // 3
+}
+set_current_state(TASK_RUNNING);
+```
+
+Gravar o estado não interrompe nada. A tarefa continua executando até chamar `schedule`. Agora há três momentos em que o aviso pode chegar:
+
+- **Antes da linha 2.** O teste vê que há dados, e o laço termina.
+- **Entre as linhas 2 e 3.** Quem avisa muda o estado de volta para `TASK_RUNNING`. Quando `schedule` é chamado, o estado já é o de uma tarefa pronta, e ela permanece na fila. Na volta do laço, o teste vê os dados.
+- **Depois da linha 3.** A tarefa está dormindo e é acordada do jeito normal.
+
+## O modelo usado pelo kernel
+
+Esse laço está pronto em uma macro chamada `___wait_event`, e quase todas as esperas do kernel passam por ela:
+
+```c lx="include/linux/wait.h:309,310,311,312,313,0,315,316,317,318,0,320" {2,4,12}
+for (;;) {                              \
+    long __int = prepare_to_wait_event(&wq_head, &__wq_entry, state);\
+                                    \
+    if (condition)                          \
+        break;                          \
+    // ...
+    if (___wait_is_interruptible(state) && __int) {         \
+        __ret = __int;                      \
+        goto __out;                     \
+    }                               \
+    // ...
+    cmd;                                \
+```
+
+O `prepare_to_wait_event` grava o estado e põe a tarefa em uma **fila de espera**, uma lista com quem espera por aquele acontecimento. Cada pipe, cada conexão e cada arquivo que pode fazer alguém esperar tem a sua. O parâmetro `cmd`, no caso comum, é a chamada a `schedule`.
+
+O laço existe porque acordar não garante nada. Se duas tarefas esperam dados no mesmo pipe e chega um byte, a primeira a executar o lê. A segunda acorda, vê que o pipe está vazio de novo e volta a dormir.
+
+Quando muitas tarefas esperam a mesma coisa, acordar todas para que só uma consiga é um desperdício. A espera pode ser marcada como **exclusiva**, e quem avisa para na primeira delas:
+
+```c lx="kernel/sched/wait.c:105,106,0,109,110,111,112,113,114" {4,7}
+list_for_each_entry_safe_from(curr, next, &wq_head->head, entry) {
+    unsigned flags = curr->flags;
+    // ...
+    ret = curr->func(curr, mode, wake_flags, key);
+    if (ret < 0)
+        break;
+    if (ret && (flags & WQ_FLAG_EXCLUSIVE) && !--nr_exclusive)
+        break;
+}
+```
+
+Um servidor com cem threads à espera de conexões usa essa opção. Cada conexão acorda uma thread.
+
+## Acordar
+
+O aviso chega a `try_to_wake_up`, uma das funções mais delicadas do kernel, porque quem acorda e quem dorme podem estar em CPUs diferentes ao mesmo tempo:
+
+```c lx="kernel/sched/core.c:4318,4319,0,4346,4347,0,4380,0,4416,0,4425,0,4438" {1,4,7,9,13}
+if (!ttwu_state_match(p, state, &success))
+    break;
+// ...
+if (READ_ONCE(p->on_rq) && ttwu_runnable(p, wake_flags))
+    break;
+// ...
+WRITE_ONCE(p->__state, TASK_WAKING);
+// ...
+cpu = select_task_rq(p, p->wake_cpu, &wake_flags);
+    // ...
+    set_task_cpu(p, cpu);
+// ...
+ttwu_queue(p, cpu, wake_flags);
+```
+
+1. Se o estado da tarefa não está entre os que o aviso aceita, não há nada a fazer.
+2. Se a tarefa ainda está na fila, ela não chegou a dormir. Basta devolver o estado para `TASK_RUNNING`.
+3. O estado passa a `TASK_WAKING`, que impede que outro aviso tente a mesma coisa.
+4. `select_task_rq` escolhe uma CPU, que pode ser diferente da anterior. Há uma lição só sobre essa escolha.
+5. `ttwu_queue` a coloca na fila dessa CPU.
+
+Depois disso, o kernel decide se ela deve interromper a tarefa que está executando naquela CPU. Para as comuns, a resposta vem das regras do EEVDF: se, com a recém-chegada na fila, ela seria a escolhida, a atual recebe o aviso para ceder.
+
+<Diagram id="ls-acordar">
+Um leitor e um escritor em CPUs diferentes. O aviso pode chegar em qualquer ponto a partir do momento em que o leitor grava o estado.
+</Diagram>
+
+## O lugar de quem volta
+
+Uma tarefa que dormiu por uma hora volta com um `vruntime` muito menor que o das outras. Se o valor fosse mantido, ela ocuparia a CPU até alcançá-las. Se fosse trocado pela média, uma tarefa poderia executar demais, dormir um instante e voltar com a dívida perdoada.
+
+O EEVDF guarda o lag no momento em que a tarefa dorme e o devolve quando ela acorda:
+
+```c lx="kernel/sched/fair.c:6505,0,6527" {1,3}
+se->vruntime = vruntime - lag;
+// ...
+se->deadline = se->vruntime + vslice;
+```
+
+Se ela tinha 1 ms a receber, volta 1 ms atrás da média atual. Se devia 1 ms, volta 1 ms adiante. O tempo que passou dormindo não conta, nem a favor nem contra.
+
+Resta um caso. Uma tarefa que deve tempo poderia dormir e esperar que a dívida perdesse a importância. Para evitar isso, quem dorme com lag negativo não sai da fila na hora. Ela fica marcada com `sched_delayed`, conta como presente, e o lag dela vai subindo enquanto as outras executam. Quando a vez dela chega, a dívida foi paga, e só então ela é retirada. Se for acordada antes disso, já está na fila, e o despertar custa pouco.
+
+## Medir o tempo até executar
+
+O intervalo entre o aviso e o começo da execução se chama **latência de despertar**. No teste da lição anterior, ele ficou perto de 5 µs na maioria das vezes, descontados os 50 µs do temporizador, e chegou a vários milissegundos com quatro concorrentes na mesma CPU.
+
+Cada tarefa tem a soma desse tempo em `/proc/PID/schedstat`, no segundo número:
+
+```text
+$ cat /proc/46124/schedstat
+764062146 766638361 302
+```
+
+São 764 ms executando, 767 ms pronta e esperando na fila, e 302 turnos. O programa passou metade do tempo à espera da CPU, o que é esperado, porque ele a dividia com outro. Em um servidor que parece lento, o segundo número crescendo rápido é o sinal mais direto de que faltam CPUs.
+
+<Sources>
+<Src p="include/linux/wait.h#L291-L331">O modelo da espera</Src>
+<Src p="kernel/sched/wait.c#L93-L117">O aviso e as esperas exclusivas</Src>
+<Src p="kernel/sched/core.c#L4274-L4445">O despertar</Src>
+<Src p="kernel/sched/fair.c#L6382-L6528">O lugar de quem volta</Src>
+</Sources>
