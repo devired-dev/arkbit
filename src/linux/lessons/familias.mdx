@@ -46,11 +46,17 @@ else
 A escolha da variante. Pedidos sem opções especiais são divididos entre 16.
 </Diagram>
 
+O código testa primeiro o caso mais comum, o de nenhuma opção especial, e escolhe uma das 16 variantes por sorteio. Se há opções, a primeira que coincidir decide: memória para dispositivos antigos, depois memória recuperável e, por último, memória cobrada de um grupo. Um pedido com as duas últimas opções vai para a variante recuperável, porque ela é testada antes.
+
+Os nomes listados somam 19: `kmalloc-64` e as 15 `part` formam as 16 variantes do caso comum, e as outras três são `cg`, `rcl` e `dma`.
+
 ## Separar por duração
 
 Um slab só é liberado quando todos os objetos dele são. Se um objeto que dura meses fica no mesmo slab que outros descartáveis, ele prende a página. A variante `rcl`, de *reclaimable*, recebe os objetos que podem ser liberados quando a memória faltar, pedidos com a opção `__GFP_RECLAIMABLE`. Um exemplo são os nomes de arquivos longos demais para caber na estrutura comum.
 
 Essa separação vai além do SLUB. As páginas desses caches são pedidas ao buddy como do tipo *Reclaimable*, e ficam em trechos de 2 MB separados das páginas fixas, como visto na lição sobre fragmentação.
+
+Um exemplo numérico mostra o ganho. Se um slab de 64 objetos contém 63 recuperáveis e um que ficará para sempre, descartar os 63 não libera página nenhuma. Com os dois tipos em caches separados, o slab dos recuperáveis esvazia por completo.
 
 ## Separar por dono
 
@@ -69,6 +75,10 @@ O roteiro de um ataque por use-after-free. As variantes do `kmalloc` atrapalham 
 O invasor provoca a devolução do objeto e, em seguida, faz o kernel criar muitos objetos do mesmo tamanho com conteúdo escolhido por ele. Como o SLUB entrega primeiro o que foi devolvido por último, é provável que um desses objetos receba o endereço do objeto devolvido. O código com a falha passa a ler dados do invasor como se fossem do objeto original, e um desses dados pode ser o endereço de uma função a executar.
 
 O ataque depende de os dois objetos estarem no mesmo cache. Com as variantes, cada ponto do código que chama `kmalloc` recebe uma identificação, que é misturada a um número sorteado quando a máquina liga. O resultado escolhe uma entre 16 variantes. O invasor não sabe quais pontos do código usam a mesma variante, e a combinação muda a cada reinicialização.
+
+Em números, se o objeto vulnerável e o usado para ocupar o lugar são pedidos em pontos diferentes do código, a chance de os dois usarem a mesma variante é de 1 em 16, cerca de 6%. Nos outros 94% dos casos, o objeto do invasor vai para outro slab, e o ataque não funciona. Uma tentativa fracassada pode travar o sistema ou deixar registros, o que torna arriscado insistir.
+
+A medida dificulta o ataque, mas não corrige o erro. Se os dois objetos são criados no mesmo ponto do código, por exemplo, estão sempre na mesma variante.
 
 Outra medida com o mesmo objetivo são os **buckets** dedicados. Trechos do kernel que copiam dados de tamanho escolhido pelo usuário são os favoritos para ocupar o espaço, e recebem um conjunto de caches só para eles.
 
@@ -97,6 +107,8 @@ list_for_each_entry_reverse(s, &slab_caches, list) {
 ```
 
 A função procura um cache existente em que o objeto caiba com menos de 8 bytes de sobra. Caches com função de inicialização, ou com regras sobre o que pode ser copiado para programas, ficam de fora.
+
+No código, cada `continue` descarta um candidato. O cache é recusado se não pode ser unido, se os objetos dele são pequenos demais, se as opções diferem, se o alinhamento não serve ou se a sobra seria de 8 bytes ou mais. Um cache novo de 188 bytes, por exemplo, poderia usar um existente de 192. Um de 180 não poderia: o tamanho seria arredondado para 184, e sobrariam 8.
 
 A economia tem um preço. A união coloca objetos sem relação no mesmo cache, e com isso ajuda o ataque descrito acima. Por essa razão, o Fedora e outras distribuições a desligam. A opção `slab_nomerge`, na linha de comando do kernel, desliga a união em qualquer sistema. Para saber se ela está ativa, basta olhar `/sys/kernel/slab`: com a união, muitos nomes são atalhos para o mesmo diretório.
 

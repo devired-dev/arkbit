@@ -29,6 +29,12 @@ As duas metades do espaço de endereços. A de baixo pertence ao processo e a de
 
 A metade de baixo muda a cada processo. A de cima é a mesma em todos, e contém o kernel. Ela fica marcada nas tabelas como proibida para programas, e só pode ser acessada quando o processador está executando o próprio kernel.
 
+Um exemplo torna a regra concreta. No endereço `00007f66b514b07b`, o bit 47 está desligado, e os 16 bits acima dele são zeros. No endereço `ffff89c081b8eb80`, o bit 47 está ligado, e os 16 bits acima são todos 1, o que em hexadecimal aparece como `ffff`. Já `0000800000000000` teria o bit 47 ligado e zeros acima dele. O processador recusa esse endereço, qualquer que seja o conteúdo das tabelas.
+
+A exigência foi criada por causa dos processadores futuros. Se o processador simplesmente ignorasse os 16 bits de cima, os programas passariam a guardar informações próprias neles. Quando surgisse um processador que traduzisse mais bits, esses programas deixariam de funcionar. Com a regra, um endereço que não segue o padrão causa um erro imediato, e ninguém pode depender desses bits. Foi isso que permitiu a passagem de 48 para 57 bits sem quebrar os programas existentes.
+
+Uma consequência prática é que basta olhar o começo de um endereço para saber a que metade ele pertence. Os que começam com `00007f` são de programas. Os que começam com `ffff` são do kernel.
+
 ## A metade do processo
 
 O arquivo `/proc/<pid>/maps` mostra as regiões de um processo. Esta é a saída, resumida, de um programa de teste:
@@ -58,6 +64,8 @@ gap = clamp(gap, SIZE_128M, (task_size / 6) * 5);
 
 return PAGE_ALIGN(task_size - gap - rnd);
 ```
+
+A conta parte do fim do espaço do processo, o `task_size`, e desce. Primeiro desconta o tamanho máximo que a pilha pode ter, 8 MB na configuração usual, somado a uma margem para o sorteio da posição da pilha. A função `clamp` mantém esse desconto entre 128 MB e cinco sextos do espaço. Depois desconta o número sorteado, e o `PAGE_ALIGN` faz o resultado cair no começo de uma página.
 
 O `gap` é o espaço reservado para a pilha crescer, de no mínimo 128 MB. O `rnd` é um número sorteado a cada execução, e é por causa dele que os endereços mudam toda vez que um programa é aberto. A técnica se chama **ASLR** e serve para dificultar ataques: quem explora uma falha de memória normalmente precisa saber onde está o código ou o dado que pretende usar.
 
@@ -94,6 +102,8 @@ static __always_inline unsigned long __phys_addr_nodebug(unsigned long x)
 
 Há dois casos porque o código do kernel fica em outra região. Se o endereço está acima de `__START_KERNEL_map`, ele pertence ao código, e a correção é `phys_base`. Se está abaixo, pertence ao mapa direto, e a conta equivale a subtrair `PAGE_OFFSET`, que é o começo do mapa. O truque com `x > y` evita uma comparação a mais: quando a primeira subtração passa do zero, o resultado dá a volta e fica maior que o original.
 
+Com números, usando o ponteiro do exemplo abaixo, a conta fica assim. O valor `ffff89c081b8eb80` é menor que `ffffffff80000000`, o começo do código do kernel. A subtração `x - __START_KERNEL_map` daria um número negativo. Como a variável não tem sinal, o resultado vira um número enorme, maior que `x`, e a condição `x > y` é falsa. O código então soma `__START_KERNEL_map - PAGE_OFFSET`. O `__START_KERNEL_map` subtraído na primeira linha é somado de volta na segunda, e sobra `x - PAGE_OFFSET`. É a distância entre o ponteiro e o começo do mapa direto.
+
 Um exemplo com números reais, de um objeto criado com `kmalloc(64)`:
 
 ```text
@@ -105,6 +115,10 @@ posição dentro dela                 b80
 ```
 
 O número da página física é chamado de **PFN**, de *page frame number*. Ele é o endereço físico dividido por 4.096, o que em hexadecimal significa tirar os três últimos dígitos.
+
+O mapa direto tem uma consequência que costuma confundir: uma mesma página física pode ter dois endereços virtuais ao mesmo tempo. Quando o kernel entrega uma página a um programa, ela passa a ter um endereço na metade do processo, mas continua no mapa direto. O programa escreve por um endereço, e o kernel pode ler os mesmos bytes pelo outro. Não há duas cópias, e sim duas traduções que levam ao mesmo lugar.
+
+Estar no mapa direto também não significa estar em uso. Ele cobre toda a RAM, inclusive as páginas livres. Um ponteiro para uma página já devolvida continua tendo tradução, e usá-lo não causa uma falta. É por isso que erros desse tipo no kernel são tão difíceis de perceber, assunto que volta na lição sobre depuração.
 
 ## Por que o kernel está em todos os processos
 

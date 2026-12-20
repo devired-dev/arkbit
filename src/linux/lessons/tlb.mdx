@@ -27,11 +27,17 @@ Um acesso à memória. Só quando a tradução não está na TLB é que as tabel
 
 A maioria dos acessos de um programa encontra a tradução na TLB, porque os programas costumam voltar às mesmas páginas. O tamanho dela, porém, é limitado. O processador usado nas medições desta trilha informa 2.560 entradas em `/proc/cpuinfo`. Com páginas de 4 kB, isso cobre 10 MB. Um programa que usa centenas de megabytes em ordem imprevisível vai precisar das tabelas com frequência, e uma parte do tempo dele será gasta nisso. As páginas de 2 MB, que fecham a parte 2, existem em grande medida por essa razão.
 
+A conta do alcance explica muitos problemas de desempenho. Suponha um programa que consulta uma tabela de 1 GB em posições aleatórias. Ela ocupa 262.144 páginas, e a TLB guarda 2.560 traduções, menos de 1% do total. Quase toda consulta precisa percorrer as tabelas antes de chegar ao dado. Se a mesma tabela usar páginas de 2 MB, serão 512 páginas, e todas as traduções cabem na TLB ao mesmo tempo.
+
+O percurso das tabelas nem sempre custa quatro leituras da RAM. As próprias tabelas são memória comum e podem estar no cache do processador. Além disso, os processadores guardam em separado as entradas dos níveis de cima, que mudam pouco. No caso mais favorável, só a última entrada precisa ser lida. No pior, com endereços muito espalhados, todas precisam.
+
 ## Um cache que o processador não atualiza
 
 A TLB guarda cópias, e cópias podem ficar antigas. Se o kernel altera uma entrada das tabelas na RAM, a tradução guardada na TLB continua com o valor anterior. O processador não percebe a mudança. É o kernel que precisa mandar apagar a tradução, uma operação chamada de **flush**.
 
 Esquecer isso seria grave. Imagine que uma página é retirada de um processo e entregue a outro. Se a tradução antiga sobrevivesse na TLB, o primeiro processo continuaria lendo e alterando uma página que já não é dele.
+
+Por isso a ordem das operações é sempre a mesma. O kernel primeiro apaga a entrada na tabela, depois faz o flush e só então libera a página. Se a página fosse liberada antes do flush, haveria um intervalo em que ela já teria um novo dono e ainda poderia ser alterada pelo antigo.
 
 Nem toda mudança exige flush. A TLB não guarda traduções ausentes, portanto associar uma página a um endereço que estava vazio é seguro. O mesmo não vale para retirar uma página ou remover uma permissão.
 
@@ -58,11 +64,15 @@ if (remote_flush) {
     flush_tlb_multi(mm_cpumask(mm), &info);
 ```
 
+A primeira linha aumenta um contador de mudanças, o `tlb_gen`, usado mais adiante. O `cpumask_any_but` procura, na lista de CPUs que podem ter traduções do processo, alguma que não seja a atual. Se existe, a variável `remote_flush` fica ligada, e a chamada do fim envia as interrupções.
+
 O código trata três casos. Processadores recentes da AMD têm uma instrução que apaga a tradução em todas as CPUs, e o primeiro ramo do código usa essa instrução quando o processo recebeu um identificador que vale em todas as CPUs. O segundo ramo atende os processos que estão em mais de uma CPU, com as interrupções enviadas por `flush_tlb_multi`. O terceiro é o mais simples: nenhuma outra CPU tem traduções do processo, e basta apagar as da CPU atual.
 
 A máscara devolvida por `mm_cpumask` guarda quais CPUs podem ter traduções do processo, o que evita incomodar as demais. Ainda assim, em um servidor com muitas CPUs, um programa com muitas threads que chama `munmap` a todo momento gasta tempo considerável esperando confirmações. Bibliotecas de alocação costumam demorar a devolver memória ao kernel também por esse motivo.
 
 Quando a faixa alterada é grande, apagar entrada por entrada deixa de compensar. Acima de 33 páginas, o kernel descarta de uma vez todas as traduções do processo. O processador vai refazê-las conforme precisar.
+
+O custo do shootdown cresce com o número de CPUs de duas formas: há mais interrupções a enviar, e a CPU que pediu precisa esperar a resposta da mais lenta. Enquanto isso, todas elas param o que estavam fazendo. Um programa com 64 threads que desfaz uma região mil vezes por segundo provoca até 63 mil interrupções por segundo. A solução habitual é devolver memória ao kernel em blocos maiores e com menos frequência.
 
 ## Trocar de processo
 
@@ -90,6 +100,8 @@ ns.need_flush = true;
 ```
 
 O laço procura uma etiqueta que já pertença ao processo. Se encontrar, ainda é preciso saber se as traduções guardadas continuam válidas, porque alguma mudança pode ter ocorrido enquanto o processo estava em outra CPU. Cada processo tem um contador, o `tlb_gen`, que aumenta a cada mudança nas tabelas. Se a CPU parou em um valor menor que o atual, ela perdeu alguma atualização e precisa apagar o que guardou. Se nenhuma das seis etiquetas pertence ao processo, o kernel escolhe uma delas, em rodízio, e apaga as traduções do processo que a usava antes.
+
+Um exemplo mostra a utilidade do contador. O processo A executa na CPU 0 e fica com a etiqueta 2, com o `tlb_gen` em 10. Ele passa para a CPU 1, onde um `munmap` aumenta o contador para 11. Quando A volta à CPU 0, o laço encontra a etiqueta 2 ainda reservada para ele, mas compara 10 com 11 e descobre que a CPU 0 perdeu uma mudança. A etiqueta é mantida, e o conteúdo é apagado. Se nenhuma mudança tivesse ocorrido, A retomaria com todas as traduções antigas ainda válidas.
 
 ## Threads do kernel
 

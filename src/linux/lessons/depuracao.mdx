@@ -61,6 +61,8 @@ FIX kmalloc-64: Restoring kmalloc Redzone 0xffff891301d6e874=0xcc
 
 O erro ficou dentro dos 64 bytes do pedaço, e em uso normal não causaria nenhum dano. Foi detectado porque o SLUB guarda o tamanho pedido e marca a sobra. Os bytes `6b` são o preenchimento de um objeto nunca escrito, e o `a5` marca o fim da parte pedida, na posição 49. A partir daí tudo deveria ser `cc`, e na posição 52 há um `41`. A linha `Allocated in` diz quem pediu o objeto.
 
+O relatório pode ser lido passo a passo. O byte alterado está em `...e874`, e o objeto começa em `...e840`. A diferença, em hexadecimal, é 34, ou 52 em decimal, que é a posição da escrita. Na linha que começa em `...e870`, o primeiro byte é o da posição 48, com `6b`. O seguinte, `a5`, é o da posição 49, a última das 50 pedidas. Os dois `cc` são as posições 50 e 51, e o `41`, que é o código da letra A, é a 52.
+
 A verificação só acontece na devolução. O relatório mostra qual byte foi alterado e quem era o dono do objeto, mas não mostra qual código fez a escrita nem quando.
 
 ## Usar depois de devolver
@@ -79,6 +81,8 @@ Object  ffff891301e4d640: 6b 6b 6b 6b 6b 6b 6b 6b 6b 6b 41 6b 6b 6b 6b 6b
 
 Agora há duas origens, a do pedido e a da devolução. O erro só foi notado 19 milissegundos depois, quando o objeto ia ser entregue a outro. Quem aparece na pilha de chamadas é o programa `bash`, que não tinha nada a ver com o caso: ele apenas pediu um objeto ao mesmo cache e recebeu o que estava corrompido. É um bom exemplo de por que as linhas `Allocated in` e `Freed in` importam mais que a pilha.
 
+A palavra `age` é o tempo, em unidades do relógio interno do kernel, entre a operação e o relatório. No kernel usado no teste, cada unidade vale um milissegundo. O `cpu` e o `pid` dizem onde e em qual processo cada operação ocorreu.
+
 ## Devolver duas vezes
 
 O terceiro teste chamou `kfree` duas vezes com o mesmo ponteiro:
@@ -92,6 +96,8 @@ FIX kmalloc-part-14-64: Object at 0xffff891302fde040 not freed
 ```
 
 Sem a depuração, o mesmo ponteiro entraria duas vezes no sheaf, e dois pedidos futuros receberiam o mesmo objeto. Cada dono escreveria por cima dos dados do outro. Note também os nomes dos caches: os três testes pediram 64 bytes no mesmo módulo e caíram em três variantes do `kmalloc`, porque eram três pontos distintos do código.
+
+A consequência pode ser seguida com a lista do SLUB. O sheaf tem o ponteiro X duas vezes. O primeiro pedido recebe X e guarda nele, por exemplo, o tamanho de uma mensagem. O segundo pedido recebe o mesmo X e grava o endereço de uma tabela. Quando o primeiro dono lê o tamanho, encontra um número enorme, e copia muito mais do que deveria. O defeito que aparece é a cópia excessiva, e nada nele indica que a causa foi uma devolução repetida.
 
 ## KASAN
 
@@ -108,6 +114,16 @@ if (allocation_gate > 1)
 ```
 
 O contador impede mais de um desvio por intervalo, e nos demais pedidos o custo é quase nulo. Em uma máquina só, a chance de flagrar um erro é pequena. Em milhares de servidores ligados por meses, os erros raros acabam aparecendo. As distribuições o habilitam por padrão, com espaço para 255 objetos.
+
+## Qual usar
+
+As três ferramentas se completam. O KASAN mostra a linha exata do erro e é a primeira escolha quando o problema pode ser reproduzido em uma máquina de testes. O `slab_debug` não exige recompilar o kernel, e serve para investigar uma máquina em que um cache específico aparece corrompido. O KFENCE fica ligado o tempo todo, e encontra erros que só ocorrem em uso real.
+
+| | quando detecta | o que mostra | custo |
+|---|---|---|---|
+| KASAN | no acesso | a linha do erro | muito alto |
+| `slab_debug` | na devolução ou na entrega seguinte | o byte alterado e os donos | alto |
+| KFENCE | no acesso, em poucos objetos | a linha do erro | quase nulo |
 
 <Sources>
 <Src p="mm/slub.c#L1286-L1318">O preenchimento de um objeto</Src>

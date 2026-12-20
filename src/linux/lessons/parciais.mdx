@@ -35,6 +35,10 @@ Doze slabs do cache nos quatro momentos. Cada linha é um slab, e cada quadrado 
 
 Depois do segundo passo, restavam 500 objetos em uso, que caberiam em 13 páginas. O cache continuou com 257. Como os sobreviventes estavam espalhados, quase todo slab tinha ao menos um, e nenhum pôde ser devolvido. A memória ocupada ficou 20 vezes maior que a necessária.
 
+Dá para prever esse resultado. Cada slab tem 39 objetos, e foi mantido um a cada 20. Em média, restam dois por slab, que bastam para prendê-lo. Para liberar um slab, é preciso que os 39 objetos saiam. Se cada objeto tivesse 95% de chance de sair, de forma independente, a chance de os 39 saírem juntos seria de 0,95 elevado a 39, cerca de 14%. No teste, os sobreviventes estavam distribuídos por igual, e nem isso ocorreu.
+
+A quantidade de objetos por slab pesa muito nessa conta. Com 2 objetos por slab, a mesma chance seria de 90%. É uma das razões para não usar slabs enormes.
+
 Esse é o ponto fraco de qualquer alocador que não move objetos. Na prática, ele aparece depois de um pico de uso: o número de objetos cai, mas a memória do cache não acompanha.
 
 ## Os objetos que faltam na conta
@@ -77,11 +81,15 @@ list_for_each_entry_safe(slab, slab2, &n->partial, slab_list) {
 
 O código soma os objetos livres de cada slab até juntar o suficiente para encher um sheaf e retira todos de uma vez da lista, com uma única aquisição da trava. A leitura dos contadores é feita sem proteção. Se outra CPU devolver objetos durante a contagem, a soma ficará menor que a quantidade real de objetos livres, e o código está preparado para receber um pouco mais.
 
-A posição em que um slab entra na lista faz diferença. Um slab que estava cheio e acaba de receber um objeto de volta vai para o fim da lista. Ele tem só um objeto livre, e retirá-lo da lista logo em seguida renderia pouco. Ficar no fim também lhes dá tempo: se os outros objetos forem devolvidos enquanto isso, o slab poderá esvaziar e voltar ao buddy.
+As variáveis `min_objects` e `max_objects` dizem quanto é suficiente e quanto é demais. O primeiro `if` encerra a busca quando já há o mínimo e o próximo slab ultrapassaria o máximo. Se o sheaf comporta 60 e os três primeiros slabs têm 25, 20 e 30 objetos livres, a soma depois do segundo é 45. Se esse valor já atender ao mínimo, o terceiro fica para a próxima vez, porque levaria a soma a 75.
+
+A posição em que um slab entra na lista faz diferença. Um slab que estava cheio e acaba de receber um objeto de volta vai para o fim da lista. Ele tem só um objeto livre, e retirá-lo da lista logo em seguida renderia pouco. Ficar no fim também dá tempo a esse slab: se os outros objetos dele forem devolvidos enquanto isso, o slab poderá esvaziar e voltar ao buddy.
 
 ## Reordenar
 
 O `kmem_cache_shrink` faz mais do que esvaziar os estoques. Ele devolve os slabs vazios e reorganiza a lista de parciais, com os mais cheios no começo. Os próximos pedidos serão atendidos por eles, e os quase vazios terão mais chance de esvaziar por completo. Qualquer cache pode ser reorganizado manualmente, com um `echo 1` no arquivo `shrink` do diretório dele em `/sys/kernel/slab`.
+
+O efeito da ordem aparece em um caso pequeno. Há dois slabs de 10 objetos, um com 9 em uso e outro com 1. Se os próximos pedidos forem atendidos pelo quase vazio, ambos continuarão ocupados por muito tempo. Se forem atendidos pelo quase cheio, o outro só depende da devolução de um objeto para voltar ao buddy.
 
 ## Ver o desperdício
 

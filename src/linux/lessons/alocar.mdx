@@ -48,6 +48,8 @@ struct slub_percpu_sheaves {
 
 O `main` é o que está em uso. O `spare` é um reserva, sempre vazio ou cheio. O `rcu_free` tem uma função especial, tratada na lição sobre RCU.
 
+Na estrutura do sheaf, `size` é a quantidade de ponteiros guardados no momento, e `objects` é o vetor. O sheaf não contém os objetos. Eles continuam nos slabs, e o vetor guarda só os endereços. Passar 60 objetos de uma CPU para outra, portanto, significa passar um único ponteiro, o do sheaf.
+
 <Note>
 Descrições mais antigas do SLUB falam em um slab por CPU e em uma lista de slabs parciais por CPU. Esse era o desenho até pouco tempo atrás: cada CPU era dona de um slab inteiro e tirava objetos da lista dele. Os sheaves entraram na versão 6.18, de 2025, e no código da 7.3 o mecanismo anterior não existe mais. Os arquivos `cpu_slabs` e `cpu_partial` ainda aparecem em `/sys/kernel/slab`, mas sempre mostram zero.
 </Note>
@@ -71,6 +73,10 @@ pcs->main->size--;
 // ...
 local_unlock(&s->cpu_sheaves->lock);
 ```
+
+Se o vetor tem 3 ponteiros, A, B e C, o `size` vale 3, e o último ponteiro está na posição 2. O pedido recebe C, e `size` passa a 2. O valor C continua escrito no vetor, mas a posição é considerada vazia. Se em seguida alguém devolver D, ele será gravado por cima de C, e o `size` voltará a 3.
+
+Não há busca, divisão nem junção. São poucas leituras e duas escritas, quase sempre em memória que já está no cache do processador.
 
 O ponteiro é lido do fim do vetor, e o tamanho diminui em um. Como a devolução também usa o fim, o próximo objeto entregue é o devolvido mais recentemente, que tem maior chance de ainda estar no cache do processador.
 
@@ -156,6 +162,8 @@ Levar a lista inteira é feito com uma única troca atômica. A CPU grava nulo n
 
 Note o que isso significa para os contadores. Do ponto de vista do slab, um objeto que está em um sheaf já foi entregue. O campo `inuse` soma dois grupos diferentes: os objetos que algum código do kernel está usando e os que estão parados no estoque de uma CPU.
 
+Com três livres de cinco, por exemplo, o `inuse` valia 2. Depois da troca, a lista do slab fica vazia, e o `inuse` passa a 5. Os três objetos foram para o sheaf, e nenhuma outra CPU pode mais pegá-los. Se, nesse intervalo, outra CPU tivesse devolvido um objeto ao slab, os valores lidos não coincidiriam mais com os atuais. A função `slab_update_freelist` perceberia, nada seria gravado, e o laço repetiria a leitura.
+
 ## O tamanho de um sheaf
 
 O tamanho depende do objeto. Guardar 60 objetos de 64 bytes custa menos de 4 kB, mas guardar 60 de 8 kB custaria quase meio megabyte por CPU:
@@ -172,6 +180,10 @@ else
 ```
 
 O valor é ajustado para que a estrutura ocupe exatamente um tamanho do `kmalloc`, já que os próprios sheaves são alocados com ele. Na prática, os caches de até 192 bytes têm 60 ponteiros, os de 256 e 512 têm 28, os de 1 e 2 kB têm 12, e os maiores têm 4.
+
+Esses números saem de uma conta. A parte fixa da estrutura ocupa 32 bytes, e cada ponteiro, 8. Com 60 ponteiros, são 512 bytes exatos, um dos tamanhos do `kmalloc`. Com 26, seriam 240 bytes, e o `kmalloc` entregaria 256. Os 16 que sobrariam comportam mais dois ponteiros, e por isso o 26 do código se torna 28.
+
+Também é possível estimar o efeito dos níveis. Em uma sequência de 600 pedidos sem nenhuma devolução, a CPU faz 600 retiradas do próprio vetor e só 10 reabastecimentos. Mesmo que cada reabastecimento custe cem vezes mais que um pedido comum, a média cresce menos de três vezes. Em uso normal, com devoluções no meio, o vetor raramente chega a esvaziar.
 
 ## O que vem antes e depois
 

@@ -66,6 +66,8 @@ pcp->count -= 1 << order;
 
 A função `rmqueue_bulk` toma a trava da zona uma vez e retira várias páginas. No computador usado nas medições, o lote básico é de 63 páginas. Se a CPU continua pedindo sem devolver, o lote dobra a cada reabastecimento, e a quantidade de vezes em que a trava é necessária cai ainda mais.
 
+O ganho aparece na divisão. Para entregar 63 páginas sem o estoque, a CPU tomaria a trava da zona 63 vezes. Com ele, toma uma. Se o lote dobrar para 126, o número de vezes cai pela metade outra vez. O tempo de segurar a trava cresce um pouco, porque há mais páginas a retirar, mas a transferência da trava entre as CPUs, que é a parte cara, ocorre muito menos.
+
 ## Devolver
 
 A página devolvida entra no começo da lista da CPU. Enquanto o número de páginas no estoque estiver abaixo de um limite, o campo `high`, nada mais acontece:
@@ -85,6 +87,8 @@ while (to_free > 0 && pcp->count > 0) {
     free_pcppages_bulk(zone, to_free_batched, pcp, pindex);
 ```
 
+A função `order_to_pindex` escolhe a lista certa a partir do tipo e da ordem, e `list_add` põe a página no começo dela. O contador é mantido em páginas, e não em blocos: um bloco de ordem 2 soma 4. O `nr_pcp_high` calcula o limite atual daquela CPU.
+
 Quando o limite é atingido, um lote volta para o buddy, e só nesse momento as páginas têm a chance de se juntar com as parceiras. Uma página que está no estoque de uma CPU não aparece como livre para o buddy, e por isso impede a união do bloco em que está.
 
 Há um motivo para que tanto a devolução quanto o pedido usem o começo da lista. A página devolvida há pouco provavelmente ainda tem parte do conteúdo no cache do processador, e quem a receber vai escrever nela logo em seguida. Com essa ordem, as páginas devolvidas há menos tempo são as primeiras a serem reutilizadas.
@@ -98,6 +102,8 @@ cpu: 0   count: 1850   high: 3553   batch: 63   high_min: 1441   high_max: 33310
 cpu: 1   count: 1362   high: 2126   batch: 63   high_min: 1441   high_max: 33310
 cpu: 2   count:  900   high: 2323   batch: 63   high_min: 1441   high_max: 33310
 ```
+
+Lendo a primeira linha: a CPU 0 tem 1.850 páginas guardadas, cerca de 7 MB, e pode chegar a 3.553 antes de devolver algumas. A troca com o buddy é feita em lotes de 63. O limite atual está entre o mínimo de 1.441 e o máximo de 33.310, e cada CPU tem o seu, porque cada uma tem uma carga diferente.
 
 Se a CPU devolve muitas páginas em sequência, o limite sobe para que elas caibam. Se fica sem usar, uma tarefa periódica o reduz em um oitavo por vez e devolve o excesso. O máximo é alto: 33.310 páginas são 130 MB por CPU. Esse valor só é atingido com bastante memória livre. Quando a memória livre da zona fica baixa, o kernel reduz o limite de cada estoque ao valor mínimo.
 

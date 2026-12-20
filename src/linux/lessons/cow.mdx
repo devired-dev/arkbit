@@ -41,6 +41,10 @@ set_ptes(dst_vma->vm_mm, addr, dst_pte, pte, nr);
 
 A permissão de escrita é retirada nos dois lados. Se só o filho a perdesse, o pai poderia alterar a página e o filho veria a mudança. A retirada no pai também obriga um flush da TLB, para que nenhuma CPU continue escrevendo na página por meio da tradução antiga, que ainda permite escrita.
 
+A função `pte_wrprotect` desliga o bit de escrita da entrada, e o `pte_mkold` desliga a marca de página usada na entrada do filho, que ainda não acessou nada. O `set_ptes` grava a entrada na tabela do filho. Nenhuma linha copia o conteúdo da página: o que se copia são 8 bytes de entrada para cada 4.096 bytes de dados.
+
+A VMA não muda. Ela continua dizendo que a região permite escrita. É essa diferença entre a VMA, que permite, e a entrada, que proíbe, que mais tarde permitirá ao kernel reconhecer o copy-on-write e não confundi-lo com um erro do programa.
+
 Regiões de arquivos costumam ser puladas, porque as entradas delas podem ser refeitas depois com faltas de página comuns. O que precisa ser copiado são as entradas da memória anônima, já que não há outro registro de onde essas páginas estão.
 
 O custo do `fork` depende, portanto, do tamanho das tabelas. Medido no mesmo computador, com a memória toda em uso:
@@ -78,6 +82,10 @@ A condição pergunta se a página é usada só por este processo. Há duas form
 Um processo com três páginas antes e depois do `fork`. Cada cor é uma página física.
 </Diagram>
 
+A sequência pode ser acompanhada pela contagem. Antes do `fork`, a página A tem um usuário. Depois dele, tem dois. O filho escreve: a contagem é dois, então o kernel copia A para uma página nova, faz a entrada do filho apontar para ela e diminui a contagem de A para um. O pai escreve em seguida: a entrada dele ainda está sem permissão de escrita, e ocorre uma falta. Desta vez a contagem é um, e ninguém seria prejudicado por uma escrita direta. O kernel só devolve a permissão.
+
+Se a ordem fosse a contrária, com o pai escrevendo primeiro, ele é que receberia a cópia, e o filho ficaria com a página original. O copy-on-write não distingue pai e filho. Quem escreve primeiro paga pela cópia.
+
 O teste real segue os mesmos passos. O número é o PFN da primeira página, e entre parênteses está quantos processos a usam:
 
 ```text
@@ -87,6 +95,8 @@ filho escreve                1ce95        copiou
 pai lê                       90952 (1)
 pai escreve                  90952        não copiou
 ```
+
+Esse mecanismo tem um efeito que surpreende administradores de servidores. Depois de um `fork`, o consumo de memória cresce aos poucos, conforme os processos escrevem, e não no momento da chamada. Um banco de dados de 20 GB que se divide para gravar uma cópia de segurança pode, no pior caso, precisar de mais 20 GB enquanto o filho estiver vivo. Na prática, o aumento depende de quantas páginas diferentes forem alteradas nesse período. Alterar mil vezes a mesma página custa uma cópia, e alterar um byte em cada uma de mil páginas custa mil.
 
 ## Por que contar referências não é simples
 

@@ -27,6 +27,17 @@ Essa espera se chama **período de graça** e costuma durar alguns milissegundos
 Um período de graça. O leitor 1 já estava ativo na remoção e pode ter encontrado o objeto. O leitor 2 começou depois e não o alcança mais.
 </Diagram>
 
+O problema que o RCU resolve fica claro em uma sequência sem ele:
+
+1. A CPU 0 lê na lista o endereço do objeto X e se prepara para usá-lo.
+2. A CPU 1 retira X da lista e o devolve com `kfree`.
+3. Outro trecho do kernel pede memória, recebe o mesmo endereço e grava dados próprios.
+4. A CPU 0 lê o que pensa ser X e encontra os dados de outro.
+
+Com o RCU, o segundo passo muda. A CPU 1 retira X da lista, o que impede que novos leitores o encontrem, e adia a devolução. A CPU 0 termina a leitura com o objeto ainda intacto. Só então o passo 3 pode acontecer.
+
+Para saber que os leitores terminaram, o kernel não precisa contá-los. Na configuração clássica, uma CPU não troca de tarefa durante uma leitura RCU. Se todas as CPUs já trocaram de tarefa ao menos uma vez desde a remoção, nenhum leitor antigo pode continuar ativo. As configurações que permitem interromper um leitor, como a usada no Fedora, precisam de um controle adicional, mas seguem a mesma ideia.
+
 ## kfree_rcu
 
 A forma mais simples de devolver um objeto nessas condições é o `kfree_rcu`, que recebe o ponteiro e cuida da espera. Uma implementação direta registraria um aviso para cada objeto. Em cargas intensas, porém, são centenas de milhares por segundo, e o trabalho de registrar, esperar e devolver um por um pesa.
@@ -58,6 +69,8 @@ if (data_race(barn->nr_full) < MAX_FULL_SHEAVES) {
 }
 ```
 
+No primeiro trecho, o objeto é gravado no vetor como em uma devolução comum. Se o vetor ainda tem espaço, nada mais acontece. Se encheu, a CPU se desfaz dele, deixando `pcs->rcu_free` nulo, e `call_rcu` registra a função `rcu_free_sheaf`, que será chamada no fim do período de graça. No segundo trecho, que faz parte dessa função, o sheaf é colocado no barn se houver lugar.
+
 Ele vai para o barn e de lá para a próxima CPU que precisar. Nenhum objeto passou pelo slab, e a devolução adiada ficou com custo parecido ao de um `kfree`.
 
 ## A segunda forma
@@ -83,6 +96,8 @@ else
 ```
 
 A garantia é mais fraca, mas suficiente. O leitor pode ter em mãos um objeto que já foi devolvido, e até entregue a outro dono. Ainda assim, aquele endereço contém um objeto do mesmo tipo. Ler os campos não causa falha, e os campos que servem de trava ou de contador continuam sendo travas e contadores.
+
+A diferença entre as duas formas está no que é adiado. Com `kfree_rcu`, o **objeto** espera, e o leitor pode confiar no conteúdo até terminar. Com `SLAB_TYPESAFE_BY_RCU`, só a **página** espera, e o leitor precisa conferir se o objeto ainda é o mesmo. A segunda forma reaproveita a memória mais depressa e exige mais cuidado de quem lê.
 
 ## A conferência
 
@@ -112,6 +127,8 @@ O leitor precisa confirmar que encontrou o que procurava. O próprio comentário
 </Terms>
 
 A ordem das duas etapas é o que torna o método correto. Conferir a chave antes de obter a referência deixaria um intervalo em que o objeto poderia ser trocado.
+
+Um caso concreto: um leitor procura a conexão de chave 80 e recebe o endereço do objeto X. Antes que ele prossiga, X é devolvido e entregue de novo, agora para a conexão de chave 443. O leitor obtém a referência com sucesso, pois o objeto está em uso. Ao comparar as chaves, vê 443 no lugar de 80, desfaz a referência e recomeça a busca. Se a comparação fosse feita antes, ele poderia ver 80, e a troca aconteceria logo depois.
 
 A falta de página usa essa técnica. As VMAs ficam em um cache desse tipo, e a função `lock_vma_under_rcu`, mostrada na parte 2, busca a região sem trava, tenta travá-la e confere de novo os endereços. O comentário daquele código fala em uma VMA "substituída por outra", e a situação a que se refere é exatamente esta.
 

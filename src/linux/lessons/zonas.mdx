@@ -43,6 +43,8 @@ DMA32                    724.856       2,8 GB
 Normal                 3.197.850      12,2 GB
 ```
 
+A conversão é direta: 3.197.850 páginas vezes 4 kB são 12.791.400 kB, ou 12,2 GB. As três zonas somam 15 GB. O que falta para 16 foi separado antes, para o próprio kernel, para o firmware e para a placa de vídeo integrada.
+
 A DMA32 tem menos de 4 GB porque uma parte dos endereços abaixo desse limite pertence a dispositivos, e não à RAM.
 
 ## A ordem de preferência
@@ -66,6 +68,8 @@ if (free_pages <= min + z->lowmem_reserve[highest_zoneidx])
     return false;
 ```
 
+O `min` é o limite mínimo da zona. O `highest_zoneidx` é a zona mais alta que o pedido aceitaria, e escolhe a coluna da tabela. Suponha que a DMA32 tenha 10.000 páginas livres e um `min` de 3.000. Um pedido comum escolhe a terceira coluna e compara 10.000 com 3.000 mais 12.491. Como é menor, a zona é recusada. Um pedido de um dispositivo de 32 bits escolhe a segunda coluna, compara 10.000 com 3.000 mais zero e é atendido. As mesmas páginas livres estão disponíveis para um e não para o outro.
+
 ## Nós
 
 Em servidores com mais de um processador, cada um tem bancos de memória ligados a ele. Todos os processadores acessam toda a memória, mas o acesso à memória ligada a outro processador leva mais tempo, porque o pedido precisa atravessar a conexão entre eles. Essa organização se chama **NUMA**, e cada conjunto de processador e memória é um **nó**.
@@ -77,6 +81,8 @@ A regra padrão é alocar no nó da CPU que fez o pedido. Se esse nó não tiver
 <Diagram id="lx-nos">
 Uma máquina com dois nós. A CPU 0 lê a própria memória diretamente, e a do outro nó passa pela conexão entre os processadores.
 </Diagram>
+
+A correção mais simples, para esse programa, é fazer com que cada thread prepare a parte dos dados que ela mesma vai processar. O primeiro acesso de cada página passa a ocorrer na CPU certa, e a memória se distribui entre os nós sem nenhuma chamada especial. Essa prática é conhecida como *first touch*.
 
 O kernel tenta corrigir casos assim. De tempos em tempos, ele retira a permissão de acesso de algumas páginas do processo, e as faltas causadas por isso mostram qual CPU está usando cada uma. Páginas muito usadas por outro nó são copiadas para lá. Esse mecanismo se chama *NUMA balancing*. Quem precisa de controle exato pode fixar as escolhas com o comando `numactl`.
 

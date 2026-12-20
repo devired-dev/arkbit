@@ -23,6 +23,8 @@ Ler uma página de um SSD leva dezenas de microssegundos. Ler a mesma página da
 
 Isso explica um número que costuma assustar. No computador das medições, com 15,0 GB no total, só 1,8 GB aparecia como livre. Outros 6,5 GB continham arquivos, e quase toda essa parte podia ser descartada imediatamente, porque há uma cópia no disco. Uma memória vazia não ajuda ninguém, e o kernel prefere usá-la até que apareça um uso melhor.
 
+Uma experiência simples mostra o efeito. O comando `cat arquivo-grande > /dev/null`, executado duas vezes seguidas, demora muito mais na primeira. Na segunda, o disco não é usado, e o tempo é quase só o da cópia entre áreas da RAM. Nesse intervalo, o campo `Cached` do `/proc/meminfo` cresce aproximadamente o tamanho do arquivo.
+
 ## Encontrar uma página
 
 Cada arquivo tem na memória uma estrutura `address_space`, com uma árvore que leva do número da página ao folio que a contém. Tanto o `read` quanto uma falta em um arquivo mapeado consultam essa árvore. É por isso que os dois métodos enxergam os mesmos dados. Esta é a consulta durante uma falta:
@@ -45,6 +47,10 @@ if (likely(!IS_ERR(folio))) {
                   FGP_CREAT|FGP_FOR_MMAP,
                   vmf->gfp_mask);
 ```
+
+O `index` é o número da página dentro do arquivo. Para o byte 10.000, a divisão por 4.096 dá 2, e a página procurada é a de número 2, a terceira. O `mapping` é a `address_space` do arquivo. No ramo do `else`, a página não existe, e o kernel faz três coisas: conta a falta maior, dispara a leitura do trecho e cria o folio que vai receber os dados.
+
+A busca não depende do processo. Dois programas que abrem o mesmo arquivo chegam à mesma `address_space` e à mesma página. É assim que uma biblioteca usada por cem programas ocupa a RAM uma só vez.
 
 Se a página está lá, a falta é leve e termina em menos de um microssegundo. Se não está, é contada como *major*, e a leitura do disco começa.
 
@@ -69,6 +75,10 @@ return max;
 ```
 
 O trecho quadruplica, depois dobra, até o máximo do dispositivo, que costuma ser 128 kB. Se o programa passa a ler posições aleatórias, o kernel deixa de ler além do que foi pedido.
+
+A variável `cur` é o tamanho do último trecho, e `max` é o máximo, ambos em páginas. Com um máximo de 1.024 páginas, ou 4 MB, e um primeiro trecho de 4 páginas, a sequência seria 4, 16, 64, 128, 256, 512 e 1.024. Com o máximo comum de 32 páginas, a quadruplicação quase não ocorre, porque o primeiro trecho já costuma passar de 1/16 do máximo.
+
+O primeiro trecho é pequeno por um motivo. O kernel ainda não sabe se a leitura é sequencial, e trazer 4 MB para um programa que queria 4 kB desperdiçaria disco e memória. Cada leitura em sequência confirma o padrão, e o kernel passa a ler trechos maiores.
 
 Para que o programa não espere entre um trecho e outro, a leitura do próximo começa antes do fim do atual. Uma das páginas recebe uma marca. Quando o programa chega a ela, o kernel dispara a leitura seguinte e segue em frente:
 
@@ -105,6 +115,8 @@ Há ainda um limite superior, de 20% da memória utilizável por padrão. Quando
 <Note>
 Bancos de dados chamam `fsync` antes de confirmar uma transação, justamente por causa desse adiamento. Muitos também mantêm um cache próprio e abrem os arquivos com a opção `O_DIRECT`, que evita o page cache, para não guardar os mesmos dados duas vezes na RAM.
 </Note>
+
+O tamanho dos limites surpreende em máquinas grandes. Se 200 GB são utilizáveis, o primeiro limite, de 10%, são 20 GB de dados que ainda não chegaram ao disco. Em um disco que grava 200 MB por segundo, eles levam mais de um minuto e meio para serem gravados. Por isso servidores com muita memória costumam definir os limites em bytes, com `vm.dirty_bytes` e `vm.dirty_background_bytes`.
 
 ## Memória sem disco
 

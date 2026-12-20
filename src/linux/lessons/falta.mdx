@@ -38,6 +38,10 @@ fault = handle_mm_fault(vma, address, flags | FAULT_FLAG_VMA_LOCK, regs);
 
 O código procura a região, confere a permissão e segue. A função `access_error` compara o tipo do acesso com as permissões da VMA. Se uma escrita chega a uma região só de leitura, o resultado é um `SIGSEGV`.
 
+A função `lock_vma_under_rcu` é a busca sem trava mostrada na lição sobre as VMAs. Se ela não conseguir travar a região, o código salta para `lock_mmap` e repete tudo com a trava geral. O `error_code` contém os bits preenchidos pelo processador. Com eles, `access_error` distingue, por exemplo, uma escrita em região só de leitura de uma tentativa de executar dados.
+
+O programa não participa de nada disso. Quando o kernel termina, o processador retoma o programa na mesma instrução que havia falhado, e não na seguinte. A instrução é executada outra vez do começo e agora encontra a tradução. Do ponto de vista do programa, ela apenas demorou mais.
+
 ## Qual é o caso
 
 Passada a verificação, o kernel percorre as tabelas da maneira já descrita, cria as que faltam e chega à entrada do último nível. O conteúdo dela diz o que fazer:
@@ -55,6 +59,8 @@ if (vmf->flags & (FAULT_FLAG_WRITE|FAULT_FLAG_UNSHARE)) {
 // ...
 entry = pte_mkyoung(entry);
 ```
+
+Os testes são feitos nesta ordem de propósito. A variável `vmf->pte` nula significa que a entrada está vazia, ou que nem existe uma tabela no último nível. Se há algo gravado, mas o bit de presença está desligado, a entrada é uma anotação do kernel. Só depois disso faz sentido olhar a permissão. O último passo, `pte_mkyoung`, trata um caso sem problema nenhum: outra thread já resolveu a falta, e basta marcar a página como usada.
 
 <Diagram id="lx-falta">
 Os casos de uma falta de página em uma região válida. O estado da entrada leva a um deles.
@@ -100,6 +106,10 @@ depois de ler           8f68e      8f68e      8f68e
 depois de escrever      bffc7      8f68e
 ```
 
+As três páginas lidas têm o mesmo número, `8f68e`, que é o da página de zeros. Depois da escrita na página 0, só a entrada dela mudou. As outras duas continuam apontando para a página compartilhada e não custaram nada ao processo.
+
+Esse atalho ajuda programas que reservam vetores enormes e usam só partes deles. Ler um trecho nunca escrito devolve zeros corretos sem gastar RAM.
+
 No caso da escrita, `alloc_anon_folio` pede uma página ao alocador e a preenche com zeros. A limpeza é uma exigência de segurança, já que a página pode ter pertencido a outro programa. Depois a entrada é gravada na tabela, sob uma trava, porque outra thread pode ter causado a mesma falta ao mesmo tempo. Quem chega em segundo descobre que a entrada já está preenchida e devolve a página que tinha separado.
 
 ## Memória de um arquivo
@@ -115,6 +125,8 @@ else
     ret = do_shared_fault(vmf);
 ```
 
+O nome `do_cow_fault` antecipa o assunto da próxima lição. Uma região particular (sem `VM_SHARED`) não pode mudar o arquivo, então a escrita precisa ser feita em uma cópia. Como a página está sendo entregue neste momento, o kernel já entrega a cópia de uma vez.
+
 Na leitura, a página vem da cópia do arquivo mantida em memória, o page cache, e é compartilhada por todos que usam o mesmo arquivo. É assim que o código da biblioteca C ocupa a RAM uma vez só, por mais programas que estejam abertos. Na escrita em uma região particular, o kernel copia a página e entrega a cópia. Na escrita em uma região compartilhada, o kernel entrega a própria página do page cache, e as mudanças chegam ao arquivo.
 
 Para uma leitura, o kernel aproveita a viagem. Ele associa também as páginas vizinhas que já estejam em memória, até 16 por vez. No teste, um programa leu as 256 páginas de um arquivo mapeado e sofreu apenas 21 faltas, contando as poucas causadas por outras partes do programa.
@@ -122,6 +134,8 @@ Para uma leitura, o kernel aproveita a viagem. Ele associa também as páginas v
 ## Faltas menores e maiores
 
 O custo de uma falta varia enormemente. Quando tudo se resolve na memória, ela é chamada de **menor** e leva de um a poucos microssegundos. No computador usado nas medições, entregar 100 mil páginas levou 1,5 µs por página, contra 0,02 µs por página em uma segunda escrita, quando as páginas já tinham sido entregues. Se for preciso ler do disco, a falta é **maior**, e a thread dorme até os dados chegarem. Isso leva cerca de cem microssegundos em um SSD e vários milissegundos em um disco mecânico.
+
+A proporção entre os dois tipos importa mais que o total. Cem mil faltas menores custam cerca de 150 milissegundos, uma demora difícil de perceber. Cem mil faltas maiores, a 100 microssegundos cada, custam 10 segundos em um SSD, se forem atendidas uma por uma. Por isso a primeira abertura de um programa depois de ligar a máquina é lenta, e a segunda é rápida: na segunda, as páginas do arquivo já estão na memória, e as mesmas faltas passam a ser menores.
 
 Os dois contadores aparecem em `/usr/bin/time -v` e nos campos `min_flt` e `maj_flt` do `ps`. Um programa parado que começa a acumular faltas maiores está, quase sempre, sofrendo com falta de memória.
 

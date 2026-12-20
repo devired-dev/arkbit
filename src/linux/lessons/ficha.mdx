@@ -23,6 +23,8 @@ O kernel precisa saber muita coisa sobre cada página da RAM: se está livre, qu
 
 São 64 bytes para cada 4.096, ou 1,6% da RAM. Em uma máquina de 16 GB, as fichas ocupam 256 MB o tempo todo. Por esse motivo, acrescentar um campo à `struct page` é algo que os desenvolvedores do kernel evitam quase a qualquer custo.
 
+O tamanho de 64 bytes não é casual. É o mesmo de uma linha do cache do processador, a menor quantidade que ele traz da RAM por vez. Com esse tamanho e o alinhamento correspondente, examinar uma ficha custa no máximo uma leitura da memória, e duas CPUs que trabalham com páginas diferentes nunca disputam a mesma linha.
+
 ## Encontrar a ficha
 
 As fichas formam uma lista contínua em uma região própria dos endereços do kernel, a `vmemmap`. A ficha da página número N é o item N da lista, e tanto a passagem do número para a ficha quanto a da ficha para o número são contas simples:
@@ -37,6 +39,8 @@ Somando isso ao mapa direto, o kernel vai de um ponteiro qualquer até a ficha d
 ```c lx="arch/x86/include/asm/page.h:62"
 #define virt_to_page(kaddr) pfn_to_page(__pa(kaddr) >> PAGE_SHIFT)
 ```
+
+A macro junta os dois passos. O `__pa` subtrai o começo do mapa direto e dá o endereço físico. O deslocamento de 12 bits descarta a posição dentro da página e deixa o número dela. O `pfn_to_page` usa esse número como índice na lista de fichas. Não há nenhuma busca, e a conversão custa umas poucas instruções, o que é essencial para o `kfree`, que a executa a cada chamada.
 
 ```text
 objeto                    ffff89c081b8eb80
@@ -77,6 +81,8 @@ struct page {
 Os 64 bytes da mesma ficha em quatro situações. Cada quadrado vale 2 bytes.
 </Diagram>
 
+O uso de uma `union` exige disciplina. Nada impede o código de ler o campo `mapping` de uma página que está livre. O compilador aceita, e o valor lido seria um pedaço de outra informação. Por isso cada função precisa saber, antes de tudo, em que situação a página está.
+
 Um campo chamado `page_type` guarda o que a página é quando não se trata de memória comum. Um valor indica que ela está livre no buddy, outro que é uma tabela de páginas, outro que pertence ao SLUB. É por esse campo que o `kfree` distingue um objeto do SLUB de um bloco que veio direto do alocador de páginas.
 
 <Terms>
@@ -88,6 +94,8 @@ Um campo chamado `page_type` guarda o que a página é quando não se trata de m
 
 A diferença entre os dois contadores importa. Uma página pode estar em uso sem que nenhum processo a tenha mapeado, por exemplo quando pertence a um arquivo que foi lido com `read`. O `_refcount` decide quando a página pode ser liberada. O `_mapcount` informa de quantas tabelas de páginas ela precisa ser retirada antes disso.
 
+Um exemplo ajuda a fixar a diferença. Uma página da biblioteca C está no page cache e é usada por 40 processos. O `_mapcount` dela corresponde a 40 usos em tabelas. O `_refcount` é maior, porque conta esses 40 e também a referência do próprio page cache. Quando o último processo termina, o primeiro chega a zero, mas o segundo ainda não, e a página continua na memória para o próximo programa que precisar dela.
+
 ## Várias páginas como uma
 
 O kernel costuma tratar grupos de páginas vizinhas como uma coisa só. Um slab pode ter 8 páginas, uma página grande tem 512 e um arquivo pode ser guardado em blocos de 16. O nome antigo desse arranjo é *compound page*: a primeira página tem os dados do conjunto, e as outras guardam, com o bit 0 ligado, a informação que leva à primeira.
@@ -95,6 +103,8 @@ O kernel costuma tratar grupos de páginas vizinhas como uma coisa só. Um slab 
 Por muitos anos o mesmo tipo, `struct page`, serviu para a primeira página de um grupo, para as demais páginas do grupo e para páginas avulsas. Uma função que recebia um ponteiro desse tipo não sabia qual dos três casos tinha recebido, e quase todas começavam com uma conversão por precaução. Erros nessa parte eram comuns e difíceis de achar.
 
 A partir da versão 5.16, o kernel passou a ter um tipo separado, o **folio**. Um folio é um conjunto de uma ou mais páginas vizinhas, em quantidade que é sempre potência de dois, e um ponteiro para ele nunca indica uma página do meio. A maior parte da gerência de memória já foi reescrita com folios, e é por isso que o código desta trilha quase sempre usa `folio` em vez de `page`.
+
+Há um ganho de desempenho além da clareza. Antes, um arquivo lido em blocos de 16 páginas exigia 16 posições nas listas de recuperação, 16 contadores e 16 marcas de "usada". Com um folio de 16 páginas, há um de cada. O trabalho de percorrer as listas diminui na mesma proporção.
 
 ## Tirar a ficha do lugar
 

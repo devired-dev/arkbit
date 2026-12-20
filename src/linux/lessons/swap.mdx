@@ -6,7 +6,7 @@ description: "Retirar uma página da memória exige encontrar todos os processos
 quiz:
   question: "Um processo lê uma página que está na área de swap. Como o kernel descobre onde ela foi guardada?"
   options:
-    - text: "Procura em uma lista de páginas trocadas do processo."
+    - text: "Procura em uma lista das páginas do processo que estão na área de swap."
       correct: false
       why: "Não existe essa lista. Ela seria grande e lenta de consultar."
     - text: "Percorre a área de swap à procura do endereço."
@@ -45,6 +45,10 @@ anon_rmap_tree_foreach(avc, anon_vma, pgoff_start, pgoff_end) {
 }
 ```
 
+Um exemplo da conta: uma região começa no endereço `0x7f0000000000` e corresponde ao arquivo a partir da página 10. A ficha da página procurada tem `index` igual a 13. A distância é de 3 páginas, e o endereço é `0x7f0000003000`. Se outro processo mapeou o mesmo arquivo em outro lugar, a VMA dele tem outro começo, e a mesma conta dá o endereço correspondente naquele processo.
+
+O `rmap_one` do código é a função a executar em cada endereço encontrado. A mesma busca serve para propósitos diferentes: retirar a tradução, verificar se a página foi usada ou mudar a página de lugar durante a compactação.
+
 A conferência é necessária porque a lista pode incluir regiões que já não têm a página. Um filho que escreveu nela depois do `fork` recebeu uma cópia, e a tabela dele aponta para outro lugar.
 
 <Note>
@@ -53,7 +57,7 @@ A conferência é necessária porque a lista pode incluir regiões que já não 
 
 ## A área de swap
 
-Uma página anônima não tem cópia em lugar nenhum. Para reaproveitar o espaço dela, é preciso guardar o conteúdo, e o lugar reservado para isso é a **área de swap**, ou *swap*. Ela pode ser uma partição, um arquivo ou um dispositivo especial, e é dividida em posições do tamanho de uma página.
+Uma página anônima não tem cópia em lugar nenhum. Para reaproveitar o espaço dela, é preciso guardar o conteúdo, e o lugar reservado para isso é a **área de swap**. Ela pode ser uma partição, um arquivo ou um dispositivo especial, e é dividida em posições do tamanho de uma página.
 
 O kernel escolhe uma posição livre, e cada processo que tinha a página passa a ter, na sua tabela, uma entrada diferente. O bit *Present* é desligado, e os outros recebem o número da área e o da posição. Quando esse bit está desligado, o processador ignora os demais, e o kernel pode usá-los no formato que quiser.
 
@@ -65,6 +69,8 @@ bit 62           1, a página está na área de swap
 área             0
 posição          3.609
 ```
+
+O valor pode ser decifrado à mão. O bit 62 é parte do primeiro dígito, `4`. Os cinco bits mais baixos contêm a área, e os seguintes, a posição. Em `1c320`, os cinco bits mais baixos são zero, e o restante, dividido por 32, dá 3.609. Como cada posição tem 4 kB, o conteúdo está a cerca de 14 MB do começo da área de swap.
 
 <Diagram id="lx-swap">
 Uma página anônima sai para a área de swap e volta. A entrada da tabela guarda o endereço dela em cada momento.
@@ -95,6 +101,8 @@ Se a leitura for mesmo necessária, o kernel busca também as vizinhas, com a ex
 
 Depois de ler, o kernel refaz a entrada da tabela e continua o programa. Se a página só foi lida, a cópia na área de swap pode ser mantida. Caso a memória falte de novo e o conteúdo não tenha mudado, bastará descartar a página, sem nova gravação.
 
+O programa não percebe nada além da demora. A instrução que causou a falta é repetida e encontra o mesmo conteúdo, quase sempre em uma página física diferente da anterior. O endereço virtual continua igual, e por isso nenhum ponteiro do programa precisa ser corrigido. É mais um benefício de os programas não conhecerem endereços físicos.
+
 ## Comprimir em vez de gravar
 
 Páginas de programas costumam ter muitos zeros e repetições, e diminuem para a metade ou um terço quando comprimidas. Comprimir leva poucos microssegundos, bem menos que um acesso ao disco. Há duas formas de aproveitar isso:
@@ -108,9 +116,11 @@ Um depósito comprimido na frente de uma área de swap em disco. Quando ele ench
 </Side>
 </Pair>
 
-O conteúdo comprimido continua ocupando RAM. O ganho é a diferença entre o tamanho original e o comprimido. Páginas já comprimidas, como as de imagens e vídeos, não diminuem, e nesse caso a troca não ajuda.
+O conteúdo comprimido continua ocupando RAM. O ganho é a diferença entre o tamanho original e o comprimido. Páginas já comprimidas, como as de imagens e vídeos, não diminuem, e nesse caso a compressão não ajuda.
 
-## Para que serve a troca
+Suponha que o kernel mova 1 GB de páginas anônimas para um zram, e que elas sejam reduzidas a um terço. O conteúdo comprimido ocupa cerca de 340 MB, e a RAM ganha 680 MB livres. O custo é o tempo de processador para comprimir e, se as páginas forem usadas de novo, para descomprimir.
+
+## Para que serve a área de swap
 
 É comum desligar a área de swap em máquinas com bastante memória, com a ideia de que ela só deixa o sistema lento. Sem área de swap, porém, o kernel não tem como retirar da RAM nenhuma página anônima. As páginas anônimas que um programa usou uma vez, na inicialização, ficam presas na RAM até o fim, e o espaço precisa sair do page cache, que pode estar muito mais ativo. A área de swap permite escolher a página menos útil, qualquer que seja o tipo.
 

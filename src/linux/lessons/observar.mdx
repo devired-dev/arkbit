@@ -59,6 +59,8 @@ O kernel não conta com tudo. Do page cache, ele desconta a soma dos limites `lo
 
 O `Committed_AS`, de quase 25 GB, é maior que a RAM e mesmo assim não indica problema. Ele soma as promessas, e a maior parte nunca será usada.
 
+Os campos se relacionam, e vale conferir alguns. O `Slab` é a soma de `SReclaimable` e `SUnreclaim`. O `MemFree`, o `Cached`, o `AnonPages` e o `Slab` somam 14,4 milhões de kB, de um total de 15,7. O restante se divide entre tabelas, pilhas, metadados de discos, a memória de módulos e o que os drivers pediram diretamente ao alocador de páginas. Parte do `Cached` é `Shmem`, que não pode ser descartada, e por isso somar `MemFree` e `Cached` dá uma estimativa otimista demais.
+
 ## Um processo
 
 O comando `ps` mostra dois números por processo. O **VSZ** é o total reservado, e o **RSS** é o que está na RAM. O RSS conta por inteiro as páginas compartilhadas, e por isso a soma de todos os processos passa do total usado. O **PSS** corrige isso e divide cada página pelo número de processos que a utilizam.
@@ -71,6 +73,8 @@ O comando `ps` mostra dois números por processo. O **VSZ** é o total reservado
 /proc/PID/pagemap         a posição física de cada página, restrita ao root
 ```
 
+Um exemplo mostra a diferença entre as três medidas. Quatro processos iguais usam 10 MB de dados próprios cada um e compartilham uma biblioteca de 8 MB. Cada um tem RSS de 18 MB, e a soma dos quatro dá 72 MB. O PSS de cada um é de 10 MB mais um quarto de 8, ou 12 MB, e a soma dá 48 MB, que é o uso verdadeiro. Encerrar só um deles liberaria 10 MB, porque a biblioteca continuaria em uso pelos outros três.
+
 Para saber quanto seria liberado com o fim de um processo, somam-se os campos `Private_Clean` e `Private_Dirty` do `smaps_rollup`. Eles contam as páginas que só aquele processo usa.
 
 ## As páginas físicas
@@ -82,6 +86,8 @@ Para saber quanto seria liberado com o fim de um processo, somam-se os campos `P
 ```
 
 Muitos blocos nas primeiras colunas do `buddyinfo` e quase nenhum nas últimas indicam fragmentação. Isso só é um problema se algum pedido grande estiver falhando ou esperando, o que aparece nos contadores `compact_stall` e `compact_fail` do `/proc/vmstat`.
+
+Uma linha do `buddyinfo` já apareceu na lição sobre o buddy. Para interpretá-la, multiplica-se cada número pelo tamanho do bloco da coluna: 1 página na primeira, 2 na segunda, 4 na terceira. Dez mil blocos na primeira coluna são só 40 MB, enquanto dez blocos na última são os mesmos 40 MB em pedaços que servem para qualquer pedido.
 
 ## Os caches do SLUB
 
@@ -108,6 +114,8 @@ Os arquivos anteriores mostram a situação em um instante. Para saber o que est
 <Term name="oom_kill">Processos encerrados por falta de memória.</Term>
 </Terms>
 
+Os valores são totais acumulados desde que a máquina foi ligada, e um número isolado diz pouco. Um `pgmajfault` de 5 milhões pode ter se formado ao longo de meses. Com duas leituras separadas por 10 segundos, a diferença dividida por 10 dá a taxa por segundo. O comando `vmstat 1` faz isso para alguns deles: as colunas `si` e `so` mostram a movimentação da área de swap a cada segundo.
+
 O `/proc/pressure/memory` responde de modo mais direto se a falta de memória está atrapalhando. Ele mostra a porcentagem do tempo em que tarefas ficaram paradas por esse motivo. Com `some` perto de zero, não há um problema de memória, por mais cheia que ela pareça.
 
 ## Uma ordem para investigar
@@ -120,6 +128,8 @@ Quando uma máquina está lenta ou encerrando processos, estas perguntas costuma
 4. **Se são programas**, ordene por PSS e examine o `smaps` do maior.
 5. **Se são slabs**, use o `slabtop` e compare duas leituras separadas por alguns minutos.
 6. **Se nada disso soma o total**, a memória pode ter sido pedida direto ao alocador de páginas, por drivers, por exemplo. Nesse caso, só o `/proc/allocinfo` ou ferramentas de rastreamento mostram quem a pediu.
+
+Um caso ilustrativo, com valores inventados. Um servidor está lento, e o `/proc/pressure/memory` mostra `some avg10=35`. Há pressão, portanto. O `memory.events` de cada contêiner está zerado, e o problema é da máquina. Comparado ao da semana anterior, o `AnonPages` é o mesmo, mas o `Slab` passou de 1 para 9 GB, quase tudo em `SUnreclaim`. O `slabtop` mostra o `kmalloc-512` no topo, e dez minutos depois ele tem 50 MB a mais. A conclusão provisória é um vazamento no kernel, provavelmente em um driver, e o próximo passo é descobrir qual código faz esses pedidos, com o `/proc/allocinfo` ou com o `bpftrace`.
 
 ## Ver o código em ação
 

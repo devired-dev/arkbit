@@ -41,6 +41,10 @@ if (batch > nr_pages) {
     goto retry;
 ```
 
+O `consume_stock` tenta usar o saldo da CPU. Se ele basta, a função termina ali, e esse é o caso mais comum. Se não basta, `page_counter_try_charge` soma o lote ao contador do grupo e aos de todos os grupos acima dele. Uma CPU que recebe 64 páginas, uma por vez, altera o contador compartilhado uma vez, e não 64.
+
+O efeito colateral é uma pequena imprecisão. Com 12 CPUs, o grupo pode ter até 12 saldos guardados e ainda não usados, o que dá 768 páginas, ou 3 MB. Ao se aproximar do limite, o kernel recolhe esses saldos antes de concluir que a memória acabou.
+
 Se o lote inteiro não couber no limite, o kernel tenta cobrar só o necessário.
 
 Os objetos do SLUB também são cobrados. Vários grupos podem ter objetos no mesmo slab, então a conta é feita por objeto, em bytes, com os dados auxiliares mencionados na lição sobre as variantes do `kmalloc`. Até 2020, cada grupo tinha o seu próprio conjunto de caches, e servidores com muitos contêineres gastavam uma boa parte da memória em slabs quase vazios.
@@ -80,6 +84,10 @@ if (mem_cgroup_oom(mem_over_limit, gfp_mask,
 ```
 
 A sequência é a mesma usada quando falta memória na máquina inteira. O kernel recupera páginas do grupo, tenta a cobrança de novo e, se ela continuar sem caber, encerra um processo do grupo. Cada grupo tem as suas próprias gerações de páginas, o que permite examinar só as dele.
+
+A função `mem_cgroup_margin` calcula quanto ainda cabe no grupo. Se a recuperação abriu espaço suficiente, a cobrança é repetida. Se abriu algum espaço, mas pouco, o código ainda insiste, porque o pedido é pequeno. Os `goto retry` voltam todos ao começo da função. Só quando as tentativas se esgotam a chamada `mem_cgroup_oom` é feita.
+
+A proteção e o limite têm papéis opostos. O `memory.max` impede que um grupo prejudique os outros. O `memory.min` e o `memory.low` impedem que os outros o prejudiquem. Um banco de dados em uma máquina compartilhada pode usar os dois: um limite alto para conter erros e uma proteção que garante o seu cache mesmo quando um vizinho lê muitos arquivos.
 
 ## Três limites, três comportamentos
 

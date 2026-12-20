@@ -45,9 +45,15 @@ As páginas de arquivos e as de programas, chamadas de **anônimas**, têm lista
 Doze páginas divididas em gerações. Uma volta de envelhecimento promove as que foram usadas.
 </Diagram>
 
+Na estrutura, `max_seq` é o número da geração mais nova, e `min_seq` guarda o da mais velha de cada tipo. O vetor `folios` contém as listas, uma para cada combinação de geração, tipo e zona. Os números só aumentam. Como há no máximo quatro gerações ao mesmo tempo, a posição no vetor é o resto da divisão do número por 4: a geração 10 usa a posição 2, que antes pertencia à geração 6, já vazia.
+
 ## Envelhecer
 
 O **envelhecimento** cria uma geração nova quando restam só duas. O kernel percorre as tabelas de páginas dos processos, procura entradas com o bit *Accessed* ligado, desliga o bit e anota na ficha da página a geração mais nova. Terminada a volta, o número da geração mais nova aumenta. As páginas que não foram encontradas em uso ficam onde estavam e, por comparação, envelhecem.
+
+Um exemplo com três páginas, todas na geração 7, quando a mais nova é a 8. O programa usa a página A e deixa B e C paradas. Na volta de envelhecimento, o kernel encontra o bit de A ligado, desliga o bit e anota A na geração mais nova. Depois cria a geração 9. Agora A está em uma geração recente, enquanto B e C continuam na 7, que ficou para trás. Se a memória faltar, B e C serão examinadas primeiro.
+
+A precisão é limitada ao intervalo entre duas voltas. Uma página usada uma vez e outra usada mil vezes nesse intervalo parecem iguais, porque o bit só tem dois estados.
 
 Percorrer as tabelas inteiras parece caro, mas costuma custar menos que verificar cada página em separado, porque entradas vizinhas são lidas em sequência. O kernel ainda pula regiões em que quase nada foi usado na volta anterior.
 
@@ -74,6 +80,8 @@ if (tier > tier_idx || refs + workingset == BIT(LRU_REFS_WIDTH) + 1) {
 
 Se a ficha diz que a página está em uma geração mais nova, o envelhecimento a encontrou em uso, e ela só é movida para a lista correta. Essa mudança é adiada até aqui de propósito. Durante o envelhecimento, bastou alterar um número na ficha, sem pegar a trava da lista.
 
+O segundo `if` trata as páginas lidas repetidas vezes com `read`. Elas são classificadas em níveis, chamados de *tiers*, conforme o número de leituras. Se as páginas de um nível costumam ser pedidas de novo logo depois de descartadas, o kernel passa a protegê-las: em vez de saírem, vão para a geração seguinte.
+
 Uma página usada logo depois da última volta ainda parece velha. Por isso, antes de descartá-la, o kernel verifica o bit nas tabelas de quem a utiliza. Se o bit estiver ligado, a página é mantida. O kernel aproveita para examinar também as entradas vizinhas na mesma tabela, já que programas costumam usar trechos inteiros.
 
 ## Arquivos ou programas
@@ -95,7 +103,9 @@ read_ctrl_pos(lruvec, LRU_GEN_FILE, MAX_NR_TIERS, MAX_SWAPPINESS - swappiness, &
 return positive_ctrl_err(&sp, &pv);
 ```
 
-O parâmetro `swappiness`, de 0 a 200, pesa a comparação. O valor usual é 60. Com valores baixos, o kernel prefere retirar arquivos, e com valores altos, memória de programas. Não é uma porcentagem de memória, como às vezes se lê, e sim o custo relativo que o kernel atribui a trazer de volta cada tipo de página. Em sistemas que comprimem a área de swap na própria RAM, valores acima de 100 podem fazer sentido, porque a troca fica mais rápida que o disco.
+Suponha que, das últimas 1.000 páginas de arquivos descartadas, 10 tenham sido pedidas de volta, e que, das últimas 1.000 anônimas, tenham sido 200. As taxas são de 1% e 20%. Descartar arquivos está incomodando menos, e o kernel continua por eles. Se o programa mudar de comportamento e começar a reler os mesmos arquivos, a taxa deles subirá, e a escolha poderá se inverter.
+
+O parâmetro `swappiness`, de 0 a 200, pesa a comparação. O valor usual é 60. Com valores baixos, o kernel prefere retirar arquivos, e com valores altos, memória de programas. Não é uma porcentagem de memória, como às vezes se lê, e sim o custo relativo que o kernel atribui a trazer de volta cada tipo de página. Em sistemas que comprimem a área de swap na própria RAM, valores acima de 100 podem fazer sentido, porque usar a área de swap passa a ser mais rápido que ler um arquivo do disco.
 
 As medições mostram que, em uso normal, os arquivos respondem por quase tudo. No computador do teste, 2,49 milhões de páginas de arquivos haviam sido recuperadas desde que ele foi ligado, contra 28 anônimas.
 

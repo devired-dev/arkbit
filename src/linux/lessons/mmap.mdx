@@ -44,6 +44,10 @@ mm->brk = brk;
 
 O limite pedido pelo programa é arredondado para o fim da página. Se o limite novo e o antigo caírem na mesma página, não há nada a fazer além de guardar o número.
 
+Um exemplo com números pequenos: o heap vai de 0 a 10.000 e, portanto, ocupa três páginas, que terminam em 12.288. Se o programa pede que o limite passe a 11.000, o valor arredondado continua sendo 12.288, e o kernel só guarda o número novo. Se pede 15.000, o arredondamento dá 16.384. A região cresce uma página, e mesmo assim nenhuma memória física é entregue, porque a página nova ainda não foi usada.
+
+A biblioteca pede em passos de 132 kB para evitar uma chamada de sistema a cada `malloc`. Entrar e sair do kernel custa algumas centenas de nanossegundos, enquanto um `malloc` atendido pelo estoque da biblioteca custa dezenas.
+
 ## O caminho de um mmap
 
 A `mmap` recebe o tamanho, as permissões e o tipo da região, e devolve o endereço escolhido:
@@ -81,6 +85,8 @@ if (!vma) {
     allocated_new = true;
 }
 ```
+
+No primeiro trecho, `len` é o tamanho e `addr` é o endereço, primeiro o sugerido pelo programa e depois o escolhido pelo kernel. Como os erros são devolvidos no lugar do endereço, o código usa `IS_ERR_VALUE` para reconhecê-los. São valores no extremo mais alto dos números de 64 bits, que nunca poderiam ser o endereço de uma região de programa.
 
 O código não menciona páginas físicas em nenhum momento, e por isso o custo não depende do tamanho. Nos testes desta trilha, um `mmap` de 1 GB levou entre 5 e 10 microssegundos.
 
@@ -121,6 +127,8 @@ São três políticas, escolhidas em `vm.overcommit_memory`:
 <Term name="2">Mantém a soma de todas as promessas abaixo de um limite, que por padrão é o swap mais metade da RAM. Um `mmap` que faria a soma passar desse limite falha.</Term>
 </Terms>
 
+Vale aplicar as três políticas ao mesmo caso. Uma máquina tem 16 GB de RAM e 4 GB de área de swap, e os processos já pediram 15 GB ao todo. Um programa pede mais 10 GB. No modo 0, o pedido é comparado sozinho com 20 GB e aceito. No modo 1, é aceito sem nenhuma conta. No modo 2, o limite é de 4 GB de área de swap mais 8 GB, que são metade da RAM, ou 12 GB. A soma de 25 GB passa desse limite, e o pedido é recusado. Nesse modo, aliás, os 15 GB anteriores também não teriam sido todos aceitos.
+
 O modo padrão pode ser visto em ação em uma máquina virtual com 512 MB e sem swap. Um `mmap` de 480 MB foi recusado, porque o kernel e a inicialização já tinham ficado com parte da memória. A mensagem no log veio da função acima:
 
 ```text
@@ -133,6 +141,8 @@ O total prometido fica em `Committed_AS`, no arquivo `/proc/meminfo`. No computa
 <Note>
 A consequência do overcommit é que `malloc` raramente devolve `NULL` no Linux. Se a memória acabar de verdade, isso só será descoberto em uma falta de página, quando não há mais como recusar o pedido. É nessa hora que entra o OOM killer, assunto do fim da parte 5. O modo 2 troca esse risco por outro: pedidos falham mesmo com bastante RAM livre.
 </Note>
+
+A promessa excessiva parece imprudente, mas a alternativa é desperdiçar memória. Pense em um servidor que ocupa 10 GB, em uma máquina de 16 GB, e chama `fork` para executar um comando pequeno. Por um instante existem dois processos com direito a 10 GB cada um. O filho vai abandonar essa memória em menos de um milésimo de segundo, sem alterar quase nada. Sem o overcommit, o `fork` falharia por falta de memória em uma máquina com 6 GB livres.
 
 ## Devolver
 

@@ -44,6 +44,8 @@ return points;
 
 A pontuação é a memória que seria devolvida: as páginas na RAM, as que estão na área de swap e as tabelas de páginas. O critério é simples de propósito. Versões antigas consideravam a idade, o tempo de CPU e o usuário, e era difícil prever o resultado.
 
+Um exemplo do ajuste: em uma máquina com 16 GB, há 4.194.304 páginas, e cada unidade de `oom_score_adj` vale 4.194 delas, ou 16 MB. Um processo que usa 2 GB tem 524.288 pontos. Com um ajuste de 500, ganha mais 2.097.000, e passa na frente de um processo que usa 8 GB sem ajuste nenhum. Com um ajuste de −500, a pontuação fica negativa, e ele só seria escolhido se não houvesse outro processo com pontuação maior.
+
 O administrador pode influenciar a escolha com o arquivo `oom_score_adj` de cada processo, que vai de −1.000 a 1.000. Cada unidade vale um milésimo da memória total. O valor −1.000 torna o processo imune, e é usado por serviços sem os quais a máquina deixaria de ser acessível, como o `sshd`. Navegadores fazem o oposto e dão valores altos às abas em segundo plano, para que elas sejam sacrificadas antes da janela principal.
 
 <Diagram id="lx-oom">
@@ -66,6 +68,8 @@ if (!oc->chosen) {
 ## Garantir que a memória volte
 
 O processo escolhido recebe o sinal `SIGKILL`, que não pode ser ignorado. Mas ele precisa executar para terminar, e pode estar parado à espera de uma trava que pertence a outro processo, também parado por falta de memória. Os dois esperariam para sempre.
+
+Um caso concreto: o processo A, que ocupa quase toda a RAM, é escolhido, mas está parado à espera de uma trava de arquivo. A trava pertence ao processo B, que tentou alocar uma página enquanto a segurava e agora espera por memória livre. A memória só viria com o fim de A. A espera B, B espera a memória de A, e nenhum dos dois avança.
 
 Para romper esse ciclo existe uma thread chamada **oom_reaper**. Se o processo demora a terminar, ela percorre as VMAs dele e libera as páginas diretamente, sem a sua participação:
 
@@ -108,6 +112,8 @@ Out of memory: Killed process 174 (lab) total-vm:616864kB, anon-rss:367716kB,
 <Term name="anon-rss">O que o processo encerrado usava de fato, aqui 359 MB.</Term>
 <Term name="total-vm">O que ele havia reservado. Costuma ser muito maior e não pesa na escolha.</Term>
 </Terms>
+
+Esse relatório pode ser conferido. O processo `lab` tem 92.303 páginas na RAM. Multiplicadas por 4, são 369.212 kB, a soma de `anon-rss`, `file-rss` e `shmem-rss` na última linha. Ele reservou 616.864 kB, mas só chegou a usar 60% disso antes de a memória acabar. A zona tinha 1.524 kB livres, abaixo do mínimo de 2.536 kB, e por isso um pedido comum de uma única página, de ordem 0, não podia ser atendido.
 
 Se a soma dos valores de `rss` for bem menor que a RAM, a memória foi consumida em outro lugar. As linhas sobre slabs, `shmem` e páginas fixadas ajudam a descobrir onde. Quando a causa é o limite de um grupo, o relatório diz `Memory cgroup out of memory` e mostra o uso e o limite dele, em vez da situação da máquina.
 

@@ -23,6 +23,8 @@ A recuperação de páginas vista até aqui trata de arquivos e da memória dos 
 
 A maior parte eram nomes de arquivos e inodes. Para abrir `/home/ana/foto.jpg`, o kernel precisa encontrar `home`, depois `ana`, depois `foto.jpg`, e cada passo pode exigir uma leitura do disco. Os resultados ficam guardados em objetos chamados **dentries**, e as informações de cada arquivo, em **inodes**. Um comando que percorre o disco inteiro pode criar milhões deles. Descartá-los não perde nada, já que podem ser lidos de novo.
 
+Esses objetos também se prendem uns aos outros. O dentry de `foto.jpg` aponta para o de `ana`, que aponta para o de `home`. Um dentry só pode ser liberado se nenhum outro depender dele, e o inode só sai depois dos dentries que o utilizam. É o tipo de regra que o SLUB desconhece, e que só o sistema de arquivos pode aplicar.
+
 ## O acordo
 
 O SLUB não tem como escolher esses objetos por conta própria, porque não sabe quem os usa nem como desligá-los das estruturas em que estão. Cada dono, então, registra um **shrinker**, formado por duas funções. A primeira informa quantos objetos poderiam ser liberados, e a segunda libera a quantidade pedida.
@@ -53,6 +55,8 @@ total_scan = min(total_scan, (2 * freeable));
 
 O total de objetos é dividido por 2 elevado à prioridade, como no caso das páginas. O valor `seeks` representa quanto custa recriar um objeto, e os mais caros recebem um pedido menor. Com o valor padrão, 2, e a prioridade inicial, 12, um cache com um milhão de objetos recebe um pedido de 488.
 
+A conta completa desse exemplo: um milhão dividido por 4.096 dá 244. Multiplicado por 4, dá 976. Dividido por 2, dá 488. Se a primeira volta não bastar e a prioridade cair para 8, o mesmo cache receberá um pedido de 7.812. O `nr` é o que ficou acumulado de voltas anteriores, e o último `min` impede que o acúmulo passe do dobro do que existe.
+
 <Diagram id="lx-shrinker">
 A conversa entre a recuperação e o dono dos objetos.
 </Diagram>
@@ -76,6 +80,8 @@ Se a quantidade calculada for menor que um lote, nada é pedido nessa volta, e a
 ## Do objeto à página
 
 Liberar objetos não é o mesmo que liberar memória. Cada um volta para o seu slab, e a página só é devolvida quando todos os vizinhos também saem. Como os donos escolhem os objetos menos usados, sem saber em que slab estão, os buracos ficam espalhados. A lição sobre slabs parciais mostrou o caso extremo, em que 95% dos objetos foram devolvidos e nenhuma página ficou livre.
+
+A mesma conta da lição sobre slabs parciais se aplica aqui. Um slab de dentries tem 21 objetos. Se metade de todos os dentries for liberada, em posições sem relação entre si, a chance de um slab perder os 21 é de 1 em 2 milhões. Com 90% liberados, a chance é de cerca de 11%. Só perto do fim as páginas começam a voltar em quantidade.
 
 Por isso os slabs reagem devagar. O primeiro milhão de objetos liberados pode render pouco, e o rendimento aumenta conforme os slabs esvaziam. O contador `slabs_scanned` do `/proc/vmstat` mostra quantos objetos foram examinados, e não quanta memória voltou ao buddy.
 

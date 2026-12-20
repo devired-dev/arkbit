@@ -48,6 +48,8 @@ struct freelist_counters {
 
 Os campos `freelist` e `counters` ocupam 16 bytes vizinhos de propósito. O processador tem uma instrução que compara e troca 16 bytes de uma vez, sem possibilidade de interferência de outra CPU. Com ela, o SLUB altera o começo da lista e a contagem ao mesmo tempo, sem precisar de uma trava por slab.
 
+Sem essa instrução, haveria um problema. Suponha que uma CPU retire um objeto em duas etapas: primeiro muda `freelist`, depois muda `inuse`. Se outra CPU olhasse o slab entre as duas, veria uma lista e uma contagem que não combinam. Com a troca única, qualquer CPU vê os valores antigos ou os novos, nunca uma mistura.
+
 ## A lista dentro dos objetos
 
 Um objeto livre não contém nada de útil para ninguém. O SLUB usa 8 bytes dele para guardar o endereço do próximo objeto livre. A ficha aponta para o primeiro, o primeiro aponta para o segundo, e assim até o último, que guarda nulo.
@@ -55,6 +57,10 @@ Um objeto livre não contém nada de útil para ninguém. O SLUB usa 8 bytes del
 <Diagram id="lx-freelist">
 A lista de livres de um slab com seis objetos, dois deles em uso. O ponteiro de cada objeto livre fica no meio dele.
 </Diagram>
+
+Um exemplo com quatro objetos livres, de números 0 a 3, na ordem 2, 0, 3, 1. A ficha aponta para o 2. Dentro do objeto 2 está o endereço do 0, dentro do 0 o do 3, dentro do 3 o do 1, e dentro do 1, nulo. Para entregar um objeto, o SLUB entrega o 2 e copia para a ficha o endereço que estava dentro dele, o do 0. Para receber um objeto de volta, grava nele o endereço que está na ficha e faz a ficha apontar para ele. Nenhuma das duas operações percorre a lista.
+
+A lista não ocupa memória adicional, porque só existe em objetos que ninguém está usando. Quando um objeto é entregue, o novo dono pode escrever por cima do ponteiro.
 
 A posição desses 8 bytes já foi o começo do objeto. Hoje é o meio:
 
@@ -69,6 +75,8 @@ s->offset = ALIGN_DOWN(s->object_size / 2, sizeof(void *));
 
 A razão é defensiva. O erro de programação mais comum em C é escrever um pouco além do fim de um bloco. Se o ponteiro ficasse no começo do objeto, seria a primeira coisa atingida por um erro no vizinho anterior. No meio, o ponteiro só é atingido se a escrita passar do fim do objeto anterior em mais da metade do tamanho de um objeto.
 
+Para o cache `arkbit`, metade de 100 é 50. O arredondamento para baixo, até um múltiplo de 8, dá a posição 48. Um erro precisaria ultrapassar o fim do objeto anterior em mais de 48 bytes para atingir o ponteiro.
+
 ## O ponteiro disfarçado
 
 Quem conseguisse alterar esse ponteiro faria o próximo `kmalloc` devolver um endereço à sua escolha, o que permitiria escrever em qualquer lugar do kernel. Por isso ele não é gravado em claro:
@@ -80,6 +88,10 @@ return (freeptr_t){.v = encoded};
 ```
 
 O endereço é combinado, por meio de um XOR, com um número secreto sorteado para cada cache e com o endereço em que está sendo gravado, com os bytes invertidos. Ao ler, o SLUB repete a operação e obtém o endereço original. Um atacante que sobrescreva o campo sem conhecer o segredo produz um endereço sem sentido, e o kernel causa uma falha ao tentar usá-lo, em vez de entregar o endereço escolhido pelo atacante.
+
+O XOR tem a propriedade de se desfazer quando é aplicado duas vezes. Com números de 4 bits: o endereço `1011`, combinado com o segredo `0110`, vira `1101`, e `1101` combinado outra vez com `0110` volta a ser `1011`. Quem vê só `1101` não descobre o original sem conhecer o segredo.
+
+O endereço em que o valor é gravado também entra na conta para que dois objetos que apontam para o mesmo lugar tenham valores diferentes. Sem isso, um invasor poderia copiar o campo de um objeto para outro, e a cópia seria válida. A inversão dos bytes faz os bits que mais variam no endereço, os mais baixos, embaralharem também a parte alta do resultado.
 
 A gravação faz ainda uma verificação simples. Se um objeto vai apontar para ele mesmo, o mesmo objeto foi devolvido duas vezes seguidas. O kernel trata isso como um erro grave e interrompe a operação:
 
@@ -135,7 +147,13 @@ for (order = min_order; order <= max_order; order++) {
 }
 ```
 
-Para o cache `arkbit`, em uma página sobram 40 bytes, menos que os 256 permitidos, e uma página basta. Se nenhum tamanho satisfizer a regra, a exigência é relaxada para 1/8 e depois 1/4. A `task_struct`, com 11.392 bytes, é um caso extremo: cabem só duas em 8 páginas, e 30% do espaço fica sem uso.
+A variável `rem` é a sobra, o resto da divisão do tamanho do slab pelo tamanho do objeto. O laço aumenta a ordem até que a sobra seja aceitável.
+
+Os dados da lição anterior podem ser conferidos com essa regra. Na máquina virtual, com 4 CPUs, um slab deve ter ao menos 16 objetos. Para o cache de 1.024 bytes, são 16 kB, ou 4 páginas. Para o de 2.048, são 32 kB, ou 8 páginas. Para o de 64, bastaria 1 kB, e uma página é suficiente. Nos três casos a divisão é exata, e não há sobra.
+
+O objetivo da quantidade mínima é reduzir as visitas às estruturas compartilhadas. Quanto mais CPUs, mais pedidos simultâneos, e convém que cada slab renda mais objetos.
+
+Para o cache `arkbit`, em uma página sobram 40 bytes, menos que os 256 permitidos, e uma página basta. Se nenhum tamanho satisfizer a regra, a exigência é relaxada para 1/8, depois 1/4 e por fim 1/2. A `task_struct`, com 11.392 bytes, é um caso extremo: cabem só duas em 8 páginas, e 30% do espaço fica sem uso.
 
 ## O slab é criado
 

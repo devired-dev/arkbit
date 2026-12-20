@@ -50,6 +50,8 @@ local_unlock(&s->cpu_sheaves->lock);
 
 Em dez mil devoluções seguidas, o tempo médio na máquina virtual de teste ficou entre 16 e 27 nanossegundos.
 
+As operações do código são o espelho da alocação. O ponteiro é gravado na posição `size`, e depois `size` aumenta. Por isso um programa que pede e devolve um objeto repetidas vezes recebe sempre o mesmo endereço, sem sair do sheaf principal.
+
 ## Quando o vetor enche
 
 O `__pcs_replace_full_main` procura um sheaf com espaço. Se não há reserva, pega um vazio no barn. Se há um reserva vazio, troca os dois. Se o reserva também está cheio, leva o principal ao barn e recebe um vazio:
@@ -77,6 +79,8 @@ if (!IS_ERR(empty)) {
 }
 ```
 
+O papel do reserva é evitar idas e vindas. Suponha que só existisse o principal, e que ele estivesse cheio. Uma devolução exigiria trocá-lo no barn por um vazio. Se o pedido seguinte fosse de alocação, o vetor estaria vazio, e seria preciso ir ao barn outra vez. Um programa que alternasse as duas operações nesse ponto usaria a trava compartilhada a cada chamada. Com o reserva, a CPU precisa consumir ou encher um sheaf inteiro antes de voltar ao barn.
+
 O barn aceita só 10 sheaves cheios. Acima disso, a CPU precisa esvaziar um deles:
 
 ```c lx="mm/slub.c:5939,0,5941,0,5945,5946,0,5948,5949,5950" {1,3,8}
@@ -93,6 +97,8 @@ if (PTR_ERR(empty) == -E2BIG && allow_spin) {
 ```
 
 É nesse ponto que os objetos voltam de fato para os slabs. O limite define quanta memória pode ficar parada: no máximo dez sheaves por nó e dois ou três por CPU, para cada cache.
+
+Para o cache de 64 bytes, o limite pode ser calculado. Dez sheaves de 60 objetos somam 600 objetos no barn, ou 37,5 kB. Com 12 CPUs, cada uma com dois sheaves cheios, são mais 1.440 objetos, ou 90 kB. É um gasto pequeno para um cache, mas ele se repete em centenas deles.
 
 ## De volta ao slab
 
@@ -116,6 +122,8 @@ Ao esvaziar um sheaf, o SLUB agrupa os objetos que pertencem ao mesmo slab e dev
 ```
 
 O grupo é colocado na frente da lista de livres do slab. Para isso, o último objeto do grupo passa a apontar para o objeto que era o primeiro da lista, e o campo `freelist` passa a apontar para o primeiro objeto do grupo. A contagem diminui. Tudo é gravado com uma única operação atômica. Se outra CPU alterou o slab nesse intervalo, a operação falha, e o laço recomeça com os valores novos.
+
+Um exemplo: o slab tem a lista 5 → 8 e 4 objetos em uso. Chega um grupo com os objetos 2 e 7, ligados nessa ordem. O 7, último do grupo, passa a apontar para o 5. A ficha passa a apontar para o 2. A lista resultante é 2 → 7 → 5 → 8, e o `inuse` cai de 4 para 2. O tamanho do grupo não altera o trabalho na ficha, que é sempre uma única operação.
 
 Na maior parte das vezes isso é tudo, e nenhuma trava foi usada. A condição com `inuse` e `was_full` identifica os dois casos em que o slab muda de categoria:
 
@@ -150,6 +158,8 @@ slab_empty:
 ```
 
 Esse limite vale 5 para a maioria dos caches. Sem ele, um programa que cria e destrói um objeto por vez poderia fazer o kernel criar e desfazer o mesmo slab sem parar.
+
+O código contém os dois desfechos. No primeiro `if`, o slab ficou vazio, e o nó já tem parciais suficientes: ele vai para `slab_empty`, sai da lista se estava nela, e o `discard_slab` devolve as páginas. No segundo, o slab estava cheio e agora tem um objeto livre: ele entra no fim da lista. Nos demais casos, o slab já estava na lista e continua nela.
 
 ## O que é apagado
 

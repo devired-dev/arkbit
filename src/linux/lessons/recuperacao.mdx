@@ -53,9 +53,13 @@ do {
 } while (sc.priority >= 1);
 ```
 
+No primeiro laço, a thread dorme em `kswapd_try_to_sleep` e acorda quando um pedido a chama. No segundo, `pgdat_balanced` verifica se já há memória livre suficiente, e nesse caso o trabalho termina. Se não há, `kswapd_shrink_node` recupera páginas. Se a volta examinou páginas suficientes e recuperou ao menos uma, a prioridade é mantida. Nos outros casos, diminui, e a volta seguinte examina mais páginas.
+
 ## A prioridade
 
 O número `priority` controla o esforço. Ele começa em 12, e cada volta examina uma fração das páginas igual ao total dividido por 2 elevado à prioridade. Na primeira volta, a fração é de 1 página em cada 4.096. Se as páginas examinadas não renderem o suficiente, a prioridade diminui, e a fração dobra. Quando chega perto de zero, o kernel examina tudo.
+
+Com números: em um nó com 4 milhões de páginas recuperáveis, a primeira volta examina cerca de mil. Na prioridade 10, são 4 mil. Na 6, 64 mil. Na 2, um milhão. Só na prioridade 0, a que a recuperação direta pode chegar, seriam examinadas todas.
 
 Essa progressão serve para gastar pouco quando há muitas páginas fáceis e, ao mesmo tempo, dar a garantia de que todas serão examinadas antes de o kernel desistir.
 
@@ -117,6 +121,8 @@ if (folio_batch_add(&free_folios, folio) == 0) {
 
 As páginas são devolvidas em lotes, e a limpeza da TLB também. Retirar a tradução de 31 páginas e avisar as outras CPUs uma só vez custa muito menos do que avisar a cada página.
 
+A condição `__remove_mapping` é a última verificação. Entre a escolha da página e esse ponto, alguém pode ter começado a usá-la. A função confere se as únicas referências são as esperadas e, se houver outra, desiste. A página vai para `keep_locked` e volta para a lista. Só depois disso ela é contada como recuperada.
+
 ## O custo medido
 
 O teste com 512 MB de RAM e uma área de swap mostra o quanto o kernel consegue esticar a memória. O programa escreveu em 600 MB e terminou em 650 milissegundos:
@@ -132,9 +138,11 @@ páginas recuperadas                    56.778
 
 Pouco mais da metade das páginas examinadas foi recuperada. Essa proporção é um bom indicador de saúde. Quando ela cai muito, o kernel está examinando muitas páginas para encontrar poucas que possam sair, e quase tudo na memória está em uso.
 
+Os números também se explicam entre si. O programa precisava de 600 MB, e a RAM disponível para ele era de cerca de 390. A diferença de 209 MB corresponde a 53.504 páginas de 4 kB na área de swap. Foram gravadas 57.041, um pouco mais, provavelmente porque páginas de outros processos da máquina também foram retiradas. Só 521 foram lidas de volta: o programa escrevia em sequência e não relia o que já havia escrito. Um programa que voltasse ao começo depois de terminar precisaria de quase todas.
+
 ## O limite da utilidade
 
-Se a soma do que todos os programas usam ao mesmo tempo for maior que a RAM, nenhuma escolha de página funciona. Cada página retirada é pedida de volta logo em seguida, e o sistema gasta o tempo trocando páginas. Essa condição se chama **thrashing**. A máquina parece travada, embora continue trabalhando.
+Se a soma do que todos os programas usam ao mesmo tempo for maior que a RAM, nenhuma escolha de página funciona. Cada página retirada é pedida de volta logo em seguida, e o sistema gasta o tempo retirando e trazendo de volta as mesmas páginas. Essa condição se chama **thrashing**. A máquina parece travada, embora continue trabalhando.
 
 Para reconhecê-la, o kernel mede quanto tempo os programas passam esperando por memória, informação chamada de **PSI**, de *pressure stall information*. O arquivo `/proc/pressure/memory` mostra a porcentagem do tempo em que alguma tarefa esteve parada, nos últimos 10, 60 e 300 segundos. Programas como o `systemd-oomd` leem esse número e encerram serviços antes que o computador pare de responder.
 

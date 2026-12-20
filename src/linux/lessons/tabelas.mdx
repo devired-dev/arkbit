@@ -23,6 +23,8 @@ A tradução precisa responder a uma pergunta: a qual página física correspond
 
 O processador usa uma árvore. A primeira tabela divide o espaço em 512 partes de 512 GB e, para cada uma, guarda o endereço de outra tabela, que divide aquela parte em 512 pedaços menores. São quatro níveis até chegar a uma página de 4 kB. Quando uma parte inteira do espaço não é usada, a entrada dela fica vazia, e nenhuma tabela abaixo precisa existir.
 
+A economia pode ser calculada. Um processo que usa uma única página precisa de uma tabela em cada nível, ou seja, quatro tabelas de 4 kB. São 16 kB, e não 512 GB. Se ele usar outra página, vizinha da primeira, as mesmas quatro tabelas bastam, porque a última tem 512 entradas. O consumo só cresce quando os endereços se espalham: uma página isolada em cada região de 512 GB exigiria três tabelas novas por página.
+
 <Diagram id="lx-walk">
 A tradução do endereço `7f66b514b07b`. Cada tabela é escolhida pela anterior, e cada índice sai do próprio endereço.
 </Diagram>
@@ -48,6 +50,18 @@ Os nomes são os que o kernel usa para os quatro níveis. O código que calcula 
 ```c lx="include/linux/pgtable.h:71"
 #define pgd_index(a)  (((a) >> PGDIR_SHIFT) & (PTRS_PER_PGD - 1))
 ```
+
+O deslocamento (`>>`) elimina os bits que ficam abaixo do índice. A operação `&` com 511, que é `PTRS_PER_PGD - 1`, mantém só os 9 bits mais baixos do que restou.
+
+A mesma conta pode ser feita no papel. Sem os três últimos dígitos, que são a posição na página, sobra `7f66b514b`. Em binário, e separado em grupos de 9 bits:
+
+```text
+7f66b514b  =  011111110  110011010  110101000  101001011
+                 254        410        424        331
+                 PGD        PUD        PMD        PTE
+```
+
+Os índices não aparecem diretamente no número em hexadecimal porque cada dígito representa 4 bits, e os grupos têm 9.
 
 Com 57 bits de endereço há um quinto nível, o P4D, entre o PGD e o PUD. O código do kernel sempre passa por ele, e nas máquinas de quatro níveis essa etapa não faz nada.
 
@@ -76,6 +90,8 @@ return handle_pte_fault(&vmf);
 
 As funções terminadas em `_alloc` devolvem a tabela do nível seguinte e, se ela ainda não existir, criam uma. Criar uma tabela exige uma página física, e por isso qualquer dessas funções pode falhar por falta de memória. A árvore cresce à medida que o processo usa endereços novos, e o custo disso aparece no campo `VmPTE` de `/proc/<pid>/status`. No teste da primeira lição, escrever em mil páginas seguidas aumentou esse valor em 12 kB, ou três tabelas. Cada tabela do último nível cobre 2 MB, e por isso 1 GB em uso exige cerca de 2 MB só de tabelas.
 
+Para uma falta no endereço do exemplo, em um processo que ainda não usou nada naquela região, a sequência é esta. O `pgd_offset` calcula a posição da entrada 254 na primeira tabela. O `pud_alloc` encontra essa entrada vazia, pede uma página zerada, grava o endereço dela na entrada 254 e devolve a posição da entrada 410 na tabela nova. O `pmd_alloc` faz o mesmo um nível abaixo. A tabela do último nível é criada em seguida, e `handle_pte_fault` recebe a posição da entrada 331, que é onde a tradução será escrita. Na próxima falta em uma página vizinha, todas as tabelas já existem, e as mesmas funções só calculam posições.
+
 ## O que há em uma entrada
 
 Uma entrada tem 64 bits. Os do meio guardam o número da página física, e os das pontas guardam permissões e marcas:
@@ -98,6 +114,22 @@ As marcas têm nomes no código do kernel:
 ```
 
 Duas delas são escritas pelo processador. Em qualquer acesso a um endereço da página, o processador liga o bit `ACCESSED`. Se o acesso for uma escrita, liga também o bit `DIRTY`. O kernel consulta e apaga esses bits para descobrir quais páginas estão em uso, e toda a parte 5 depende disso.
+
+Uma entrada completa pode ser lida à mão. O valor `8000000003c57067` descreve a página do exemplo, com permissão de leitura e escrita:
+
+```text
+8000000003c57067
+8                  bit 63 ligado: o conteúdo não pode ser executado
+ 00000000          bits sem uso neste caso
+         3c57      o número da página física
+             067   0000 0110 0111
+                   bits 0, 1 e 2: presente, permite escrita, permite programas
+                   bits 5 e 6: foi acessada, foi alterada
+```
+
+O endereço de uma página física sempre termina em três zeros hexadecimais, porque as páginas começam em múltiplos de 4.096. As tabelas não precisam guardar esses zeros, e o espaço deles é ocupado pelas marcas.
+
+As permissões valem em todos os níveis. As entradas das três primeiras tabelas também têm os bits de escrita e de acesso por programas, e o processador só permite um acesso se todas as entradas do caminho permitirem. O kernel costuma deixar as primeiras permissivas e controlar o acesso na última.
 
 O bit `PRESENT` decide se a entrada vale. Se ele estiver desligado, o processador gera uma falta de página e ignora os outros 63 bits. O kernel aproveita esse espaço para as próprias anotações, como a posição da área de swap em que o conteúdo da página foi gravado.
 

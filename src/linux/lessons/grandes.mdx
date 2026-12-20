@@ -23,6 +23,8 @@ Na tradução de um endereço, a entrada do terceiro nível normalmente aponta p
 
 Uma página de 2 MB equivale a 512 das comuns, que precisam ser vizinhas na memória física e começar em um endereço múltiplo de 2 MB. Em troca dessa exigência, há três ganhos: uma única entrada na TLB cobre 2 MB, a tradução faz uma leitura a menos, e a entrega de 2 MB custa uma falta em vez de 512.
 
+O ganho nas tabelas também pode ser calculado. Para 1 GB em páginas de 4 kB são necessárias 262.144 entradas, distribuídas em 512 tabelas do último nível, que ocupam 2 MB. Com páginas de 2 MB, bastam 512 entradas em uma única tabela do terceiro nível, e as do último nível deixam de existir.
+
 ## Huge pages transparentes
 
 O Linux oferece essas páginas de duas formas. A mais antiga, o hugetlbfs, separa uma quantidade fixa quando o sistema liga, e os programas precisam pedi-las de modo explícito. Bancos de dados e máquinas virtuais usam essa opção. A segunda forma é automática e se chama **THP**, de *transparent huge pages*. Nela, o kernel decide sozinho quando usar uma página de 2 MB.
@@ -39,6 +41,10 @@ if (pmd_none(*vmf.pmd) &&
         return ret;
 }
 ```
+
+O teste `pmd_none` garante que nada naquele trecho foi usado ainda. Se uma única página de 4 kB já tivesse sido entregue, a entrada do terceiro nível apontaria para uma tabela, e não haveria como substituí-la por uma página grande sem copiar o conteúdo. A `thp_vma_allowable_order` confere se a região contém o bloco de 2 MB inteiro, alinhado, e se a configuração permite.
+
+O alinhamento reduz as oportunidades. Uma região de 3 MB que começa no meio de um bloco pode não conter nenhum bloco completo de 2 MB, ou conter só um. Alocadores que pretendem aproveitar as páginas grandes pedem regiões maiores e já alinhadas.
 
 A tentativa pode falhar, porque depende de haver 512 páginas livres vizinhas. Nesse caso, o retorno `VM_FAULT_FALLBACK` faz o código seguir pelo caminho normal, com uma página de 4 kB.
 
@@ -65,6 +71,10 @@ O arquivo `/sys/kernel/mm/transparent_hugepage/enabled` aceita três valores:
 </Terms>
 
 A opção `always` pode ser ruim. Um programa que aloca muitos objetos pequenos e espalhados escreve um pouco em cada trecho de 2 MB, e cada trecho passa a ocupar os 2 MB inteiros. A devolução também fica difícil, porque uma página de 2 MB só pode ser liberada inteira, ou dividida antes. Vários bancos de dados recomendam desligar o THP por causa dessas variações de consumo e de tempo de resposta.
+
+Um caso extremo mostra o risco. Um programa cria mil objetos de 100 bytes e, pelo modo como foram alocados, cada um fica em um trecho diferente de 2 MB. Os dados somam 100 kB. Com páginas de 4 kB, o programa ocupa mil páginas, cerca de 4 MB. Com páginas de 2 MB, ocupa 2.000 MB. O exemplo é exagerado, mas uma versão moderada dele ocorre em programas que rodam por meses, liberam a maior parte da memória e ficam com poucos objetos em cada trecho.
+
+O ganho também depende do uso. Um programa que percorre grandes vetores aproveita quase todos os bytes de cada página e sofre menos falhas de TLB. Um que faz acessos pequenos e concentrados em poucos megabytes já cabia na TLB e não ganha quase nada. O padrão `madvise` deixa a decisão com quem conhece o programa.
 
 ## A thread que junta páginas
 

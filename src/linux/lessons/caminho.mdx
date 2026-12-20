@@ -25,6 +25,8 @@ Por isso os programas trabalham com outra numeração, a dos **endereços virtua
 
 A tradução não é feita byte a byte. A memória é dividida em blocos de 4.096 bytes, chamados **páginas**, e cada página virtual é associada a uma página física. Quase tudo nesta trilha é contado em páginas.
 
+Dividir a memória em páginas traz três vantagens. A primeira é o tamanho dos registros: anotar o destino de cada byte exigiria mais memória do que os próprios dados, enquanto uma página precisa de uma anotação só. A segunda é que os endereços podem ser vizinhos sem que as páginas físicas sejam. Um vetor de 1 MB ocupa 256 páginas virtuais seguidas, e cada uma pode estar em um ponto diferente da RAM. O programa percorre o vetor sem perceber. A terceira é que cada página pode ter as suas próprias permissões, de modo que o código de um programa pode ser executado, mas não alterado.
+
 ## O pedido de um programa
 
 Em C, um programa pede memória com `malloc`. Essa função não faz parte do kernel. Ela pertence à biblioteca C, roda dentro do próprio programa e administra um estoque de memória que já foi obtido antes. Quando o estoque acaba, a biblioteca faz uma **chamada de sistema**, ou seja, transfere a execução para o kernel com um pedido. Para memória, as chamadas são `brk` e `mmap`.
@@ -46,6 +48,16 @@ depois do mmap de 1 GB       10 µs  1.051.172 kB     1.856 kB
 
 A entrega acontece no primeiro acesso. O processador tenta traduzir o endereço, não encontra uma página associada a ele e interrompe o programa. Essa interrupção se chama **page fault**, ou falta de página. O kernel então procura uma página física livre, preenche essa página com zeros, associa a página ao endereço e devolve o controle ao programa, que repete a mesma instrução sem saber que foi interrompido. Nesse teste, as mil escritas causaram mil faltas.
 
+Vale acompanhar um caso completo, com valores inventados. Um programa executa `char *p = malloc(200000)` e depois `p[5000] = 'a'`:
+
+1. O `malloc` vê que o pedido é grande e chama `mmap`. O kernel escolhe uma faixa livre, por exemplo a que começa em `0x7f0000000000`, e anota que ela pertence ao processo. Nenhuma página física foi usada.
+2. O programa escreve em `p[5000]`. O byte 5.000 fica na segunda página da faixa, porque a primeira vai do byte 0 ao 4.095.
+3. O processador procura a tradução dessa segunda página, não encontra e causa uma falta.
+4. O kernel consulta as suas anotações e confirma que o endereço pertence ao processo. Ele pede uma página ao alocador, apaga o conteúdo e anota a tradução.
+5. O processador repete a escrita, que agora funciona.
+
+No fim, o programa reservou 49 páginas virtuais e ocupa uma página física. As outras 48 só serão entregues se ele escrever nelas. É por essa razão que existem duas medidas de consumo, e que olhar apenas o `VmSize` leva a conclusões erradas.
+
 ## O alocador de páginas
 
 Nos dois caminhos do diagrama, as páginas físicas vêm do mesmo lugar: o **alocador de páginas**, conhecido pelo nome do método que usa, **buddy**. Ele sabe quais páginas da RAM estão livres e as entrega em blocos de 1, 2, 4, 8 páginas e assim por diante, até 1.024.
@@ -66,6 +78,10 @@ kmalloc(8193)  -> 16.384 bytes, direto do alocador de páginas
 ```
 
 Essa saída veio de um pequeno módulo carregado no kernel 7.3. O SLUB arredonda cada pedido para um dos tamanhos que mantém prontos, e o que passa de 8 kB vai direto ao buddy. Na máquina usada nesta trilha, com 16 GB de RAM, os objetos do SLUB ocupavam 2 GB no momento da medição.
+
+A comparação entre os dois alocadores ajuda a separar os papéis. O buddy só trabalha com páginas inteiras e não sabe o que será guardado nelas. O SLUB pede páginas ao buddy, divide cada uma em objetos e atende milhões de pedidos pequenos. Um pedido de 64 bytes quase nunca chega ao buddy, porque o SLUB costuma ter objetos desse tamanho já prontos. O buddy só é procurado quando o SLUB fica sem objetos, e um único slab de 4 kB rende 64 deles.
+
+Há uma segunda diferença importante entre o caminho do programa e o do kernel. O `mmap` promete memória e entrega depois. O `kmalloc` entrega na hora: quando ele retorna, o objeto já ocupa RAM. O kernel não usa a entrega adiada para si porque muitos trechos dele não podem ser interrompidos por uma falta de página. Um exemplo é o próprio código que trata as faltas.
 
 ## Memória que volta
 

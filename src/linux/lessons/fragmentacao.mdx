@@ -23,6 +23,8 @@ Duas máquinas podem ter a mesma quantidade de memória livre e capacidades muit
 
 Ela surge naturalmente. Um computador recém-ligado tem quase toda a memória em blocos de 4 MB. Conforme programas abrem e fecham, páginas de vida longa ficam presas em pontos aleatórios, e cada uma delas impede a união de tudo à sua volta. Basta uma página ocupada a cada 2 MB para que nenhuma página grande possa ser criada.
 
+A intuição engana nesse ponto. Suponha que 1% das páginas esteja ocupado, em posições sorteadas. Parece que quase tudo está disponível. Mas um bloco de 2 MB precisa de 512 páginas livres, e a chance de nenhuma delas ter sido sorteada é de 0,99 elevado a 512, ou cerca de 0,6%. Com 99% da memória livre, apenas um bloco em cada 170 poderia ser usado. Daí a importância de concentrar as páginas ocupadas, em vez de apenas reduzir o número delas.
+
 <Diagram id="lx-frag">
 A mesma memória em quatro momentos. Cada quadrado é uma página, e cada linha é um bloco que poderia ser inteiro.
 </Diagram>
@@ -64,6 +66,8 @@ As páginas fixas estavam concentradas em 16 trechos, e os outros 230 podiam ser
 
 ## Quando um tipo acaba
 
+O ganho pode ser visto com a mesma conta. Suponha que existam 5.000 páginas fixas. Se elas estivessem espalhadas, poderiam inutilizar 5.000 blocos de 2 MB, ou quase 10 GB. Reunidas, cabem em 10 blocos. A quantidade de memória ocupada é a mesma nos dois casos.
+
 A separação por tipo é uma preferência, e não uma regra. Se não há página livre nos trechos do tipo pedido, o kernel usa um trecho de outro tipo. A tabela diz em que ordem tentar:
 
 ```c lx="mm/page_alloc.c:1933,1934,1935,1936,1937" {2,3,4}
@@ -103,6 +107,18 @@ while ((ret = compact_finished(cc)) == COMPACT_CONTINUE) {
 ```
 
 Copiar a página é a parte simples. Antes disso, é preciso localizar todas as entradas de tabelas que apontam para ela, trocá-las por uma marca de "em migração" e limpar a TLB. Se um programa tentar usar a página nesse intervalo, sofre uma falta e espera. A busca pelas entradas é explicada na lição sobre swap.
+
+No laço, `isolate_migratepages` é o primeiro marcador: avança e separa um grupo de páginas móveis. O `migrate_pages` move o grupo, e a função `compaction_alloc`, passada como argumento, é o segundo marcador, que fornece as páginas de destino. O `compact_finished` é consultado a cada volta e encerra o trabalho quando os marcadores se encontram ou quando já existe um bloco do tamanho pedido.
+
+Uma execução pequena, com 8 páginas em que M é móvel, F é fixa e o ponto é uma página livre:
+
+```text
+início                 M . F M . M . .
+move a primeira        . . F M . M . M
+move a segunda         . . F . . M M M
+```
+
+Os marcadores se encontram, e o trabalho termina. As páginas livres passaram a formar grupos maiores, mas a página fixa continua na terceira posição e limita o tamanho do bloco que pode surgir ali.
 
 A compactação ocorre em dois momentos. Na forma direta, quem pediu o bloco faz o trabalho, e o pedido pode levar milissegundos. Uma thread chamada `kcompactd` faz o mesmo em segundo plano. Os contadores do computador usado nas medições, depois de um período de uso normal:
 

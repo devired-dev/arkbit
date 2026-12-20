@@ -36,6 +36,10 @@ Node 0, zone Normal    332  7154  8225  3388   872   436   243   102    49   181
 
 Um pedido também é feito em ordens. Quem precisa de 5 páginas pede ordem 3 e recebe 8.
 
+A escolha de potências de dois é o que torna o método simples. Todo bloco pode ser cortado em dois iguais, e os dois pedaços ainda são tamanhos válidos. Se fossem permitidos blocos de qualquer tamanho, seria preciso guardar o começo e o fim de cada um e procurar vizinhos que se encaixassem. O preço é o arredondamento, tratado no fim da lição.
+
+A saída acima também pode ser convertida em memória. Na zona Normal, há 332 blocos de 1 página, 7.154 de 2 e assim por diante. Os 4 blocos de ordem 10 somam 16 MB. A soma de cada quantidade multiplicada pelo tamanho do seu bloco dá o total de memória livre da zona.
+
 ## Dividir
 
 Para atender um pedido, o kernel procura na lista da ordem pedida. Se ela estiver vazia, passa para a seguinte, até achar um bloco:
@@ -56,6 +60,8 @@ for (current_order = order; current_order < NR_PAGE_ORDERS; ++current_order) {
 return NULL;
 ```
 
+O `order` é o tamanho pedido, e `current_order` é o tamanho em exame, que começa igual e aumenta. Cada posição do vetor `free_area` contém as listas de uma ordem. Quando `get_page_from_free_area` encontra um bloco, `page_del_and_expand` o retira da lista e corta o que for maior que o pedido. Se o laço termina sem achar nada, não há na zona um bloco suficiente desse tipo, e a função devolve `NULL`.
+
 Um bloco maior que o necessário é cortado ao meio, repetidas vezes. A cada corte, uma das metades vai para a lista de blocos livres da sua ordem, e a outra é cortada de novo, até que tenha o tamanho pedido:
 
 ```c lx="mm/page_alloc.c:1717,0,1720,1721,1722,0,1734,1735,0,1737" {3,5,7}
@@ -70,6 +76,8 @@ while (high > low) {
 // ...
 }
 ```
+
+No código, `high` é a ordem do bloco encontrado e `low` a do pedido. A cada volta, `size` cai à metade, e `&page[size]` é a primeira página da metade de cima, que vai para a lista. A variável `page` nunca muda, porque a metade de baixo é sempre a que continua sendo cortada.
 
 Se o pedido é de 1 página e só há um bloco de 16, sobram, depois dos cortes, um bloco de 8, um de 4, um de 2 e um de 1. Todos ficam disponíveis para os próximos pedidos.
 
@@ -90,6 +98,8 @@ __find_buddy_pfn(unsigned long page_pfn, unsigned int order)
     return page_pfn ^ (1 << order);
 }
 ```
+
+O símbolo `^` é a operação ou-exclusivo, que inverte no primeiro número os bits ligados no segundo. Como `1 << order` tem um único bit ligado, só esse bit muda. Se estava desligado, o parceiro está logo acima. Se estava ligado, o parceiro está logo abaixo.
 
 Um exemplo: entre os blocos de ordem 1, que têm 2 páginas, o que começa na página 8 e o que começa na página 10 são parceiros um do outro. Para saber se o parceiro está livre, basta consultar a ficha dele:
 
@@ -127,6 +137,18 @@ __add_to_free_list(page, zone, order, migratetype, to_tail);
 ```
 
 O parceiro é retirado da lista, o número do bloco combinado sai de um `&` entre os dois, e a ordem sobe. Quando não há mais parceiro livre, o bloco entra na lista da ordem a que chegou. No pior caso são dez repetições, e por isso tanto a entrega quanto a devolução têm custo limitado, seja qual for o tamanho da memória.
+
+Um caso completo: as páginas 8 a 15 estão livres, com exceção da 12, que acaba de ser devolvida.
+
+```text
+ordem   bloco     parceiro         o parceiro está livre?     resultado
+  0     12        12 ^ 1 = 13      sim, bloco de 1 página     bloco 12, de 2
+  1     12        12 ^ 2 = 14      sim, bloco de 2 páginas    bloco 12, de 4
+  2     12        12 ^ 4 = 8       sim, bloco de 4 páginas    bloco 8, de 8
+  3     8         8 ^ 8 = 0        não                        fim
+```
+
+Na terceira linha, o parceiro está abaixo, e o bloco resultante passa a começar em 8. É para isso que serve o `&`: entre 12 e 8, ele mantém só os bits em comum, e o resultado é o menor dos dois. Uma única página devolvida reconstruiu um bloco de oito em três passos.
 
 ## Experimente
 

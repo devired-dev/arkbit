@@ -58,6 +58,8 @@ while (large_order > order && nr_remaining) {
 
 Cada fracasso reduz o tamanho pedido, até que restem páginas avulsas, obtidas em lotes de até 100. No exemplo, o kernel conseguiu um bloco de quatro e completou com uma página sozinha.
 
+O código pode ser acompanhado com esse pedido de cinco páginas. O logaritmo na base 2 de 5, arredondado para baixo, é 2, e o primeiro pedido é de ordem 2, com 4 páginas. O pedido é atendido, `nr_allocated` passa a 4, e falta uma. Se não houvesse um bloco de 4, `large_order` cairia para 1, e o kernel pediria blocos de 2 páginas.
+
 ## Os passos
 
 Depois de obter as páginas, o `vmalloc` guarda a lista delas e preenche as tabelas:
@@ -75,6 +77,8 @@ area->nr_pages = vm_area_alloc_pages(
 return area->addr;
 ```
 
+A função `__vmap_pages_range` é a que liga os dois lados. Para cada página da lista, ela escreve uma entrada na tabela de páginas do kernel: o primeiro endereço virtual leva à primeira página, o seguinte à segunda, e assim por diante. São as mesmas tabelas de quatro níveis da parte 2. O processador não distingue um endereço do `vmalloc` de um do mapa direto. Em ambos, ele percorre as tabelas e obtém uma página física.
+
 A lista é necessária para a devolução, já que não há outro modo simples de saber quais páginas formam o bloco. Ela própria é alocada com `kmalloc`, ou com outro `vmalloc` se passar de uma página. Os endereços reservados são anotados em uma árvore, e entre um bloco e o seguinte fica uma página sem tradução. Quem escrever além do fim de um bloco cai nela e causa uma falha imediata, em vez de alterar o vizinho.
 
 ## O custo
@@ -89,6 +93,8 @@ vmalloc + vfree       3,1 µs
 A diferença vem das tabelas e, na devolução, da TLB. Como a região do `vmalloc` é igual em todos os processos, desfazer um bloco exige apagar as traduções dele na TLB de todas as CPUs. O kernel não faz isso a cada devolução. Os endereços dos blocos desfeitos ficam acumulados, sem poder ser reutilizados, e depois de certa quantidade uma única limpeza de TLB libera todos eles.
 
 Há ainda um custo no uso. O mapa direto é coberto por páginas de 2 MB e de 1 GB, e poucas entradas da TLB bastam para ele. Um bloco do `vmalloc` costuma usar páginas de 4 kB. Para blocos muito grandes, o kernel pode usar páginas de 2 MB também aqui.
+
+O exemplo de 80 kB dá uma ideia da diferença. O bloco tem 20 páginas e, portanto, 20 traduções. No mapa direto, as 20 páginas vizinhas costumam caber em uma única tradução de 2 MB. Um trecho de código que percorre esse bloco junto com muitos outros dados disputa mais espaço na TLB quando o bloco vem do `vmalloc`.
 
 ## O melhor dos dois
 

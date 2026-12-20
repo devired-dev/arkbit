@@ -25,9 +25,13 @@ O kernel tem uma característica que simplifica o problema: ele cria muitos obje
 
 Essa ideia se chama **alocação por slabs** e foi publicada em 1994, com o sistema operacional SunOS 5.4. Um **slab** é um bloco de uma ou mais páginas dividido em objetos do mesmo tamanho, e um **cache**, neste contexto, é o conjunto de todos os slabs de um tipo. A palavra não tem relação com o cache do processador, que guarda cópias de dados da RAM, nem com o page cache, que guarda o conteúdo de arquivos. O Linux teve três implementações. A primeira se chamava SLAB, e o SLUB chegou em 2007, com estruturas mais simples. Desde a versão 6.8, ele é o único.
 
+Uma comparação mostra a diferença. Suponha uma página com pedidos de 100, 300 e 60 bytes misturados. Quando o de 300 é devolvido, sobra um espaço que serve para um pedido de 200, mas deixa 100 bytes, e depois talvez 40, cada vez mais difíceis de aproveitar. Em uma página dividida em objetos de 192 bytes, a devolução de qualquer um deles abre um espaço que o próximo pedido ocupa por inteiro.
+
+O custo de achar um lugar também muda. No primeiro caso, é preciso examinar os espaços livres até achar um que sirva. No segundo, basta pegar o primeiro da lista, seja qual for.
+
 ## Criar um cache
 
-Um trecho do kernel que usa muitos objetos de um tipo cria o próprio cache, com `kmem_cache_create`, e depois pede e devolve objetos com `kmem_cache_alloc` e `kmem_cache_free`. O computador usado nas medições tinha 524 deles. Uma amostra, com o tamanho de cada objeto e quantos objetos e páginas há em um slab, lidos de `/sys/kernel/slab`:
+Um trecho do kernel que usa muitos objetos de um tipo cria o próprio cache, com `kmem_cache_create`, e depois pede e devolve objetos com `kmem_cache_alloc` e `kmem_cache_free`. O computador usado nas medições tinha 524 deles. A amostra abaixo veio da máquina virtual de teste, que tem 4 CPUs. Ela traz o tamanho de cada objeto e quantos objetos e páginas há em um slab, lidos de `/sys/kernel/slab`. Como a próxima lição explica, o número de páginas pode ser maior em máquinas com mais CPUs:
 
 ```text
 cache            tamanho   objetos   páginas
@@ -54,6 +58,8 @@ return (*b)[index];
 
 Até 192 bytes, uma pequena tabela dá a resposta, porque os tamanhos 96 e 192 quebram a regularidade. Acima disso, o resultado é a próxima potência de dois, e a função `fls` a encontra com uma única instrução do processador, que informa a posição do bit mais alto. Quando o tamanho é uma constante no código, o compilador faz essa conta antes, e nada disso é executado.
 
+Dois exemplos seguem os dois caminhos. Um pedido de 100 bytes é menor que 192, e a tabela responde diretamente: cache de 128. Para 600 bytes, calcula-se `fls(599)`. O número 599 em binário é `1001010111`, tem 10 dígitos, e o resultado é 10. O cache escolhido é o de 2 elevado a 10, ou 1.024. A subtração de 1 existe para os tamanhos exatos: sem ela, um pedido de 1.024 bytes, que tem 11 dígitos em binário, iria para o cache de 2.048.
+
 O efeito do arredondamento foi medido com um módulo que pediu vários tamanhos e perguntou quanto recebeu:
 
 <Diagram id="lx-tamanhos">
@@ -75,6 +81,8 @@ pedido     recebido    páginas do slab
 ```
 
 A diferença entre o que foi pedido e o que foi entregue se chama **fragmentação interna**. Os caches de 96 e 192 existem para reduzi-la nos tamanhos pequenos, que são os mais usados.
+
+O pior caso é pedir um byte a mais que um dos tamanhos. O pedido de 1.025 bytes recebe 2.048, e quase metade fica sem uso. Para um objeto isolado, isso não importa. Para uma estrutura que existirá em um milhão de cópias, são quase 1 GB perdidos, e compensa criar um cache próprio, em que o tamanho do objeto só é arredondado para um múltiplo de 8.
 
 ## Acima de 8 kB
 
@@ -114,6 +122,10 @@ slab_free(s, slab, x, _RET_IP_);
 ```
 
 O ponteiro leva à página, a página leva ao slab e o slab guarda um ponteiro para o cache. Se a página não pertence a um slab, o bloco veio direto do buddy, e a própria ficha informa o tamanho dele. É por esse caminho que o SLUB dispensa cabeçalhos nos objetos.
+
+No código, `virt_to_page` é a conta da lição sobre a ficha de cada página. O ponteiro pode estar no meio da página, porque o deslocamento descarta a posição. O `page_slab` consulta o tipo da página e devolve nulo se ela não pertencer a um slab.
+
+Essa dispensa de cabeçalhos tem uma consequência: o `kfree` precisa receber exatamente o endereço que o `kmalloc` devolveu. Com um ponteiro para o meio do objeto, ele encontraria o cache certo, mas colocaria na lista de livres um endereço que não é o começo de nenhum objeto.
 
 ## O custo
 

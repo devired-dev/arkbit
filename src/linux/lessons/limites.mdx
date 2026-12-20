@@ -44,6 +44,10 @@ zone->_watermark[WMARK_HIGH] = low_wmark_pages(zone) + tmp;
 
 A distância é o maior valor entre um quarto do `min` e 0,1% da zona. Em servidores com centenas de gigabytes, ela costuma ser pequena para cargas que consomem memória em rajadas. A opção `vm.watermark_scale_factor` a aumenta, e com isso a `kswapd` começa a trabalhar mais cedo.
 
+Os três valores podem ser lidos como uma sequência de acontecimentos. A zona tem 240 mil páginas livres, e os programas começam a consumi-las. Ao passar de 20.756 para baixo, nada muda. Em 17.297, a kswapd acorda e começa a trabalhar, enquanto os programas continuam sendo atendidos sem demora. Se ela for mais rápida que o consumo, a quantidade livre sobe até 20.756, e ela dorme. Se for mais lenta, a quantidade cai até 13.838, e a partir daí os programas passam a ajudar.
+
+A kswapd começa em um limite e termina em outro, mais alto, para que não acorde e durma a cada página. Com um limite só, ela recuperaria uma página, dormiria, e o próximo pedido a acordaria de novo.
+
 ## O caminho de um pedido
 
 Quase todos os pedidos são atendidos na primeira tentativa, que exige ficar acima do `low`:
@@ -86,7 +90,9 @@ page = __alloc_pages_direct_compact(gfp_mask, order, alloc_flags, ac,
 page = __alloc_pages_may_oom(gfp_mask, order, ac, &did_some_progress);
 ```
 
-A segunda tentativa aceita descer até o `min`. Se ela falhar, só continuam os pedidos que têm permissão para esperar. Nesses, a própria thread que fez o pedido recupera algumas páginas, tentam juntar páginas livres em blocos maiores e, no fim, chegam a `__alloc_pages_may_oom`, que pode encerrar um processo.
+A primeira etapa só acorda a kswapd e não espera por ela. A variável `can_direct_reclaim` resulta das opções do pedido. Quando é falsa, o código vai para `nopage`, e o pedido falha. O `did_some_progress` informa se alguma página foi recuperada. Enquanto houver progresso, vale a pena repetir, e o kernel só recorre a encerrar um processo quando as tentativas deixam de produzir resultado.
+
+A segunda tentativa aceita descer até o `min`. Se ela falhar, só continuam os pedidos que têm permissão para esperar. Nesses, a própria thread que fez o pedido recupera algumas páginas, tenta juntar páginas livres em blocos maiores e, no fim, chega a `__alloc_pages_may_oom`, que pode encerrar um processo.
 
 ## O que o autor do pedido autoriza
 
@@ -112,6 +118,8 @@ Cada pedido leva um conjunto de opções, as **GFP flags**, de *get free pages*.
 <Term name="GFP_HIGHUSER_MOVABLE">Para páginas de programas. Avisa que a página pode ser mudada de lugar depois.</Term>
 </Terms>
 
+Cada nome é uma soma de permissões menores. O `__GFP_RECLAIM` autoriza tanto acordar a kswapd quanto recuperar memória na própria thread. O `__GFP_IO` autoriza iniciar leituras e gravações, e o `__GFP_FS`, chamar o sistema de arquivos. Comparar `GFP_KERNEL` com `GFP_NOFS` mostra que a única diferença é a ausência do último. O `GFP_ATOMIC` tem só a permissão de acordar a kswapd, sem a de esperar, e recebe em troca o `__GFP_HIGH`, que dá acesso à reserva.
+
 As opções com `NOIO` e `NOFS` evitam um travamento. Suponha que um sistema de arquivos esteja no meio de uma operação, com uma trava já adquirida, e peça memória. Se a recuperação decidisse gravar páginas daquele mesmo sistema de arquivos, precisaria da mesma trava, e a operação esperaria por si mesma para sempre.
 
 ## A reserva
@@ -134,6 +142,8 @@ if (free_pages <= min + z->lowmem_reserve[highest_zoneidx])
 ```
 
 Para esse pedido, o limite `min` é reduzido à metade. Se o pedido também não pode esperar, o resultado ainda perde um quarto. Assim, um `GFP_ATOMIC` é atendido até que reste livre cerca de 37% do `min`. Um processo que está sendo encerrado pelo OOM killer também recebe um desconto, porque precisa de um pouco de memória para terminar e devolver todo o resto.
+
+Com os números da zona Normal, um `GFP_ATOMIC` que não pode esperar reduz o limite de 13.838 para 6.919 e depois para 5.190. Entre 13.838 e 5.190 páginas livres, só pedidos desse tipo são atendidos de imediato. Abaixo de 5.190, até eles falham, e o que resta fica para os processos que estão sendo encerrados e para as threads que estão, elas próprias, recuperando memória.
 
 ## Pedidos que não falham, e os que falham rápido
 

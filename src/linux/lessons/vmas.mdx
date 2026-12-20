@@ -23,6 +23,10 @@ Quando o processador interrompe um programa por falta de página, o kernel preci
 
 A resposta está em outro registro. Para cada faixa de endereços com as mesmas propriedades, o kernel mantém uma estrutura chamada **VMA**, de *virtual memory area*. Cada linha de `/proc/<pid>/maps` é uma delas.
 
+A diferença entre os dois registros pode ser resumida assim. A VMA diz o que o processo **pode** acessar. A tabela de páginas diz o que **já tem** uma página física. Uma região recém-criada de 1 GB tem uma VMA e nenhuma entrada preenchida. A VMA descreve a região inteira em poucas centenas de bytes, e as tabelas só crescem conforme o uso.
+
+Os campos principais aparecem no começo da estrutura:
+
 ```c lx="include/linux/mm_types.h:929,930,0,939,940,0,949,0,983,0,986,0,989,0,991" {1,2,5,7,15}
         unsigned long vm_start;
         unsigned long vm_end;
@@ -53,11 +57,26 @@ struct file * vm_file;      /* File we map to (can be NULL). */
 
 As VMAs de um processo ficam reunidas em uma estrutura maior, a `mm_struct`. Ela também guarda a primeira tabela de páginas, os limites do heap e da pilha e os contadores de memória usada. As threads de um mesmo programa apontam para a mesma `mm_struct`, e é isso que faz com que enxerguem a mesma memória.
 
+Por isso uma thread pode passar a outra um ponteiro simples, sem nenhuma cópia. As duas usam as mesmas VMAs e as mesmas tabelas, e o endereço tem o mesmo significado para ambas. Já dois processos comuns têm uma `mm_struct` cada um, e um ponteiro enviado de um para o outro não teria utilidade. Essa é a principal diferença, para a memória, entre criar uma thread e criar um processo.
+
 Um processo simples tem algumas dezenas de VMAs. Um navegador ou uma máquina virtual Java pode ter milhares. O limite é dado por `vm.max_map_count`, e programas que criam muitas regiões às vezes exigem que ele seja aumentado.
 
 ## Encontrar a região de um endereço
 
 A busca por endereço acontece a cada falta de página, e precisa ser rápida. As VMAs ficam em uma **maple tree**, uma árvore em que cada nó guarda vários limites de intervalo lado a lado. Cada nó ocupa 256 bytes e tem espaço para até 16 entradas. Com tantas entradas por nó, três níveis bastam para milhares de regiões, e cada nível custa poucas leituras de memória.
+
+Para ver como a busca funciona, considere um processo com três regiões, de 100 a 200, de 500 a 600 e de 600 a 900. O nó guarda os limites em ordem e, ao lado de cada intervalo, o ponteiro para a VMA ou nulo:
+
+```text
+até 99      nulo
+100 a 199   VMA do código
+200 a 499   nulo
+500 a 599   VMA dos dados
+600 a 899   VMA do heap
+900 ou mais nulo
+```
+
+Para encontrar o endereço 650, basta percorrer os limites até o primeiro que seja maior que ele. Para o endereço 300, o resultado é nulo, e o kernel conclui que ele não pertence a ninguém. Os espaços vazios também ficam registrados, e por isso a mesma árvore responde onde cabe uma região nova.
 
 Antes da versão 6.1, o kernel usava uma árvore binária junto com uma lista. A troca teve um segundo motivo além da velocidade: a maple tree pode ser lida enquanto outra CPU a altera. Isso permitiu remover um ponto de disputa antigo.
 
@@ -83,6 +102,8 @@ if (unlikely(address < vma->vm_start || address >= vma->vm_end)) {
 // ...
 return vma;
 ```
+
+A função `mas_walk` faz a busca na árvore. A `vma_start_read` tenta obter o direito de leitura sobre a VMA encontrada. Várias faltas podem ter esse direito ao mesmo tempo, porque entregar páginas não altera a região. Quem quer mudar os limites ou as permissões precisa esperar que todas terminem.
 
 Entre achar a VMA e travá-la, outra CPU pode tê-la removido ou encolhido. Por isso o endereço é conferido de novo depois da trava. O `rcu_read_lock` garante que a memória da estrutura não será reaproveitada enquanto o código olha para ela. Se algo der errado em qualquer ponto, a função retorna `NULL`, e a falta é tratada do modo antigo, com a trava do espaço inteiro.
 
@@ -121,6 +142,10 @@ return true;
 ```
 
 As duas VMAs precisam ter as mesmas permissões e, se vierem de um arquivo, o mesmo arquivo, com o trecho de uma terminando onde o da outra começa. Se a união for possível, a VMA vizinha é esticada e nenhuma estrutura nova é criada. Sem isso, um programa que cresce aos poucos acumularia milhares de registros para descrever uma região contínua.
+
+O resultado de `mprotect` nas páginas do meio também segue dessa regra. Uma VMA só guarda um conjunto de permissões. Se parte das páginas muda, a região precisa ser cortada nos dois pontos em que a permissão deixa de ser a mesma, e surgem três. Quando a permissão volta, as três passam a satisfazer as exigências e são unidas. O conteúdo das páginas não é tocado em nenhum dos passos. O que muda são os registros e os bits de permissão nas tabelas.
+
+Esse comportamento explica um erro que intriga quem o vê pela primeira vez. Um programa que alterna permissões de página em página pode chegar ao limite de 65.530 regiões, e a chamada `mmap` passa a falhar com "memória insuficiente", embora haja RAM de sobra.
 
 ## Quando o endereço não pertence a ninguém
 
