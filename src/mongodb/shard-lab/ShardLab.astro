@@ -1,0 +1,58 @@
+---
+import '~/lesson/lab.css';
+---
+<ark-shard-lab class="lab">
+  <div class="lab-ops" role="group" aria-label="Chave de sharding">
+    <button type="button" data-key="id" aria-pressed="true"><code>_id</code> crescente</button>
+    <button type="button" data-key="hash" aria-pressed="false">hash do <code>_id</code></button>
+    <button type="button" data-key="cliente" aria-pressed="false"><code>cliente</code></button>
+  </div>
+  <div class="lab-ops" role="group" aria-label="Ações">
+    <button type="button" data-do="insert">Inserir 30</button>
+    <button type="button" data-do="balance">Balancear</button>
+    <button type="button" data-do="id">Buscar por <code>_id</code></button>
+    <button type="button" data-do="cliente">Buscar por <code>cliente</code></button>
+  </div>
+  <ul class="shard-cols" data-cols></ul>
+  <p class="shard-note" aria-live="polite" data-note></p>
+</ark-shard-lab>
+<style is:global>
+  .prose .shard-cols { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin: 0; padding: 18px 20px; list-style: none; border-bottom: 1px solid var(--line); }
+  .prose .shard-cols > li { min-height: 190px; margin: 0; padding: 12px; border: 2px solid var(--line); }
+  .prose .shard-cols > li.asked { border-color: var(--ivory); }
+  .prose .shard-cols strong { display: block; color: var(--head); font-size: 16px; }
+  .shard-cols small { display: block; margin-bottom: 8px; color: var(--muted); font-size: 15px; }
+  .shard-cols p { display: flex; flex-wrap: wrap; gap: 2px; }
+  .prose .shard-cols p { margin: 0 0 6px; padding: 4px; background: #0b1430; min-height: 18px; }
+  .shard-cols i { width: 10px; height: 10px; background: #2a5bd0; }
+  .shard-cols i.new { background: var(--accent); }
+  .prose .shard-note { max-width: none; min-height: 6.6em; margin: 0; padding: 16px 20px; color: var(--head); font-size: 17px; line-height: 1.55; }
+  @media (max-width: 640px) { .prose .shard-cols { gap: 6px; padding-inline: 12px; } .prose .shard-cols > li { padding: 8px 6px; } .prose .shard-note { min-height: 12em; padding-inline: 12px; } }
+</style>
+<script>
+  import { SHARDS, balance, canInsert, count, find, insert, start, type Key, type State } from './engine';
+  customElements.define('ark-shard-lab', class extends HTMLElement {
+    state: State = start();
+    connectedCallback() {
+      this.addEventListener('click', (e) => {
+        const b = (e.target as HTMLElement).closest<HTMLElement>('button');
+        if (!b) return;
+        const act = b.dataset.do;
+        this.state = b.dataset.key ? start(b.dataset.key as Key) : act === 'insert' ? insert(this.state) : act === 'balance' ? balance(this.state) : find(this.state, act as 'id' | 'cliente');
+        this.draw();
+      });
+      this.draw();
+    }
+    draw() {
+      const s = this.state, fresh = s.next - 30, off = (k: string, v: boolean) => { this.querySelector<HTMLButtonElement>(`[data-do=${k}]`)!.disabled = v; };
+      this.querySelectorAll<HTMLElement>('[data-key]').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.key === s.key)));
+      off('insert', !canInsert(s));
+      for (const k of ['balance', 'id', 'cliente']) off(k, s.next === 1);
+      this.querySelector('[data-cols]')!.innerHTML = Array.from({ length: SHARDS }, (_, i) => {
+        const mine = s.chunks.filter((c) => c.shard === i);
+        return `<li class="${s.asked.includes(i) ? 'asked' : ''}"><strong>shard ${i + 1}</strong><small>${count(s, i)} docs, ${mine.length} ${mine.length === 1 ? 'faixa' : 'faixas'}</small>${mine.map((c) => `<p>${c.docs.map((d) => `<i class="${d.id >= fresh ? 'new' : ''}"></i>`).join('')}</p>`).join('')}</li>`;
+      }).join('');
+      this.querySelector('[data-note]')!.textContent = s.note;
+    }
+  });
+</script>

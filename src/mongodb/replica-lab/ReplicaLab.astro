@@ -1,0 +1,68 @@
+---
+import '~/lesson/lab.css';
+---
+<ark-replica-lab class="lab">
+  <div class="lab-ops" role="group" aria-label="Ações">
+    <button type="button" data-do="write">Escrever no primário</button>
+    <button type="button" data-do="copy">Replicar</button>
+    <button type="button" data-do="cut">Isolar o primário</button>
+    <button type="button" data-do="old">Escrever no isolado</button>
+    <button type="button" data-do="elect">Esperar 10 segundos</button>
+    <button type="button" data-do="heal">Reconectar</button>
+    <button type="button" data-do="reset">Recomeçar</button>
+  </div>
+  <ul class="rep-nodes" data-nodes></ul>
+  <p class="rep-note" aria-live="polite" data-note></p>
+  <ul class="rep-legend"><li class="majority">na maioria dos servidores</li><li class="local">em um servidor só</li><li class="lost">desfeita</li></ul>
+</ark-replica-lab>
+<style is:global>
+  .prose .rep-nodes { margin: 0; padding: 6px 20px; list-style: none; border-bottom: 1px solid var(--line); }
+  .prose .rep-nodes > li { display: grid; grid-template-columns: 190px minmax(0, 1fr); gap: 6px 20px; align-items: center; min-height: 68px; margin: 0; padding: 10px 0; }
+  .prose .rep-nodes > li + li { border-top: 1px solid var(--line); }
+  .prose .rep-nodes > li.cut { border: 2px dashed var(--check); padding-inline: 10px; }
+  .prose .rep-nodes strong { display: block; color: var(--head); font-size: 17px; }
+  .rep-nodes .primary strong { color: var(--accent); }
+  .rep-nodes small { color: var(--muted); font-size: 15px; }
+  .rep-log { display: flex; flex-wrap: wrap; gap: 4px; }
+  .rep-log b { display: grid; place-items: center; width: 40px; height: 40px; background: #2a5bd0; color: var(--head); font-size: 16px; font-weight: 500; }
+  .rep-log .majority { background: var(--ivory); color: var(--ink); }
+  .rep-log .lost { background: #3a1a2c; color: #ff9aa8; text-decoration: line-through; }
+  .prose .rep-note { max-width: none; min-height: 8.2em; margin: 0; padding: 16px 20px; border-bottom: 1px solid var(--line); color: var(--head); font-size: 17px; line-height: 1.55; }
+  .prose .rep-legend { display: flex; flex-wrap: wrap; gap: 4px 22px; margin: 0; padding: 12px 20px; list-style: none; }
+  .prose .rep-legend li { margin: 0; color: var(--muted); font-size: 15px; }
+  .rep-legend li::before { content: ''; display: inline-block; width: 11px; height: 11px; margin-right: 8px; background: #2a5bd0; }
+  .rep-legend .majority::before { background: var(--ivory); }
+  .rep-legend .lost::before { background: #8c2f45; }
+  .lab-ops button:disabled { opacity: .45; cursor: default; }
+  @media (max-width: 640px) { .prose .rep-nodes, .prose .rep-note, .prose .rep-legend { padding-inline: 12px; } .prose .rep-nodes > li { grid-template-columns: minmax(0, 1fr); } .rep-log b { width: 32px; height: 32px; } .prose .rep-note { min-height: 15em; } }
+</style>
+<script>
+  import { canCopy, canCut, canElect, canHeal, canWrite, copy, cut, elect, fate, heal, start, write, type State } from './engine';
+  customElements.define('ark-replica-lab', class extends HTMLElement {
+    state: State = start();
+    connectedCallback() {
+      const acts: Record<string, () => State> = {
+        write: () => write(this.state, false), old: () => write(this.state, true), copy: () => copy(this.state), cut: () => cut(this.state),
+        elect: () => elect(this.state), heal: () => heal(this.state), reset: start,
+      };
+      this.addEventListener('click', (e) => {
+        const b = (e.target as HTMLElement).closest<HTMLElement>('[data-do]');
+        if (!b) return;
+        this.state = acts[b.dataset.do!]();
+        this.draw();
+      });
+      this.draw();
+    }
+    draw() {
+      const s = this.state, on = (k: string, v: boolean) => { this.querySelector<HTMLButtonElement>(`[data-do=${k}]`)!.disabled = !v; };
+      on('write', canWrite(s, false));
+      on('old', canWrite(s, true));
+      on('copy', canCopy(s));
+      on('cut', canCut(s));
+      on('elect', canElect(s));
+      on('heal', canHeal(s));
+      this.querySelector('[data-nodes]')!.innerHTML = s.nodes.map((n) => `<li class="${n.role}${n.cut ? ' cut' : ''}"><div><strong>${n.name}, ${n.role === 'primary' ? 'primário' : 'secundário'}</strong><small>${n.cut ? 'isolado' : 'conectado'}</small></div><div class="rep-log">${n.log.map((e) => `<b class="${fate(s, e)}">${e.id}</b>`).join('')}${n.undone.map((e) => `<b class="lost" title="desfeita">${e.id}</b>`).join('')}</div></li>`).join('');
+      this.querySelector('[data-note]')!.textContent = s.note;
+    }
+  });
+</script>

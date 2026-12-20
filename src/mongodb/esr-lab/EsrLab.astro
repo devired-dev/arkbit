@@ -1,0 +1,63 @@
+---
+import '~/lesson/lab.css';
+import { ORDERS } from './engine';
+const NAMES = { situacao: 'situacao', criado: 'criado_em', valor: 'valor' };
+---
+<ark-esr-lab class="lab">
+  <div class="lab-ops" role="group" aria-label="Ordem dos campos no índice">
+    {ORDERS.map((o, i) => <button type="button" data-order={i} aria-pressed={i === 4 ? 'true' : 'false'}><code>{o.map((f) => NAMES[f]).join(', ')}</code></button>)}
+  </div>
+  <div class="esr-grid" data-grid role="img"></div>
+  <ul class="esr-legend"><li class="hit">resposta</li><li class="miss">lida e descartada</li><li>não foi lida</li></ul>
+  <dl class="esr-nums"><div><dt>chaves lidas</dt><dd data-keys></dd></div><div><dt>documentos lidos</dt><dd data-docs></dd></div><div><dt>ordenação em memória</dt><dd data-sort></dd></div></dl>
+  <p class="esr-note" aria-live="polite" data-note></p>
+</ark-esr-lab>
+<style is:global>
+  .esr-grid { display: grid; grid-template-columns: repeat(24, minmax(0, 1fr)); gap: 2px; padding: 20px 20px 10px; }
+  .esr-grid i { aspect-ratio: 1; background: #14265a; }
+  .esr-grid .miss { background: #ff5d73; }
+  .esr-grid .hit { background: var(--ivory); }
+  .prose .esr-legend { display: flex; flex-wrap: wrap; gap: 4px 22px; margin: 0; padding: 0 20px 16px; list-style: none; border-bottom: 1px solid var(--line); }
+  .prose .esr-legend li { margin: 0; color: var(--muted); font-size: 15px; }
+  .esr-legend li::before { content: ''; display: inline-block; width: 11px; height: 11px; margin-right: 8px; background: #14265a; }
+  .esr-legend .miss::before { background: #ff5d73; }
+  .esr-legend .hit::before { background: var(--ivory); }
+  .prose .esr-nums { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); margin: 0; border-bottom: 1px solid var(--line); }
+  .esr-nums div { padding: 12px 20px; }
+  .esr-nums div + div { border-left: 1px solid var(--line); }
+  .prose .esr-nums dt { color: var(--muted); font-size: 15px; font-weight: 400; }
+  .prose .esr-nums dd { margin: 0; color: var(--head); font-size: 22px; }
+  .prose .esr-note { max-width: none; min-height: 6.6em; margin: 0; padding: 16px 20px; color: var(--head); font-size: 17px; line-height: 1.55; }
+  @media (max-width: 640px) { .esr-grid { grid-template-columns: repeat(15, minmax(0, 1fr)); padding-inline: 12px; } .prose .esr-nums { grid-template-columns: minmax(0, 1fr); } .esr-nums div { display: flex; justify-content: space-between; padding: 8px 12px; } .esr-nums div + div { border: 0; } .prose .esr-legend, .prose .esr-note { padding-inline: 12px; } .prose .esr-note { min-height: 11em; } }
+</style>
+<script>
+  import { DOCS, ORDERS, search } from './engine';
+  const NOTES = [
+    'Os pedidos abertos ficam juntos e já na ordem da data. O índice descarta os de valor baixo sem abrir o documento, e nada precisa ser ordenado.',
+    'O índice lê só as chaves da resposta, mas elas saem na ordem do valor. Os documentos precisam ser ordenados pela data antes de serem devolvidos.',
+    'As datas vêm primeiro, e a consulta não restringe a data. Todas as chaves são lidas, e o MongoDB abre cada documento para conferir a condição.',
+    'As datas vêm primeiro, e a consulta não restringe a data. O resultado sai em ordem, mas o índice inteiro é lido, com todos os documentos.',
+    'Os valores acima de 50.000 ficam juntos, misturados entre todas as situações. Em cada valor, a busca precisa saltar até os pedidos abertos.',
+    'Os valores acima de 50.000 ficam juntos, mas a situação está no fim da chave. Quase toda chave dessa faixa é lida, e ainda falta ordenar.',
+  ];
+  customElements.define('ark-esr-lab', class extends HTMLElement {
+    connectedCallback() {
+      this.addEventListener('click', (e) => {
+        const b = (e.target as HTMLElement).closest<HTMLElement>('[data-order]');
+        if (b) this.draw(Number(b.dataset.order));
+      });
+      this.draw(4);
+    }
+    draw(i: number) {
+      const r = search(ORDERS[i], DOCS), put = (k: string, v: string) => { this.querySelector(`[data-${k}]`)!.textContent = v; };
+      this.querySelectorAll<HTMLElement>('[data-order]').forEach((b) => b.setAttribute('aria-pressed', String(Number(b.dataset.order) === i)));
+      const grid = this.querySelector<HTMLElement>('[data-grid]')!;
+      grid.innerHTML = r.seen.map((s, n) => `<i class="${s}" title="${r.keys[n].situacao}, dia ${r.keys[n].criado}, ${r.keys[n].valor.toLocaleString('pt-BR')}"></i>`).join('');
+      grid.setAttribute('aria-label', `120 chaves do índice, das quais ${r.examined} foram lidas e ${r.returned} fazem parte da resposta`);
+      put('keys', `${r.examined} de 120`);
+      put('docs', `${r.fetched}`);
+      put('sort', r.sort ? 'sim' : 'não');
+      put('note', NOTES[i]);
+    }
+  });
+</script>
