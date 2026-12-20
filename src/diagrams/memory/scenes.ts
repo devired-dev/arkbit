@@ -2,5 +2,6 @@ import { GC_MEMORY } from '~/v8/gc/memory';
 import { JVM_MEMORY } from '~/jvm/memory';
 import { ANDROID_MEMORY } from '~/android/memory';
 import { POSTGRES_MEMORY } from '~/postgres/memory';
+import { MONGODB_MEMORY } from '~/mongodb/memory';
 
-export const MEMORY = { ...GC_MEMORY, ...JVM_MEMORY, ...ANDROID_MEMORY, ...POSTGRES_MEMORY };
+export const MEMORY = { ...GC_MEMORY, ...JVM_MEMORY, ...ANDROID_MEMORY, ...POSTGRES_MEMORY, ...MONGODB_MEMORY };
