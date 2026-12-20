@@ -1,0 +1,29 @@
+---
+import Base from '~/site/Base.astro';
+import { url } from '~/site/url';
+import { inline } from '~/lesson/inline';
+import { getLessons } from '~/lesson/track';
+import { LINUX_PARTS } from '~/linux/track';
+const parts = await Promise.all(LINUX_PARTS.map(async (part) => ({
+  ...part,
+  tracks: await Promise.all(part.tracks.map(async (t) => ({ ...t, count: (await getLessons(t.track)).length }))),
+})));
+---
+<Base title="Linux por dentro | arkbit" description="O kernel Linux por dentro, com o código real. Cada parte do sistema tem a sua própria trilha de lições." crumbs={[{ label: 'linux' }]}>
+  <main id="conteudo" class="overview">
+    <header class="overview-head">
+      <h1>Linux por dentro</h1>
+      <p>O Linux é um kernel, o programa que fica entre os outros programas e o computador. Ele decide qual processo usa o processador, distribui a memória, organiza os arquivos no disco, cuida da rede e conversa com os dispositivos. Cada um desses assuntos é grande o bastante para ser estudado em separado, e por isso as lições são divididas em trilhas, uma para cada parte do kernel.</p>
+    </header>
+    <div class="part-grid">{parts.map((part) => (
+      <section class="part">
+        <div><h2>{part.title}</h2><p>{part.text}</p></div>
+        <ol>
+          {part.tracks.map(({ track, description, count }) => (
+            <li><a href={url(track.base)} class="track"><strong>{track.title}<em>{count} lições</em></strong><span set:html={inline(description)} /></a></li>
+          ))}
+        </ol>
+      </section>
+    ))}</div>
+  </main>
+</Base>

@@ -19,7 +19,7 @@ export interface Track {
 export async function getLessons({ dir, base, slugPrefix = '' }: Pick<Track, 'dir' | 'base' | 'slugPrefix'>) {
   const all = (await getCollection('lessons')).filter((l) => l.id.startsWith(`${dir}/`));
   return all.sort((a, b) => a.data.order - b.data.order).map((entry) => {
-    const path = entry.id.split('/')[1];
+    const path = entry.id.split('/').pop()!;
     const words = (entry.body ?? '').split(/\s+/).length;
     return { entry, path, slug: slugPrefix + path, href: url(`${base}${path}/`), minutes: Math.max(2, Math.round(words / 180)), ...entry.data };
   });

@@ -35,10 +35,10 @@ import Glossary from '~/pix/glossary/Glossary.astro';
 import EsrLab from '~/mongodb/esr-lab/EsrLab.astro';
 import ReplicaLab from '~/mongodb/replica-lab/ReplicaLab.astro';
 import ShardLab from '~/mongodb/shard-lab/ShardLab.astro';
-import WalkLab from '~/linux/walk-lab/WalkLab.astro';
-import FaultLab from '~/linux/fault-lab/FaultLab.astro';
-import BuddyLab from '~/linux/buddy-lab/BuddyLab.astro';
-import SheafLab from '~/linux/sheaf-lab/SheafLab.astro';
+import WalkLab from '~/linux/mm/walk-lab/WalkLab.astro';
+import FaultLab from '~/linux/mm/fault-lab/FaultLab.astro';
+import BuddyLab from '~/linux/mm/buddy-lab/BuddyLab.astro';
+import SheafLab from '~/linux/mm/sheaf-lab/SheafLab.astro';
 import HeapLab from '~/v8/gc/heap-lab/HeapLab.astro';
 import InlineCode from './InlineCode.astro';
 import CallStack from '~/v8/maglev/CallStack.astro';
@@ -52,7 +52,7 @@ import RegionLab from '~/rust/region-lab/RegionLab.astro';
 interface Props { lesson: Lesson; area: string; parts: Part[]; crumbs: Crumb[]; neighbors: Neighbors }
 const { lesson, area, parts, crumbs, neighbors: { prev, next } } = Astro.props;
 const top = crumbs[0].href!, up = { label: parts[lesson.part - 1].title, href: crumbs.at(-1)!.href };
-const end = top.endsWith('/v8/') ? { label: 'Fim do V8, por enquanto', title: 'Rever as partes' } : { label: 'Fim da trilha', title: 'Rever as lições' };
+const end = top.endsWith('/v8/') ? { label: 'Fim do V8, por enquanto', title: 'Rever as partes', href: top } : { label: 'Fim da trilha', title: 'Rever as lições', href: up.href };
 const { Content, headings } = await render(lesson.entry);
 const toc = [...headings.filter((h) => h.depth === 2), { slug: 'confira', text: 'Pergunta' }];
 const components = { a: Link, code: InlineCode, Where, Note, Src, Sources, Terms, Term, Pair, Side, Diagram, Layers, Simulator, DeoptLab, HeapLab, CopyLab, StackLab, PoolLab, OrderLab, BinderLab, LooperLab, LifecycleLab, MvccLab, BufferLab, PlanLab, QrLab, SpiLab, BucketLab, Glossary, EsrLab, ReplicaLab, ShardLab, WalkLab, FaultLab, BuddyLab, SheafLab, CallStack, WorkLoop, KeysLab, BorrowLab, IncrLab, UnifyLab, RegionLab };
@@ -72,7 +72,7 @@ const components = { a: Link, code: InlineCode, Where, Note, Src, Sources, Terms
     </section>
     {next
       ? <a class="next" href={next.href} rel="next">Próxima lição<span class="big">{next.title}</span></a>
-      : <a class="next" href={top}>{end.label}<span class="big">{end.title}</span></a>}
+      : <a class="next" href={end.href}>{end.label}<span class="big">{end.title}</span></a>}
     {prev && <a class="prev" href={prev.href} rel="prev">Lição anterior: {prev.title}</a>}
   </main>
   <footer class="status">
