@@ -1,0 +1,99 @@
+---
+title: "A API Pix"
+part: 4
+order: 14
+description: "Uma loja precisa saber qual pedido foi pago, sem que alguém confira o extrato. Esta lição mostra como ela cria uma cobrança, recebe o aviso do banco e se protege de avisos repetidos ou perdidos."
+quiz:
+  question: "A loja não recebeu o aviso de um pagamento que o cliente diz ter feito. Qual é a solução mais segura?"
+  options:
+    - text: "Liberar o pedido se o cliente enviar a imagem do comprovante."
+      correct: false
+      why: "Uma imagem pode ser editada. A única confirmação confiável é a do banco da loja."
+    - text: "Consultar a cobrança na API Pix pelo txid."
+      correct: true
+      why: "A consulta mostra o estado atual, mesmo que o aviso tenha se perdido. O ideal é que o sistema faça isso sozinho de tempos em tempos."
+    - text: "Criar outra cobrança e pedir que o cliente pague de novo."
+      correct: false
+      why: "Se o primeiro pagamento tiver sido feito, o cliente pagará duas vezes."
+---
+
+## Outra API
+
+O [SPI](/pix/icom/) só fala com instituições financeiras. Uma loja não tem acesso a ele. Para ela existe a **API Pix**, que cada banco oferece aos próprios clientes.
+
+O Banco Central definiu como essa API deve ser, e os bancos a implementam. Na teoria, uma loja pode trocar de banco sem reescrever a integração. A especificação é pública e está no GitHub em formato OpenAPI.
+
+## Criar uma cobrança
+
+A loja escolhe um identificador para o pedido, o **txid**, e faz a requisição `PUT /cob/{txid}`:
+
+```json
+{
+  "calendario": { "expiracao": 3600 },
+  "valor": { "original": "37.00" },
+  "chave": "7d9f0335-8dcc-4054-9bf9-0dbd61d36906",
+  "solicitacaoPagador": "Serviço realizado."
+}
+```
+
+A resposta traz a cobrança e o endereço que vai dentro do [QR Code dinâmico](/pix/qr-dinamico/). O txid precisa ter de 26 a 35 letras e números:
+
+```yaml pix="openapi.yaml:5387,5388,5389,5390" {4}
+O txid é criado exclusivamente pelo usuário recebedor e está sob sua responsabilidade.
+O txid, no contexto de representação de uma cobrança, é único por CPF/CNPJ do usuário recebedor. Cabe ao
+PSP recebedor validar essa regra na API Pix.
+pattern: "[a-zA-Z0-9]{26,35}"
+```
+
+Como o identificador é escolhido pela loja, ela pode gravar o pedido no próprio sistema antes de chamar o banco. Se a conexão cair, repete a chamada com o mesmo txid, e não com outro.
+
+<Diagram id="px-cobranca">
+O txid sai da loja, acompanha o pagamento e volta no aviso do banco.
+</Diagram>
+
+A cobrança tem um estado:
+
+```yaml pix="openapi.yaml:8669,8670,8671,8672,8673" {2-3}
+enum:
+  - "ATIVA"
+  - "CONCLUIDA"
+  - "REMOVIDA_PELO_USUARIO_RECEBEDOR"
+  - "REMOVIDA_PELO_PSP"
+```
+
+Uma cobrança vencida continua `ATIVA`. O estado só informa se ela foi paga ou removida. Para saber se ainda pode ser paga, é preciso somar a validade ao horário de criação.
+
+## txid e EndToEndId
+
+Os dois identificadores costumam ser confundidos. O **txid** identifica a cobrança e é criado por quem recebe. O **EndToEndId** identifica o pagamento e é criado no lado de quem paga. Um Pix feito diretamente para a chave da loja tem EndToEndId, mas não tem txid.
+
+## O aviso
+
+A loja pode cadastrar um endereço, o **webhook**. Quando um Pix com txid chega, o banco faz um POST com os dados:
+
+```yaml pix="openapi.yaml:4437,4438,4439,4440,4441" {1-3}
+endToEndId: "E12345678202009091221kkkkkkkkkkk"
+txid: "c3e0e7a4e7f1469a9f782d3d4999343c"
+valor: "110.00"
+horario: "2020-09-09T20:15:00.358Z"
+infoPagador: "0123456789"
+```
+
+A especificação deixa a cargo de cada banco a rapidez desse aviso, e vários pagamentos podem vir juntos. Pagamentos sem txid não geram aviso.
+
+## Quando o aviso falha
+
+O webhook depende da internet e do servidor da loja. Ele pode chegar duas vezes, fora de ordem ou nunca. Um sistema cuidadoso toma algumas precauções:
+
+- Guarda o EndToEndId de cada pagamento com um índice único. Se o aviso se repetir, o pedido não é entregue duas vezes.
+- Responde logo com o código 200 e processa o pagamento depois.
+- Compara o valor recebido com o do pedido.
+- Consulta de tempos em tempos as cobranças que continuam abertas, pelo txid. Assim descobre os pagamentos cujo aviso se perdeu.
+- Confere quem está chamando. Qualquer pessoa pode enviar um POST falso para um endereço público, e por isso a especificação exige mTLS nessa chamada.
+
+<Sources>
+<Src p="openapi.yaml#L867-L900">Criar uma cobrança imediata</Src>
+<Src p="openapi.yaml#L2136-L2160">As regras do webhook</Src>
+<Src p="openapi.yaml#L8658-L8673">Os estados de uma cobrança</Src>
+<Src p="iniciacao#p48">Os recursos da API Pix</Src>
+</Sources>

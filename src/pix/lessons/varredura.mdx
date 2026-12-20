@@ -1,0 +1,62 @@
+---
+title: "O limite de consultas"
+part: 2
+order: 4
+description: "Um cadastro que transforma telefones em nomes seria muito útil para golpistas. Esta lição mostra como o DICT limita as consultas de cada pessoa e de cada banco sem atrapalhar quem só quer pagar."
+quiz:
+  question: "Por que consultar uma chave que não existe custa 20 vezes mais do que consultar uma que existe?"
+  options:
+    - text: "Porque a busca demora mais quando não há resultado."
+      correct: false
+      why: "O custo não tem relação com o trabalho do servidor. As fichas servem para controlar o comportamento de quem consulta."
+    - text: "Porque quem testa números ao acaso erra muito, e quem vai pagar quase sempre acerta."
+      correct: true
+      why: "A penalidade esvazia depressa o balde de quem está tentando adivinhar chaves e quase não é percebida por quem digitou um número errado."
+    - text: "Para cobrar dos bancos pelo uso do sistema."
+      correct: false
+      why: "As fichas não são dinheiro. Elas só limitam o ritmo das consultas."
+---
+
+## O problema
+
+O DICT responde com o nome de uma pessoa a partir de um telefone. Alguém poderia escrever um programa que testasse todos os números de uma cidade e montasse uma lista com nome, telefone e banco de cada morador. O nome desse ataque nos manuais é **ataque de leitura**, também chamado de varredura.
+
+Proibir consultas não é possível, pois todo pagamento por chave começa com uma. A solução é limitar o ritmo.
+
+## Um balde de fichas
+
+O DICT usa um método chamado **token bucket**, ou balde de fichas. Cada pessoa tem um balde com 100 fichas. Uma consulta gasta fichas, e o balde recebe 2 novas por minuto, até voltar a encher. Sem fichas, não há consulta.
+
+O custo depende do resultado:
+
+| O que aconteceu | Efeito no balde de uma pessoa |
+|---|---|
+| A chave existe | perde 1 ficha |
+| A chave não existe | perde 20 fichas |
+| A consulta virou um pagamento | recupera 1 ficha |
+| Passou 1 minuto | ganha 2 fichas |
+
+<BucketLab />
+
+Quem consulta uma chave e paga em seguida termina com o mesmo número de fichas que tinha. Já um programa que testa números ao acaso esvazia o balde em cinco tentativas e precisa esperar.
+
+O balde pode ficar com saldo negativo. Se restarem 5 fichas e a pessoa consultar uma chave que não existe, ela fica devendo 15 e só poderá consultar de novo em 8 minutos. Enquanto isso, o DICT responde com o código HTTP 429, o mesmo que muitas APIs usam para dizer que houve pedidos demais.
+
+## Vários baldes
+
+O exemplo acima é de uma pessoa física. Há um balde para consultas de telefone e e-mail e outro para CPF, CNPJ e chave aleatória. Empresas têm baldes de 1.000 fichas, que recebem 20 por minuto, e recuperam 2 fichas a cada pagamento.
+
+A instituição também tem o dela. Os participantes são divididos em categorias de A a H. O balde da categoria A tem 50.000 fichas e recebe 25.000 por minuto. O da H tem 50 e recebe 2. Assim, uma instituição pequena que fosse invadida não conseguiria copiar o cadastro inteiro, mesmo usando o CPF de muitos clientes.
+
+Para que tudo isso funcione, o DICT precisa saber quem pergunta e o que aconteceu depois. É por isso que a [consulta](/pix/chaves/) leva o CPF do pagador e o `EndToEndId`. Quando o SPI recebe a ordem de pagamento com o mesmo identificador, o DICT devolve a ficha.
+
+## O que cabe aos bancos
+
+As regras do DICT são a última barreira. O banco deve ter limites próprios, iguais ou mais rígidos, e recusar o excesso antes que ele chegue ao Banco Central. Também precisa observar a proporção entre consultas e pagamentos de cada cliente. Alguém que consulta centenas de chaves e não paga ninguém provavelmente não está usando a consulta para pagar.
+
+<Sources>
+<Src p="dict#p76">Os mecanismos de limitação do DICT</Src>
+<Src p="dict#p77">O tamanho dos baldes e as categorias</Src>
+<Src p="dict#p78">O exemplo do saldo negativo</Src>
+<Src p="dict#p79">O monitoramento feito pelos participantes</Src>
+</Sources>

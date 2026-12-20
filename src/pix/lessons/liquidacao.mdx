@@ -1,0 +1,61 @@
+---
+title: "A liquidação"
+part: 3
+order: 9
+description: "Esta é a parte do pagamento em que o dinheiro muda de dono. Você pode acompanhar os saldos passo a passo e ver o que acontece quando a conta foi encerrada, quando um banco não responde ou quando a conexão cai."
+quiz:
+  question: "O Banco B respondeu que aceita o pagamento (ACSP). Ele já pode liberar o dinheiro para Bruno?"
+  options:
+    - text: "Sim, porque o aceite encerra o pagamento."
+      correct: false
+      why: "O aceite diz apenas que a conta pode receber. O SPI ainda vai fazer a transferência, e o prazo pode se esgotar antes disso."
+    - text: "Não. Ele precisa esperar a confirmação do SPI."
+      correct: true
+      why: "Só a mensagem ACCC informa que a liquidação ocorreu. Liberar antes faria o banco pagar com dinheiro próprio se o SPI rejeitasse a operação."
+    - text: "Sim, desde que o Banco A também tenha aceitado."
+      correct: false
+      why: "O Banco A pediu o pagamento, e isso já vale como concordância. O que falta é a transferência entre as Contas PI."
+---
+
+## Reservar, perguntar, transferir
+
+O SPI precisa coordenar duas instituições que não confiam uma na outra e que podem falhar a qualquer momento. Ele não pode tirar o dinheiro do Banco A sem saber se o Banco B vai aceitá-lo. Também não pode prometer o dinheiro ao Banco B sem a certeza de que ele existe.
+
+A solução é dividir o trabalho em três etapas. Primeiro o valor é **bloqueado**: continua na conta, mas não pode ser usado em outra coisa. Depois o SPI pergunta ao Banco B se ele aceita. Só então faz a transferência.
+
+No laboratório, Ana paga R$ 100 a Bruno. Comece com a situação em que tudo dá certo e depois experimente as outras.
+
+<SpiLab />
+
+## Dois bloqueios
+
+O valor é bloqueado em dois lugares. O Banco A bloqueia R$ 100 na conta de Ana, para que ela não os gaste em outra compra. O SPI bloqueia R$ 100 na Conta PI do Banco A, para que o banco não use o mesmo saldo em outro pagamento.
+
+Cada um protege contra um problema diferente, e um não substitui o outro. Ana pode ter saldo sem que o banco dela tenha, como mostra a quarta situação do laboratório.
+
+## O que dizem as respostas
+
+A mensagem de resposta se chama pacs.002 e tem um campo de status com quatro valores possíveis:
+
+<Terms>
+<Term name="ACSP">O Banco B aceita o pagamento. É enviada por ele ao SPI, antes da transferência.</Term>
+<Term name="ACCC">O SPI avisa ao Banco B que a transferência foi feita.</Term>
+<Term name="ACSC">O SPI avisa ao Banco A que a transferência foi feita.</Term>
+<Term name="RJCT">O pagamento foi rejeitado, pelo Banco B ou pelo SPI. Outro código informa o motivo.</Term>
+</Terms>
+
+Os motivos de rejeição mostram também quem encontrou o problema. `AC07`, de conta encerrada, só pode vir do banco do recebedor. `AM04`, de falta de saldo na Conta PI, só pode vir do SPI. O [glossário](/pix/glossario/) reúne os mais comuns.
+
+## O momento sem volta
+
+Os manuais chamam a transferência entre as Contas PI de **finality**. O termo indica que o resultado é definitivo. O débito no Banco A e o crédito no Banco B fazem parte de uma única operação, e não existe um instante em que o dinheiro tenha saído de um lado sem chegar ao outro.
+
+Se algo falhar antes desse ponto, basta desfazer os bloqueios, e ninguém perde nada. Se algo falhar depois, o pagamento continua válido. O Banco B pode sair do ar logo após a transferência, por exemplo, e Bruno só verá o dinheiro quando o sistema voltar. Mas o dinheiro já é dele.
+
+Pela mesma razão, o banco não pode cancelar um Pix liquidado a pedido do cliente. O que existe é a [devolução](/pix/devolucao/), que é outra transferência.
+
+<Sources>
+<Src p="fluxos#p31">Os passos 1 a 17 do fluxo entre participantes diretos</Src>
+<Src p="fluxos#p32">Os passos finais, com o débito do pagador</Src>
+<Src p="mensagens">Os valores de status e os motivos de rejeição, na planilha da pacs.002</Src>
+</Sources>

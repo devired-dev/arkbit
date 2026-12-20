@@ -1,0 +1,88 @@
+---
+title: "Como o MED rastreia o dinheiro"
+part: 4
+order: 16
+description: "Em um golpe, o dinheiro costuma passar por várias contas em poucos minutos. Esta lição mostra como o DICT segue esse caminho, pede o bloqueio em todas elas ao mesmo tempo e organiza a devolução."
+quiz:
+  question: "O banco da conta 3 vê que ela não tem mais saldo. Por que ele ainda deve aceitar a notificação, se a conta participou do golpe?"
+  options:
+    - text: "Porque o banco terá de pagar com dinheiro próprio."
+      correct: false
+      why: "O guia diz que o banco não tem obrigação de devolver recursos próprios quando falta saldo e as regras foram cumpridas."
+    - text: "Porque, se ele rejeitar, as contas seguintes ficam desligadas da fraude e são liberadas."
+      correct: true
+      why: "O DICT só mantém o bloqueio das contas que continuam ligadas à vítima por um caminho de notificações aceitas."
+    - text: "Porque a conta pode receber um salário no futuro."
+      correct: false
+      why: "Novos créditos são bloqueados só enquanto a notificação está em análise. O motivo principal é manter o caminho até as outras contas."
+---
+
+## O problema das contas de passagem
+
+Ana cai em um golpe e envia R$ 1.000 para a conta 1. Minutos depois, o golpista divide o dinheiro. Manda R$ 500 para a conta 2 e R$ 400 para a conta 3, que repassa tudo para a conta 4.
+
+Na primeira versão do **MED**, o Mecanismo Especial de Devolução, o pedido alcançava só a conta 1. Como restavam R$ 100 nela, esse era o máximo que Ana poderia recuperar. A versão atual, conhecida como **MED 2.0**, segue o dinheiro pelas contas seguintes. O uso dela é obrigatório desde 2 de fevereiro de 2026, e o cronograma do Banco Central marcou para maio do mesmo ano o rastreamento em mais camadas.
+
+<Diagram id="px-rastro">
+O caminho do dinheiro neste exemplo e o saldo que sobrou em cada conta. As setas são transações Pix.
+</Diagram>
+
+## O rastreamento
+
+Ana avisa o banco dela, que abre uma **Recuperação de Valores** no DICT com a requisição `POST /funds-recoveries`. O guia pede que isso seja feito antes de qualquer análise, porque cada minuto conta. A conferência da história vem depois, e o banco pode cancelar o pedido se ele não se confirmar.
+
+O DICT começa pelo pagamento contestado, chamado de **transação raiz**, e procura as transferências que saíram da conta que o recebeu. Depois repete a busca nas contas seguintes. O resultado é um grafo: as contas são os pontos, e as transações são as setas.
+
+Sem limites, essa busca poderia crescer demais, porque uma conta movimentada faz milhares de pagamentos. O pedido pode incluir quatro parâmetros para controlá-la:
+
+<Terms>
+<Term name="MinTransactionAmount">Ignora transações abaixo de um valor.</Term>
+<Term name="MaxTransactions">Limita o total de transações.</Term>
+<Term name="HopWindow">O intervalo máximo entre o dinheiro entrar em uma conta e sair dela, por exemplo 24 horas.</Term>
+<Term name="MaxHops">A quantidade máxima de camadas a partir da transação raiz, que é a primeira.</Term>
+</Terms>
+
+Em seguida, o DICT escolhe os caminhos mais prováveis. A lista final não pode ter voltas, e toda conta incluída precisa estar ligada à vítima.
+
+## O bloqueio simultâneo
+
+O DICT envia uma **notificação de infração** ao banco de cada conta da lista, todas ao mesmo tempo. Se fossem enviadas uma após a outra, o golpista teria tempo de esvaziar as últimas.
+
+Cada banco deve bloquear o valor pedido imediatamente, até o limite do saldo. Se entrar mais dinheiro na conta durante a análise, ele também é bloqueado, até completar o valor. Depois o banco tem 7 dias para dizer se o cliente participou da fraude.
+
+<Pair>
+<Side title="Se aceitar">O bloqueio continua, e o cliente recebe uma marcação de fraude, que outros bancos verão ao consultar as chaves dele.</Side>
+<Side title="Se rejeitar">O valor é liberado. O DICT cancela também as notificações das contas que só estavam ligadas à vítima por meio desta.</Side>
+</Pair>
+
+A segunda regra explica por que o banco da conta 3 deve aceitar a notificação, mesmo sem saldo para devolver. Se ele rejeitasse, a conta 4 perderia a ligação com Ana, e os R$ 400 seriam liberados.
+
+## A devolução
+
+Com as análises concluídas, o banco de Ana tem 72 horas para pedir a devolução. Se perder o prazo, o processo é encerrado e tudo é desbloqueado.
+
+O DICT faz os pedidos um por vez. Antes de cada um, calcula quanto falta para completar o valor da transação raiz, para que Ana não receba mais do que perdeu. Neste exemplo, o resultado seria este, em uma das ordens possíveis:
+
+| Conta | Valor da transação | Saldo bloqueado | Devolvido | Ainda falta |
+|---|---|---|---|---|
+| 1 | R$ 1.000 | R$ 100 | R$ 100 | R$ 900 |
+| 2 | R$ 500 | R$ 300 | R$ 300 | R$ 600 |
+| 3 | R$ 400 | R$ 0 | R$ 0 | R$ 600 |
+| 4 | R$ 400 | R$ 400 | R$ 400 | R$ 200 |
+
+Ana recupera R$ 800, em vez dos R$ 100 da regra antiga. O dinheiro vai direto para ela, sem voltar de conta em conta. O banco da conta 1 usa uma pacs.004, a mensagem comum de devolução. Os outros não receberam nada de Ana e, portanto, não têm o que devolver no sentido técnico. Eles enviam uma ordem de pagamento nova, uma pacs.008, em nome do próprio banco e com a finalidade `IPRT`.
+
+## Limites do mecanismo
+
+A contestação pode ser feita em até 80 dias, uma única vez por transação. O banco não é obrigado a completar o que falta com dinheiro próprio se tiver cumprido as regras. Dinheiro sacado ou convertido em outra coisa antes do bloqueio não é alcançado.
+
+O mecanismo também não serve para desacordos comerciais ou para quem [errou a chave](/pix/devolucao/). E, se alguém usar o MED para dar um golpe em quem vendeu de boa-fé, o recebedor pode contestar a devolução pelo mesmo processo, no sentido contrário.
+
+<Sources>
+<Src p="dict#p107">O fluxo de Recuperação de Valores</Src>
+<Src p="dict#p110">Rastreamento, priorização e bloqueio</Src>
+<Src p="dict#p112">As regras da devolução</Src>
+<Src p="med#p15">O prazo de 7 dias e o efeito de uma rejeição</Src>
+<Src p="med#p18">A responsabilidade de cada banco</Src>
+<Src p="forum#p8">O cronograma do MED 2.0</Src>
+</Sources>

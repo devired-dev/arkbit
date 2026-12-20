@@ -1,0 +1,59 @@
+---
+title: "O caminho de um Pix"
+part: 1
+order: 1
+description: "Entre tocar em “pagar” e ver o comprovante passam poucos segundos. Nesse tempo, dois bancos e dois sistemas do Banco Central trocam mensagens. Esta lição mostra o caminho inteiro, e as próximas explicam cada parte."
+quiz:
+  question: "Em que momento o dinheiro de um Pix muda de dono?"
+  options:
+    - text: "Quando o aplicativo mostra o nome de quem vai receber."
+      correct: false
+      why: "Nesse ponto houve apenas uma consulta ao DICT. Ele informa de quem é a chave, mas não mexe em dinheiro."
+    - text: "Quando o SPI transfere o valor entre as contas que os dois bancos mantêm no Banco Central."
+      correct: true
+      why: "Essa transferência é a liquidação. Antes dela, o valor está só bloqueado. Depois dela, o pagamento não pode mais ser cancelado."
+    - text: "No fim do dia, quando os bancos acertam as contas entre si."
+      correct: false
+      why: "Alguns meios de pagamento funcionam assim. No Pix, cada pagamento é liquidado sozinho, na hora."
+---
+
+## Uma cobrança de R$ 100
+
+Ana deve R$ 100 a Bruno. Ela abre o aplicativo do banco, digita o e-mail dele, confere o nome que aparece na tela e confirma. Em alguns segundos, o celular de Bruno avisa que o dinheiro chegou.
+
+Os dois têm contas em bancos diferentes. Vamos chamá-los de Banco A, o de Ana, e Banco B, o de Bruno. Eles não conversam diretamente um com o outro. Entre eles está o Banco Central, com dois sistemas que fazem trabalhos bem separados:
+
+<Terms>
+<Term name="DICT">Um cadastro que diz a que conta pertence cada chave Pix. Só responde a perguntas e não movimenta dinheiro.</Term>
+<Term name="SPI">O Sistema de Pagamentos Instantâneos. Recebe as ordens de pagamento e transfere o dinheiro de um banco para o outro.</Term>
+</Terms>
+
+<Diagram id="px-caminho">
+Os participantes e a ordem dos acontecimentos. Os números são os dos passos a seguir. O DICT só participa do primeiro, e o passo 2 acontece dentro do Banco A.
+</Diagram>
+
+## Os passos
+
+1. Ana digita o e-mail de Bruno. O Banco A pergunta ao DICT a quem ele pertence, recebe os dados da conta e mostra o nome de Bruno na tela. [Da chave à conta](/pix/chaves/) trata dessa consulta.
+2. Ana confirma. O Banco A bloqueia R$ 100 na conta dela, para que o mesmo dinheiro não seja gasto duas vezes.
+3. O Banco A envia uma ordem de pagamento ao SPI, que a repassa ao Banco B.
+4. O Banco B verifica se a conta de Bruno existe e pode receber. Se estiver tudo certo, responde ao SPI que aceita.
+5. O SPI transfere os R$ 100 do Banco A para o Banco B e avisa os dois. O Banco B credita Bruno, e o Banco A mostra o comprovante a Ana.
+
+O quinto passo contém o momento mais importante. A transferência feita pelo SPI se chama **liquidação**. Antes dela, qualquer problema pode ser resolvido com o desbloqueio do valor. Depois dela, o dinheiro pertence a outra pessoa, e a única saída é fazer uma nova transferência, no sentido contrário.
+
+## Duas viagens diferentes
+
+A consulta da chave e o pagamento são operações independentes. A primeira pode ser repetida à vontade, porque não muda nada. Ana pode digitar a chave, ver o nome e desistir. A segunda movimenta dinheiro, e por isso precisa de cuidados que aparecem ao longo de toda a trilha: um identificador único, um prazo máximo e uma regra clara para o que fazer quando uma resposta não chega.
+
+Também é possível pagar sem usar o DICT. Se Ana digitar o banco, a agência e a conta de Bruno, o Banco A já tem todos os dados de que precisa e vai direto para a ordem de pagamento.
+
+## De onde vêm as informações
+
+O código dos sistemas do Banco Central não é público, mas as regras são. Os manuais descrevem cada fluxo passo a passo, o catálogo de mensagens traz exemplos em XML, e a especificação da API Pix está no GitHub. Cada seção desta trilha indica a página do documento em que se baseia.
+
+<Sources>
+<Src p="fluxos#p31">O fluxo completo, em 21 passos</Src>
+<Src p="fluxos#p5">Como a ordem de pagamento é criada a partir de uma chave</Src>
+<Src p="icom#p6">Os dois sistemas do Banco Central</Src>
+</Sources>

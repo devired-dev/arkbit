@@ -1,0 +1,87 @@
+---
+title: "QR Code dinâmico"
+part: 2
+order: 8
+description: "O QR Code de uma loja virtual costuma trazer apenas um endereço. Esta lição acompanha o aplicativo do pagador enquanto ele busca a cobrança e verifica se ela foi mesmo criada pelo banco do recebedor."
+quiz:
+  question: "A assinatura de uma cobrança está matematicamente correta, mas a chave usada veio de um site desconhecido. O que o aplicativo deve fazer?"
+  options:
+    - text: "Aceitar, porque a assinatura é válida."
+      correct: false
+      why: "Qualquer pessoa pode criar um par de chaves e assinar o que quiser. A assinatura só vale se a chave pertencer a um banco cadastrado."
+    - text: "Recusar, porque a chave precisa estar no site de um participante cadastrado no Pix."
+      correct: true
+      why: "A conferência tem duas partes: a assinatura precisa estar certa, e a chave precisa pertencer a quem diz ter assinado."
+    - text: "Mostrar o valor e deixar o usuário decidir."
+      correct: false
+      why: "O aplicativo só pode usar os dados da cobrança depois de validar a assinatura."
+---
+
+## Um endereço no lugar dos dados
+
+Um código dinâmico tem a mesma estrutura do [estático](/pix/qr-code/), mas o campo da chave dá lugar a um endereço com até 77 caracteres, sem o `https://`:
+
+```text
+pix.example.com/8b3da2f39a4140d1a91abd93113bd441
+```
+
+O servidor pertence ao banco do recebedor. Como o código guarda só o endereço, o que está do outro lado pode mudar sem que a imagem mude. A cobrança pode expirar, ser cancelada ou ter os juros atualizados no dia do pagamento. É possível até usar o mesmo código impresso para uma cobrança diferente a cada cliente.
+
+A última parte do endereço é um código difícil de adivinhar. Quem não leu o QR Code não deve conseguir chegar à cobrança de outra pessoa por tentativa.
+
+<Diagram id="px-dinamico">
+O que o aplicativo do pagador faz depois de ler o código.
+</Diagram>
+
+## O conteúdo
+
+A resposta do servidor tem três partes separadas por pontos. O formato se chama **JWS**, sigla de JSON Web Signature:
+
+```text
+cabeçalho . conteúdo . assinatura
+```
+
+O conteúdo é um JSON com os dados da cobrança. Este exemplo é da especificação da API Pix:
+
+```json
+{
+  "calendario": { "criacao": "2020-09-15T19:39:54.013Z", "expiracao": 3600 },
+  "txid": "fc9a4366ff3d4964b5dbc6c91a8722d3",
+  "revisao": 3,
+  "status": "ATIVA",
+  "valor": { "original": "500.00" },
+  "chave": "7407c9c8-f78b-11ea-adc1-0242ac120002",
+  "solicitacaoPagador": "Informar cartao fidelidade"
+}
+```
+
+A chave Pix aparece aqui, e não no QR Code. O campo `expiracao` dá o prazo em segundos, que neste caso é de uma hora. O `status` precisa ser `ATIVA` para que a cobrança possa ser paga.
+
+Se o QR Code também trouxer um valor ou um txid nos campos comuns, o aplicativo deve ignorá-los. Vale sempre o que veio do endereço.
+
+<Sources>
+<Src p="iniciacao#p10">O formato do endereço</Src>
+<Src p="iniciacao#p15">Os campos do QR Code dinâmico</Src>
+<Src p="openapi.yaml#L4528-L4545">O exemplo de cobrança</Src>
+</Sources>
+
+## Quem assinou
+
+Um código dinâmico falso poderia apontar para um servidor do golpista. Por isso o aplicativo faz várias verificações antes de mostrar qualquer informação:
+
+1. O endereço usa HTTPS, com TLS 1.2 ou mais novo.
+2. O certificado do site está cadastrado no Pix por um participante.
+3. O cabeçalho do JWS informa onde está a chave pública, no campo `jku`. Esse endereço precisa ser do mesmo site associado ao certificado cadastrado.
+4. A assinatura confere com a chave pública.
+
+A segunda e a terceira verificações são essenciais. Sem elas, o golpista poderia assinar a cobrança com uma chave própria, e a conta da assinatura daria certo.
+
+O cabeçalho também informa o algoritmo usado, no campo `alg`. O manual proíbe os valores `none`, que significa sem assinatura, e `HS256` e parecidos, que usam a mesma chave para assinar e para conferir. São permitidos algoritmos com chave pública, como `RS256` e `ES256`, e os recomendados são `PS256` e `PS512`.
+
+Depois da validação, o banco do pagador ainda consulta a chave no DICT, como em qualquer outro pagamento.
+
+<Sources>
+<Src p="seguranca#p28">O cabeçalho e os algoritmos permitidos</Src>
+<Src p="seguranca#p30">As verificações que o aplicativo deve fazer</Src>
+<Src p="iniciacao#p29">O exemplo completo de leitura</Src>
+</Sources>

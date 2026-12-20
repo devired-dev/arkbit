@@ -1,0 +1,71 @@
+---
+title: "Enviar duas vezes sem pagar duas vezes"
+part: 3
+order: 12
+description: "Se a conexão cai logo depois do envio, o banco não sabe se a ordem chegou. Esta lição mostra como um identificador único permite repetir o envio com segurança, e o que esse identificador contém."
+quiz:
+  question: "O banco não recebeu resposta para uma ordem de pagamento. O que ele deve fazer?"
+  options:
+    - text: "Desbloquear o dinheiro e pedir que o cliente tente de novo."
+      correct: false
+      why: "Se a primeira ordem tiver chegado, o pagamento pode ser liquidado. O cliente pagaria duas vezes."
+    - text: "Reenviar a mesma ordem, com o mesmo EndToEndId."
+      correct: true
+      why: "Se o SPI já a conhece, repete a resposta anterior. Se não conhece, começa a processá-la. Nos dois casos há um único pagamento."
+    - text: "Reenviar com um EndToEndId novo, para não ser confundida com a anterior."
+      correct: false
+      why: "Para o SPI, seria outro pagamento. O resultado poderia ser um débito em dobro."
+---
+
+## A dúvida
+
+O Banco A envia uma ordem de R$ 100, e a conexão cai antes da resposta. Há duas explicações, e de fora elas são idênticas. A ordem pode ter se perdido no caminho. Ou o SPI pode tê-la recebido, e foi a resposta que se perdeu.
+
+Se o banco desistir e a ordem tiver chegado, o dinheiro sairá sem que ele saiba. Se enviar uma ordem nova, pode pagar duas vezes. Nenhuma das duas saídas serve.
+
+## A regra
+
+O Pix resolve o problema com **idempotência**. O termo descreve uma operação que pode ser repetida sem mudar o resultado. Apertar o botão de um elevador é um exemplo: apertar cinco vezes chama o elevador uma vez só.
+
+Para que funcione, cada operação tem um identificador, e quem a recebe guarda os identificadores que já viu. Ao receber uma ordem, o SPI segue esta regra:
+
+| O identificador | O conteúdo | O que o SPI faz |
+|---|---|---|
+| é novo | | processa normalmente |
+| já foi visto | é igual | repete a resposta que tinha dado |
+| já foi visto | é diferente | responde com um erro |
+
+Diante da dúvida, o banco reenvia a mesma ordem. Não é necessário perguntar antes se a primeira chegou. Nos pagamentos e nas devoluções, o SPI aplica a regra por uma janela de 24 horas.
+
+A mesma obrigação vale para os bancos, porque o SPI também pode entregar uma mensagem mais de uma vez. O Banco B deve responder à segunda cópia com o mesmo aceite e creditar Bruno apenas uma vez.
+
+## O EndToEndId
+
+Na ordem de pagamento, o identificador é o `EndToEndId`. O nome vem do inglês e significa “de ponta a ponta”, porque ele não muda durante todo o percurso. Aparece na consulta ao DICT, na ordem, nas respostas e no comprovante que Ana pode mostrar ao suporte.
+
+São 32 caracteres, e cada parte tem um significado:
+
+<Diagram id="px-e2e">
+Um identificador de exemplo. Letras maiúsculas e minúsculas são diferentes.
+</Diagram>
+
+O formato garante que dois bancos nunca criem o mesmo identificador, mesmo sem combinar nada. O código da instituição faz parte dele, e cada uma só precisa cuidar para não se repetir dentro do mesmo minuto.
+
+## O identificador certo
+
+Cada tipo de operação tem o próprio identificador. Na devolução é o `RtrId`, que começa com D. O `MsgId`, que também aparece nas mensagens, não serve para esse controle. Ele identifica o envelope, e um envelope pode levar muitos pagamentos.
+
+Em um banco de dados, a forma mais segura de aplicar a regra é um índice único:
+
+```sql
+CREATE UNIQUE INDEX pagamento_unico ON pagamentos (end_to_end_id);
+```
+
+Se o programa apenas procurasse o identificador antes de inserir, duas cópias que chegassem ao mesmo tempo poderiam passar juntas: as duas procurariam, nenhuma encontraria, e as duas seriam gravadas. Com o índice, o banco de dados recusa a segunda.
+
+<Sources>
+<Src p="catalogo#p15">A regra de idempotência</Src>
+<Src p="catalogo#p16">O identificador usado em cada mensagem</Src>
+<Src p="catalogo#p18">A janela de 24 horas</Src>
+<Src p="mensagens">O formato do EndToEndId, na planilha da pacs.008</Src>
+</Sources>

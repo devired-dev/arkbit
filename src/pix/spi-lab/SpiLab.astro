@@ -1,0 +1,84 @@
+---
+import '~/lesson/lab.css';
+import { SCENARIOS } from './engine';
+const places = [['payer', 'Conta de Ana', 'no Banco A'], ['piA', 'Conta PI do Banco A', 'no Banco Central'], ['piB', 'Conta PI do Banco B', 'no Banco Central'], ['payee', 'Conta de Bruno', 'no Banco B']];
+---
+<ark-spi-lab class="lab">
+  <div class="lab-ops" role="group" aria-label="Situações">
+    {Object.entries(SCENARIOS).map(([k, s], i) => <button type="button" data-scenario={k} aria-pressed={i === 0 ? 'true' : 'false'}>{s.name}</button>)}
+  </div>
+  <div class="spi-money">{places.map(([k, name, where]) => (
+    <section data-place={k}><h3>{name}</h3><small>{where}</small><p data-free></p><p class="spi-held" data-held></p></section>
+  ))}</div>
+  <div class="spi-bar">
+    <button type="button" data-next>Próximo passo</button><button type="button" data-reset>Recomeçar</button><span data-count></span>
+  </div>
+  <p class="spi-note" aria-live="polite" data-note></p>
+  <ol class="spi-log" data-log></ol>
+</ark-spi-lab>
+<style is:global>
+  .spi-money { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); border-bottom: 1px solid var(--line); }
+  .spi-money section { padding: 18px 20px; min-width: 0; transition: background .2s steps(3); }
+  .spi-money section + section { border-left: 1px solid var(--line); }
+  .spi-money section.moved { background: #14265a; }
+  .prose .spi-money h3 { margin: 0; font: 600 16px/1.35 var(--sans); }
+  .spi-money small { color: var(--muted); font-size: 15px; }
+  .prose .spi-money p { margin: 12px 0 0; color: var(--head); font: 400 27px/1.1 var(--display); }
+  .prose .spi-money .spi-held { min-height: 1.5em; margin-top: 8px; color: var(--accent); font: 400 15px/1.4 var(--mono); }
+  .spi-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 14px 20px; border-bottom: 1px solid var(--line); }
+  .spi-bar button { padding: 7px 16px; border: 1px solid var(--line-2); border-radius: 2px; background: var(--raise); color: var(--head); font-size: 16px; line-height: 1.5; }
+  .spi-bar button:hover:not(:disabled) { border-color: var(--accent); }
+  .spi-bar button:disabled { opacity: .45; cursor: default; }
+  .spi-bar [data-next] { background: var(--accent); border-color: var(--accent); color: var(--ink); font-weight: 600; }
+  .spi-bar span { margin-left: auto; color: var(--muted); font-size: 15px; }
+  .prose .spi-note { max-width: none; min-height: 6.4em; margin: 0; padding: 16px 20px; border-bottom: 1px solid var(--line); color: var(--head); font-size: 17px; line-height: 1.55; }
+  .prose .spi-log { min-height: 396px; margin: 0; padding: 8px 20px 16px; list-style: none; }
+  .prose .spi-log li { display: grid; grid-template-columns: 2ch 230px minmax(0, 1fr); gap: 18px; margin: 0; padding: 5px 0; color: var(--muted); font-size: 16px; line-height: 1.5; }
+  .prose .spi-log li:last-child { color: var(--head); }
+  .spi-log b { font-weight: 500; color: var(--accent); }
+  .spi-log .bad b { color: var(--check); }
+  @media (max-width: 900px) { .spi-money { grid-template-columns: 1fr 1fr; } .spi-money section:nth-child(3) { border-left: 0; } .spi-money section:nth-child(n + 3) { border-top: 1px solid var(--line); } }
+  @media (max-width: 640px) {
+    .spi-money section { padding: 14px 12px; } .prose .spi-money p:first-of-type { font-size: 23px; } .spi-bar, .prose .spi-note { padding-inline: 12px; } .prose .spi-note { min-height: 11em; }
+    .prose .spi-log { min-height: 0; padding-inline: 12px; } .prose .spi-log li { grid-template-columns: 2ch minmax(0, 1fr); gap: 0 10px; } .prose .spi-log b { grid-column: 2; }
+  }
+</style>
+<script>
+  import { SCENARIOS, moneyAt, type Place } from './engine';
+  const reais = (n: number) => `R$ ${n.toLocaleString('pt-BR')}`;
+  customElements.define('ark-spi-lab', class extends HTMLElement {
+    key = 'aceito';
+    done = 0;
+    connectedCallback() {
+      this.addEventListener('click', (e) => {
+        const b = (e.target as HTMLElement).closest<HTMLElement>('button');
+        if (!b) return;
+        if (b.dataset.scenario) { this.key = b.dataset.scenario; this.done = 0; }
+        else if (b.matches('[data-next]')) this.done++;
+        else this.done = 0;
+        this.draw();
+      });
+      this.draw();
+    }
+    draw() {
+      const s = SCENARIOS[this.key], now = moneyAt(s, this.done), step = s.steps[this.done - 1];
+      this.querySelectorAll<HTMLElement>('[data-scenario]').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.scenario === this.key)));
+      this.querySelectorAll<HTMLElement>('[data-place]').forEach((el) => {
+        const k = el.dataset.place as Place, m = now[k];
+        el.querySelector('[data-free]')!.textContent = reais(m.free);
+        el.querySelector('[data-held]')!.textContent = m.held ? `${k === 'payee' ? 'a receber' : 'bloqueado'}: ${reais(m.held)}` : '';
+        el.classList.toggle('moved', !!step?.change?.[k]);
+      });
+      this.querySelector<HTMLButtonElement>('[data-next]')!.disabled = this.done === s.steps.length;
+      this.querySelector<HTMLButtonElement>('[data-reset]')!.disabled = !this.done;
+      this.querySelector('[data-count]')!.textContent = `${this.done} de ${s.steps.length}`;
+      this.querySelector('[data-note]')!.textContent = step?.note ?? 'Ana tem conta no Banco A e vai pagar R$ 100 a Bruno, que tem conta no Banco B. Avance um passo de cada vez e acompanhe os quatro saldos.';
+      this.querySelector('[data-log]')!.replaceChildren(...s.steps.slice(0, this.done).map((x, i) => {
+        const li = document.createElement('li'), cell = (tag: string, t: string) => Object.assign(document.createElement(tag), { textContent: t });
+        li.className = x.bad ? 'bad' : '';
+        li.append(cell('span', String(i + 1)), cell('span', x.to ? `${x.from} → ${x.to}` : x.from), cell('b', x.msg));
+        return li;
+      }));
+    }
+  });
+</script>

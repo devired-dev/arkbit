@@ -1,0 +1,96 @@
+---
+title: "Da chave à conta"
+part: 2
+order: 3
+description: "O DICT é o cadastro que transforma um e-mail ou um telefone nos dados de uma conta. Esta lição mostra o que ele guarda, como uma consulta é feita e por que o aplicativo exibe só uma parte da resposta."
+quiz:
+  question: "Por que a chave aleatória não pode ser escolhida pelo usuário?"
+  options:
+    - text: "Porque ela precisa conter o número da conta."
+      correct: false
+      why: "A chave aleatória não contém nenhuma informação sobre a conta ou sobre o dono."
+    - text: "Porque ela é um número sorteado pelo próprio DICT."
+      correct: true
+      why: "O DICT gera um UUID. Como ele não significa nada, pode ser entregue a um desconhecido sem revelar telefone, e-mail ou CPF."
+    - text: "Porque cada banco tem uma lista própria de chaves aleatórias."
+      correct: false
+      why: "O cadastro é único e fica no Banco Central. O banco apenas pede a criação."
+---
+
+## O vínculo
+
+Uma chave Pix é um apelido para uma conta. Quem precisa receber informa o apelido, e o sistema descobre o resto. A ideia é a mesma do DNS, que transforma o nome de um site no endereço de um servidor.
+
+O cadastro se chama **DICT**, sigla de Diretório de Identificadores de Contas Transacionais. Cada registro dele é um **vínculo** e reúne três coisas: a chave, a conta e o dono da conta.
+
+| Tipo de chave | Formato | Exemplo |
+|---|---|---|
+| CPF | 11 números | `12345678900` |
+| CNPJ | 14 letras ou números | `00038166000105` |
+| Telefone | código do país e do estado | `+5561912345678` |
+| E-mail | até 77 caracteres | `fulano@example.com` |
+| Aleatória | UUID | `123e4567-e12b-12d1-a456-426655440000` |
+
+Uma pessoa pode ter até 5 chaves em cada conta, e uma empresa, até 20. Uma chave só pode apontar para uma conta de cada vez.
+
+Antes de registrar um telefone ou e-mail, o banco envia um código para confirmar que ele pertence ao cliente. No caso do CPF e do CNPJ, confere se o número é o mesmo usado na abertura da conta. A chave aleatória dispensa essa verificação, porque é sorteada pelo DICT.
+
+<Sources>
+<Src p="dict#p5">Os formatos e os limites por conta</Src>
+<Src p="dict#p6">Como a posse de uma chave é verificada</Src>
+</Sources>
+
+## A consulta
+
+Quando Ana digita o e-mail de Bruno, o Banco A faz uma requisição HTTP ao DICT. Ela se chama `GET /entries/{Key}` e leva três cabeçalhos:
+
+```http
+GET /api/v2/entries/bruno@example.com
+PI-RequestingParticipant: 12345678
+PI-PayerId: 11122233300
+PI-EndToEndId: E1234567820201209122100000000001
+```
+
+O primeiro identifica a instituição que pergunta. O segundo é o CPF de Ana, usado para [limitar o número de consultas](/pix/varredura/) de cada pessoa. O terceiro já é o identificador do pagamento que ela talvez faça. Com ele, o DICT consegue saber depois se a consulta virou um pagamento.
+
+<Diagram id="px-consulta">
+A consulta só traz informações. Nenhum saldo muda até aqui.
+</Diagram>
+
+A resposta é um documento XML assinado pelo Banco Central. O trecho principal, com os dados de exemplo da documentação, é este:
+
+```xml
+<Entry>
+  <Key>11122233300</Key>
+  <KeyType>CPF</KeyType>
+  <Account>
+    <Participant>12345678</Participant>
+    <Branch>0001</Branch>
+    <AccountNumber>0007654321</AccountNumber>
+    <AccountType>CACC</AccountType>
+  </Account>
+  <Owner>
+    <Type>NATURAL_PERSON</Type>
+    <TaxIdNumber>11122233300</TaxIdNumber>
+    <Name>João Silva</Name>
+  </Owner>
+</Entry>
+```
+
+`Participant` é o código da instituição, chamado ISPB. `CACC` indica uma conta-corrente. Com esses dados, o Banco A já pode montar a ordem de pagamento.
+
+## O que o banco sabe e o que Ana vê
+
+A resposta pode trazer também números sobre o histórico do recebedor: quantos Pix ele recebeu nos últimos 90 dias, quantas vezes foi marcado por fraude e quantas contestações estão abertas. O banco usa essas informações para decidir se o pagamento parece arriscado.
+
+Ana não vê nada disso. O aplicativo só pode mostrar o nome, o CPF com parte dos números escondida (ou o CNPJ completo, se for uma empresa), a própria chave e o nome do banco. Todo o resto é de uso exclusivo da instituição.
+
+## Quando a chave muda
+
+O DICT não manda avisos quando uma chave muda de conta. Por isso, o banco não pode guardar a resposta de hoje para usar em um pagamento daqui a um mês. Em um Pix agendado, ele consulta a chave outra vez na data marcada. Se ela não existir mais ou se pertencer a outra pessoa, o pagamento é cancelado.
+
+<Sources>
+<Src p="api-dict#operation/getEntry">A consulta de vínculo</Src>
+<Src p="dict#p52">Os dados que podem ser exibidos ao usuário</Src>
+<Src p="fluxos#p33">A nova consulta em pagamentos agendados</Src>
+</Sources>

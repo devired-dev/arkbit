@@ -1,0 +1,71 @@
+---
+title: "Quem participa"
+part: 1
+order: 2
+description: "Nem todo aplicativo que oferece Pix está ligado diretamente ao Banco Central. Esta lição explica a diferença entre participantes diretos e indiretos e apresenta a conta por onde o dinheiro realmente passa."
+quiz:
+  question: "Ana e Carla têm conta no mesmo banco, e Ana faz um Pix para Carla. O que acontece no SPI?"
+  options:
+    - text: "O SPI tira o dinheiro da Conta PI do banco e coloca de volta na mesma conta."
+      correct: false
+      why: "O SPI recusa esse tipo de ordem com o código AG12, porque não há nada a transferir entre instituições."
+    - text: "Nada. O banco registra a transferência nos próprios sistemas."
+      correct: true
+      why: "O dinheiro já está na instituição e só muda de cliente. O banco informa a operação ao Banco Central depois."
+    - text: "O SPI guarda a ordem até que outro banco participe."
+      correct: false
+      why: "Cada ordem trata de um único pagamento, com um pagador e um recebedor já definidos."
+---
+
+## PSP
+
+Os manuais quase não usam a palavra banco. Eles falam em **PSP**, sigla de prestador de serviços de pagamento, porque o Pix também é oferecido por cooperativas e instituições de pagamento. Nesta trilha, “banco” é usado como sinônimo de PSP, para facilitar a leitura.
+
+Em cada pagamento há um PSP do pagador e um PSP do recebedor. A mesma instituição ocupa as duas posições o tempo todo, uma em cada transação.
+
+## A Conta PI
+
+O dinheiro que Ana vê no aplicativo é um registro nos sistemas do Banco A. Ele significa que o banco deve aquele valor a ela. O Banco Central não conhece a conta de Ana e não tem como debitá-la.
+
+O que ele controla é outra conta, aberta pelo próprio banco. Cada instituição ligada ao SPI mantém no Banco Central uma **Conta PI**, abreviação de Conta Pagamentos Instantâneos. Quando Ana paga a Bruno, o SPI diminui o saldo da Conta PI do Banco A e aumenta o da Conta PI do Banco B. Os bancos, por sua vez, ajustam as contas dos seus clientes.
+
+Há então quatro saldos envolvidos em um Pix: o de Ana, o da Conta PI do Banco A, o da Conta PI do Banco B e o de Bruno. A lição sobre a [liquidação](/pix/liquidacao/) permite acompanhar os quatro.
+
+O banco precisa colocar dinheiro na Conta PI antes que os clientes o usem. Se o saldo não cobrir um pagamento, o SPI rejeita a ordem, mesmo que o cliente tenha dinheiro de sobra. Como o Pix funciona também de madrugada e nos feriados, calcular quanto deixar nessa conta é uma tarefa diária das instituições. O dinheiro normalmente vem do STR, o sistema em que elas movimentam grandes valores entre si. As instituições financeiras também podem obter saldo entregando títulos públicos em garantia.
+
+<Sources>
+<Src p="fluxos#p31">O débito e o crédito nas Contas PI</Src>
+<Src p="adesao#p8">As formas de abastecer a Conta PI</Src>
+</Sources>
+
+## Participação direta e indireta
+
+Manter uma conexão com o SPI exige equipe, testes, certificados e disponibilidade a qualquer hora. Muitas instituições menores preferem contratar outra para fazer essa parte.
+
+<Pair>
+<Side title="Participante direto">Tem Conta PI própria e troca mensagens com o SPI.</Side>
+<Side title="Participante indireto">Oferece Pix aos clientes, mas usa a conexão e a Conta PI de um participante direto, chamado de **liquidante**.</Side>
+</Pair>
+
+<Diagram id="px-participantes">
+A Fintech C não aparece para o SPI como dona de uma conta. Os pagamentos dos clientes dela saem da Conta PI do Banco A.
+</Diagram>
+
+Para o cliente, a diferença quase não aparece. Para a instituição, ela importa bastante: se o liquidante ficar fora do ar, os Pix do participante indireto também param.
+
+## Pagamentos que não passam pelo SPI
+
+Se Ana e Carla têm conta no mesmo banco, o dinheiro não precisa mudar de instituição. O banco debita uma conta, credita a outra e encerra o assunto nos próprios sistemas. Esse tipo de operação é conhecido como **book transfer**. O mesmo vale para dois participantes indiretos que usam o mesmo liquidante, pois o dinheiro continua na mesma Conta PI.
+
+O SPI rejeita ordens desse tipo com o código `AG12`. Para que o Banco Central tenha o registro completo, as instituições enviam depois uma mensagem chamada trck.002 com os dados de cada uma dessas transações, em até 30 dias. Elas são usadas para [rastrear fraudes](/pix/med/).
+
+## O iniciador
+
+Existe ainda um participante que não guarda o dinheiro do usuário. O **iniciador de pagamento** monta a ordem, por exemplo dentro de uma loja virtual, e a encaminha ao banco em que o cliente tem conta. O cliente autoriza no próprio banco, que executa o pagamento normalmente.
+
+<Sources>
+<Src p="fluxos#p45">Participantes indiretos com o mesmo liquidante</Src>
+<Src p="catalogo#p18">O envio das transações liquidadas fora do SPI</Src>
+<Src p="tempos#p4">O prazo de 30 dias</Src>
+<Src p="fluxos#p26">Transação iniciada por um prestador de serviço de iniciação</Src>
+</Sources>

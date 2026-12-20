@@ -1,0 +1,72 @@
+---
+title: "O texto do QR Code"
+part: 2
+order: 7
+description: "Um QR Code do Pix guarda um texto curto, o mesmo do “Pix Copia e Cola”. Esta lição mostra como esse texto é organizado. Você pode abrir um código, campo por campo, e ver o que acontece quando uma letra muda."
+quiz:
+  question: "Um golpista troca a chave de um QR Code e recalcula o CRC. O aplicativo percebe?"
+  options:
+    - text: "Sim, porque o CRC deixa de conferir."
+      correct: false
+      why: "O cálculo do CRC é público e não usa segredo. Qualquer pessoa pode refazê-lo para o texto alterado."
+    - text: "Não pelo CRC. A proteção é conferir o nome do recebedor antes de confirmar."
+      correct: true
+      why: "O CRC só detecta erros de leitura. O nome que aparece na tela vem do DICT, e não do código, e por isso revela o dono verdadeiro da chave."
+    - text: "Sim, porque o QR Code estático é assinado pelo banco."
+      correct: false
+      why: "O código estático não tem assinatura. Só a cobrança de um código dinâmico é assinada."
+---
+
+## Um texto em forma de imagem
+
+A imagem de um QR Code é apenas uma maneira de escrever um texto para uma câmera ler. No Pix, esse texto é o mesmo que aparece no botão “Pix Copia e Cola”. O formato se chama **BR Code** e segue um padrão internacional para pagamentos por QR Code, o EMV.
+
+Os dados ficam em sequência, sem espaços nem separadores. Cada um é precedido de dois números: o tipo do campo, com dois dígitos, e o tamanho, também com dois. O formato é conhecido como **TLV**, sigla em inglês de tipo, tamanho e valor. O trecho `5802BR` significa campo 58, com 2 caracteres, valor `BR`.
+
+Alguns campos contêm outros campos no mesmo formato. É o caso do 26, que guarda os dados do Pix.
+
+<QrLab />
+
+## Os campos principais
+
+<Terms>
+<Term name="26 a 51">A conta de quem recebe. Dentro dele, o campo 00 contém `br.gov.bcb.pix`, que informa que se trata de um Pix. O campo 01 é a chave, e o 25 é um endereço, usado no código dinâmico.</Term>
+<Term name="54">O valor. É opcional. Sem ele, o pagador digita quanto quer enviar.</Term>
+<Term name="59 e 60">O nome e a cidade do recebedor. O aplicativo não deve mostrar este nome ao pagador.</Term>
+<Term name="62">Dados adicionais. Dentro dele, o campo 05 é o txid, que permite ao recebedor identificar o pagamento. Três asteriscos indicam que não há txid.</Term>
+<Term name="63">O CRC, sempre no fim.</Term>
+</Terms>
+
+O nome no campo 59 é escrito por quem gerou o código, e nada garante que seja verdadeiro. O aplicativo consulta a chave no [DICT](/pix/chaves/) e mostra o nome que está registrado lá.
+
+## O CRC
+
+Uma câmera pode ler um caractere errado, e uma pessoa pode copiar só parte do texto. Para detectar isso, o código termina com um **CRC16**, um número de 16 bits calculado sobre todo o resto. O leitor repete a conta e compara.
+
+```js
+function crc16(texto) {
+  let crc = 0xffff;
+  for (const byte of new TextEncoder().encode(texto)) {
+    crc ^= byte << 8;
+    for (let bit = 0; bit < 8; bit++)
+      crc = (crc & 0x8000 ? (crc << 1) ^ 0x1021 : crc << 1) & 0xffff;
+  }
+  return crc.toString(16).toUpperCase().padStart(4, '0');
+}
+```
+
+A conta inclui os caracteres `6304`, que são o tipo e o tamanho do próprio campo do CRC. Esquecer esses quatro caracteres é um erro comum de quem implementa o cálculo pela primeira vez.
+
+O CRC encontra acidentes, mas não protege contra fraude. No laboratório, troque uma letra do nome e depois recalcule o CRC. O código alterado volta a ser aceito, porque a conta não depende de nenhum segredo.
+
+## Estático e dinâmico
+
+O código **estático** traz a chave e, se for o caso, o valor. Pode ser gerado por qualquer programa, sem falar com o banco, e continua valendo enquanto a chave existir. Serve para a placa no balcão de uma loja pequena. Como o mesmo código é usado por muitos clientes, é difícil saber quem pagou o quê.
+
+O código **dinâmico** traz um endereço no lugar da chave. O conteúdo da cobrança fica no servidor do banco do recebedor. A [próxima lição](/pix/qr-dinamico/) trata dele.
+
+<Sources>
+<Src p="iniciacao#p11">Os campos do QR Code estático</Src>
+<Src p="iniciacao#p13">O exemplo completo, com o CRC</Src>
+<Src p="iniciacao#p9">A faixa de campos reservada ao Pix</Src>
+</Sources>

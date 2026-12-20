@@ -1,0 +1,115 @@
+---
+title: "As mensagens"
+part: 3
+order: 10
+description: "Os bancos e o SPI conversam por mensagens em XML que seguem um padrão internacional. Esta lição lê uma ordem de pagamento de exemplo, publicada pelo Banco Central, e explica como ela é assinada."
+quiz:
+  question: "Uma pacs.008 tem o horário `2020-01-01T08:30:12.000Z`. Que horas eram em Brasília?"
+  options:
+    - text: "8h30."
+      correct: false
+      why: "A letra Z no fim indica o horário UTC, que está três horas à frente do de Brasília."
+    - text: "5h30."
+      correct: true
+      why: "Todas as mensagens do SPI usam UTC. Para chegar ao horário de Brasília, subtraem-se três horas."
+    - text: "11h30."
+      correct: false
+      why: "A diferença foi aplicada no sentido contrário. Brasília está atrás do UTC."
+---
+
+## ISO 20022
+
+As mensagens do SPI seguem o **ISO 20022**, um padrão usado por sistemas de pagamento de muitos países. Ele define o nome e a estrutura das mensagens financeiras. O Banco Central escolheu as que servem ao Pix e publicou um catálogo com as regras de preenchimento.
+
+O nome de cada mensagem tem um grupo de quatro letras e um número. As mais importantes para esta trilha são estas:
+
+<Terms>
+<Term name="pacs.008">Ordem de pagamento.</Term>
+<Term name="pacs.002">Resposta a uma ordem, com o aceite, a rejeição ou a confirmação.</Term>
+<Term name="pacs.004">[Devolução](/pix/devolucao/) de um pagamento.</Term>
+<Term name="admi.002">Aviso de erro em uma mensagem que nem chegou a ser processada, por exemplo por estar malformada.</Term>
+<Term name="pain.013">Instrução de cobrança do [Pix Automático](/pix/automatico/).</Term>
+</Terms>
+
+## O envelope
+
+Toda mensagem tem duas partes dentro de um elemento chamado `Envelope`:
+
+<Diagram id="px-envelope">
+A estrutura de uma pacs.008. O cabeçalho é igual em todas as mensagens, e só o `Document` muda.
+</Diagram>
+
+O `AppHdr`, também chamado de BAH, informa quem enviou, para quem, quando e em que versão do formato. Também guarda a assinatura. O `Document` é a mensagem propriamente dita. Uma única pacs.008 pode levar vários pagamentos, cada um em um bloco `CdtTrfTxInf`.
+
+## Uma ordem de pagamento
+
+Este é um pagamento do arquivo de exemplos do Banco Central, com alguns blocos omitidos. Os nomes dos campos são abreviações do inglês.
+
+```xml {2,4,5,10,22}
+<PmtId>
+    <EndToEndId>E9999901012341234123412345678900</EndToEndId>
+</PmtId>
+<IntrBkSttlmAmt Ccy="BRL">1000.00</IntrBkSttlmAmt>
+<AccptncDtTm>2020-01-01T08:30:00.000Z</AccptncDtTm>
+<ChrgBr>SLEV</ChrgBr>
+<MndtRltdInf>
+    <Tp>
+        <LclInstrm>
+            <Prtry>DICT</Prtry>
+        </LclInstrm>
+    </Tp>
+</MndtRltdInf>
+<Dbtr>
+    <Nm>Fulano da Silva</Nm>
+    <!-- CPF, agência, conta e banco do pagador -->
+</Dbtr>
+<!-- ... -->
+<CdtrAcct>
+    <!-- agência, conta e tipo da conta do recebedor -->
+    <Prxy>
+        <Id>idContaTransacional0@bc.com.br</Id>
+    </Prxy>
+</CdtrAcct>
+<Purp>
+    <Cd>IPAY</Cd>
+</Purp>
+```
+
+<Terms>
+<Term name="EndToEndId">O identificador do pagamento, o mesmo em todas as mensagens sobre ele. A lição sobre [idempotência](/pix/idempotencia/) mostra para que serve.</Term>
+<Term name="IntrBkSttlmAmt">O valor, sempre com duas casas decimais e ponto.</Term>
+<Term name="AccptncDtTm">O horário em que o banco recebeu a ordem do cliente. O [prazo](/pix/tempos/) de 40 segundos é contado a partir daqui.</Term>
+<Term name="LclInstrm">Como o pagamento começou. `DICT` indica que foi por chave. `MANU` é para dados digitados, `QRES` para QR Code estático, `QRDN` para dinâmico e `AUTO` para Pix Automático.</Term>
+<Term name="Dbtr e Cdtr">O pagador e o recebedor. `DbtrAgt` e `CdtrAgt` são os bancos deles, identificados pelo ISPB.</Term>
+<Term name="Prxy">A chave Pix usada. Ela vai junto com os dados da conta, e não no lugar deles, porque a chave já foi convertida antes.</Term>
+<Term name="Purp">A finalidade. `IPAY` é um pagamento comum.</Term>
+</Terms>
+
+O horário termina com a letra Z, que indica UTC. É o horário de Brasília mais três horas. Enviar o horário local é um erro comum em integrações novas.
+
+## A resposta
+
+A pacs.002 é bem menor. Ela cita o `EndToEndId` da ordem e informa o status:
+
+```xml {3,4}
+<TxInfAndSts>
+    <OrgnlInstrId>E9999901012341234123412345678900</OrgnlInstrId>
+    <OrgnlEndToEndId>E9999901012341234123412345678900</OrgnlEndToEndId>
+    <TxSts>ACSP</TxSts>
+</TxInfAndSts>
+```
+
+## A assinatura
+
+A conexão entre os bancos e o SPI já é criptografada, mas isso só protege a mensagem durante a viagem. É preciso também provar, meses depois, quem deu determinada ordem. Por isso cada mensagem é assinada digitalmente.
+
+O formato se chama **XMLDSig**. Antes de assinar, o programa converte o XML para uma forma padronizada, processo conhecido como **canonicalização**. Dois arquivos XML podem dizer a mesma coisa com a ordem dos atributos diferente, por exemplo, e a assinatura de um não serviria para o outro. Com a forma padronizada, os dois lados calculam a assinatura sobre os mesmos bytes.
+
+O Banco Central confere a assinatura de quem envia, e o banco confere a assinatura do Banco Central em tudo o que recebe. No DICT, as consultas simples são a única exceção e não precisam ser assinadas pelo banco, mas a resposta é.
+
+<Sources>
+<Src p="mensagens">Os esquemas, as planilhas e os exemplos em XML</Src>
+<Src p="catalogo#p10">A estrutura do envelope</Src>
+<Src p="catalogo#p12">O formato das datas</Src>
+<Src p="seguranca#p14">A assinatura digital</Src>
+</Sources>

@@ -1,0 +1,72 @@
+---
+title: "Os prazos"
+part: 3
+order: 13
+description: "Um Pix tem um limite de 40 segundos para terminar, mas a meta é bem menor. Esta lição mostra quanto tempo cabe a cada participante e por que alguns pagamentos demoram de propósito."
+quiz:
+  question: "Um pagamento por chave está há 10 minutos em análise no banco do pagador. O prazo de 40 segundos foi descumprido?"
+  options:
+    - text: "Sim, porque o limite vale para qualquer Pix."
+      correct: false
+      why: "Há uma regra própria para quando o banco do pagador suspeita de fraude."
+    - text: "Não, se houver suspeita de fraude. O banco tem até 30 ou 60 minutos para decidir se autoriza."
+      correct: true
+      why: "Nesse caso, os 40 segundos só começam a contar quando o SPI recebe a ordem. Enquanto isso, o cliente pode cancelar."
+    - text: "Não, porque o prazo só vale para empresas."
+      correct: false
+      why: "O limite é o mesmo para pessoas e empresas."
+---
+
+## O limite e a meta
+
+São dois números diferentes. O **limite** é de 40 segundos. Se o pagamento não for liquidado até lá, o SPI o rejeita. A **meta** é de 6 segundos para metade dos pagamentos e de 10 segundos para 99 em cada 100.
+
+As metas são dadas em percentis, e não em médias. Uma média pode parecer boa mesmo quando alguns clientes esperam muito. Dizer que 99% dos pagamentos terminam em até 10 segundos não deixa esse problema escondido.
+
+## Quem usa o tempo
+
+O manual de tempos divide o percurso em instantes numerados, de t0 a t6, e atribui uma parte a cada participante:
+
+| Trecho | Quem responde | Metade em até | Quase todos em até |
+|---|---|---|---|
+| Da ordem do cliente à criação da pacs.008 | banco do pagador | 0,9 s | 1,5 s (95%) |
+| Processamento no Banco Central | SPI | 2,8 s | 4,6 s (99%) |
+| Da chegada da ordem até o aceite | banco do recebedor | 1,4 s | 2,3 s (95%) |
+| Tudo, até o aviso ao pagador | | 6 s | 10 s (99%) |
+
+<Diagram id="px-tempos">
+Como as metas se encaixam em 6 segundos. O tempo do SPI aparece dividido em duas partes iguais, o que é uma simplificação.
+</Diagram>
+
+O banco do recebedor precisa localizar a conta, conferir o dono, procurar sinais de fraude e responder, tudo em pouco mais de um segundo. Essa é a razão para deixar análises demoradas prontas com antecedência.
+
+A liquidação é o instante t4. Os avisos aos clientes vêm depois. Por isso é possível que o dinheiro já esteja na conta de Bruno e a tela de Ana ainda mostre que o pagamento está em processamento.
+
+## Quando o prazo acaba
+
+A contagem começa no horário que está no campo `AccptncDtTm` da [ordem de pagamento](/pix/mensagens/) e termina na liquidação. Dois códigos indicam que ela estourou:
+
+<Terms>
+<Term name="AB11">O banco do pagador demorou para enviar a ordem.</Term>
+<Term name="AB03">A ordem chegou, mas a liquidação não terminou a tempo no SPI. É o que acontece quando o banco do recebedor não responde.</Term>
+</Terms>
+
+Quem decide que o tempo acabou é sempre o SPI. Os bancos não devem chegar a essa conclusão sozinhos. Se o Banco A desistisse aos 40 segundos pelo próprio relógio, poderia devolver o dinheiro a Ana no mesmo instante em que o SPI concluía a transferência.
+
+## Pagamentos agendados
+
+Um Pix agendado segue pelo canal secundário, e o limite é de 45 minutos. Ninguém está diante da tela esperando, e muitos pagamentos são enviados ao mesmo tempo. Também nesse caso a contagem só começa quando o SPI recebe a ordem.
+
+## Demora por segurança
+
+Se o banco do pagador suspeitar de fraude, pode segurar a ordem para analisá-la. O prazo é de 30 minutos das 8h às 20h em dias úteis e de 60 minutos nos outros horários. O cliente deve ser avisado e pode cancelar o pagamento nesse intervalo.
+
+Essa análise vem antes do envio ao SPI porque depois da liquidação não há mais como voltar atrás.
+
+<Sources>
+<Src p="tempos#p3">Os limites de 40 segundos e de 45 minutos</Src>
+<Src p="tempos#p5">O prazo para casos de suspeita de fraude</Src>
+<Src p="tempos#p9">Os instantes de t0 a t6</Src>
+<Src p="tempos#p10">As metas dos bancos</Src>
+<Src p="tempos#p27">As metas do SPI e do DICT</Src>
+</Sources>

@@ -1,0 +1,7 @@
+{
+  "PUT /cob/{txid}": "openapi.yaml#L867",
+  "GET /pix/{e2eid}": "openapi.yaml#L1721",
+  "PUT /pix/{e2eid}/devolucao/{id}": "openapi.yaml#L1823",
+  "GET /entries/{Key}": "api-dict#operation/getEntry",
+  "POST /funds-recoveries": "api-dict#operation/createFundsRecovery"
+}

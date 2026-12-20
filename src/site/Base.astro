@@ -9,6 +9,7 @@ import SiteIndex from './SiteIndex.astro';
 export interface Crumb { label: string; href?: string }
 interface Props { title: string; description: string; bare?: boolean; crumbs?: Crumb[] }
 const { title, description, bare = false, crumbs = [] } = Astro.props;
+const { name, credit = `O código do ${name} é dos autores do projeto ${name}. Os links apontam para uma versão fixa do repositório.` } = sourceOf(Astro.url.pathname);
 ---
 <!doctype html>
 <html lang="pt-BR">
@@ -32,7 +33,7 @@ const { title, description, bare = false, crumbs = [] } = Astro.props;
     </header>}
     {!bare && <SiteIndex />}
     <slot />
-    {!bare && <footer class="foot">O código do {sourceOf(Astro.url.pathname).name} é dos autores do projeto {sourceOf(Astro.url.pathname).name}. Os links apontam para uma versão fixa do repositório.</footer>}
+    {!bare && <footer class="foot">{credit}</footer>}
     <script>
       import { paint, toggle } from './progress';
       paint();

@@ -1,0 +1,75 @@
+---
+title: "Pix Automático"
+part: 4
+order: 17
+description: "Para pagar uma mensalidade todo mês sem abrir o aplicativo, o cliente autoriza uma vez e o banco faz o resto. Esta lição acompanha uma cobrança, da autorização às novas tentativas quando falta saldo."
+quiz:
+  question: "Ana limitou a conta de luz a R$ 200, e a empresa enviou uma cobrança de R$ 230. O que acontece?"
+  options:
+    - text: "O banco paga R$ 200, e a diferença fica para o mês seguinte."
+      correct: false
+      why: "O pagamento é feito pelo valor da cobrança ou não é feito."
+    - text: "O banco de Ana recusa a cobrança. O limite dela não é informado à empresa na autorização."
+      correct: true
+      why: "O banco do pagador confere cada cobrança com a autorização. Os parâmetros escolhidos pelo cliente, como o valor máximo, não são repassados ao banco da empresa."
+    - text: "A empresa altera o limite automaticamente."
+      correct: false
+      why: "Só o cliente define os parâmetros da própria autorização."
+---
+
+## Três coisas separadas
+
+O Pix Automático serve para cobranças que se repetem, como mensalidades e contas de consumo. Só empresas podem receber por ele. Para entendê-lo, ajuda distinguir três ideias:
+
+<Terms>
+<Term name="Recorrência">A proposta da empresa: quem cobra, o que é cobrado, de quanto em quanto tempo e até quando. Pode ser semanal, mensal, trimestral, semestral ou anual.</Term>
+<Term name="Autorização">A permissão do cliente ao próprio banco. Pode incluir um valor máximo por cobrança.</Term>
+<Term name="Instrução de pagamento">O pedido de cada mês, com o valor e a data.</Term>
+</Terms>
+
+A empresa nunca debita a conta do cliente. Ela envia um pedido, e quem decide pagar é o banco do cliente, depois de comparar o pedido com a autorização.
+
+<Diagram id="px-automatico">
+As duas primeiras etapas acontecem uma vez. As outras três se repetem a cada cobrança.
+</Diagram>
+
+## Autorizar
+
+Há quatro formas de conceder a autorização, que os documentos chamam de **jornadas**:
+
+1. O cliente informa os dados à empresa, que envia um pedido pela infraestrutura do Pix. O aplicativo do banco mostra uma notificação. A mensagem usada é a pain.009.
+2. O cliente lê um QR Code que contém só a recorrência.
+3. O cliente lê um QR Code com uma cobrança imediata e a recorrência. Ao pagar a primeira, autoriza também as próximas.
+4. O cliente paga uma cobrança comum e, depois disso, o aplicativo oferece a autorização para as seguintes.
+
+Em todas, o banco do cliente avisa o da empresa com uma pain.012. Os dois guardam uma cópia da recorrência. O valor máximo escolhido pelo cliente fica apenas no banco dele.
+
+## A cada cobrança
+
+Entre 2 e 10 dias antes do vencimento, o banco da empresa envia uma **pain.013** com o valor e a data. O banco do cliente verifica se existe uma autorização válida, se o valor cabe nela e se já não há outra cobrança para o mesmo período. Depois agenda o pagamento, avisa o cliente e responde com uma **pain.014**, em até 2 horas.
+
+Essa antecedência dá ao cliente tempo para reagir. Ele pode cancelar o pagamento até as 23h59 da véspera. A empresa pode desistir da cobrança até as 22h da véspera.
+
+No dia marcado, entre 0h e 8h, o banco do cliente envia uma ordem de pagamento comum, uma [pacs.008](/pix/mensagens/). Desse ponto em diante, o Pix Automático é igual a qualquer outro Pix e segue pelo canal secundário. O `EndToEndId` da ordem é o mesmo que veio na pain.013, e assim a empresa sabe qual cobrança foi paga.
+
+## Quando falta dinheiro
+
+Se não houver saldo até as 8h, o banco avisa o cliente e tenta outra vez no mesmo dia, entre 18h e 21h. Isso permite que ele deposite o valor durante o dia.
+
+Se a segunda tentativa também falhar, o que acontece depende da recorrência. Ao criá-la, a empresa decide se permite novas tentativas nos dias seguintes. Se permitir, elas podem ocorrer em até três datas, dentro de 7 dias, e sempre com o valor original. Cada uma exige uma nova pain.013.
+
+Essa decisão está registrada no próprio identificador da recorrência. Ele começa com `RR` quando as novas tentativas são permitidas e com `RN` quando não são.
+
+<Note>
+O Pix Automático não é o mesmo que o Pix Agendado recorrente. No agendado, o próprio cliente programa pagamentos de um valor fixo. No automático, é a empresa que envia as cobranças, e o valor pode mudar a cada mês.
+</Note>
+
+<Sources>
+<Src p="automatico#p10">A recorrência e a autorização</Src>
+<Src p="automatico#p13">O formato do identificador da recorrência</Src>
+<Src p="automatico#p28">A comparação entre as quatro jornadas</Src>
+<Src p="automatico#p34">O que o banco do pagador verifica</Src>
+<Src p="automatico#p37">Os prazos de cancelamento</Src>
+<Src p="automatico#p40">A janela de liquidação e a nova tentativa</Src>
+<Src p="automatico#p41">As tentativas depois do vencimento</Src>
+</Sources>

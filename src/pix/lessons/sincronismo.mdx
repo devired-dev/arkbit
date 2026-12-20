@@ -1,0 +1,71 @@
+---
+title: "Dois cadastros iguais"
+part: 2
+order: 6
+description: "Cada banco guarda uma cópia das chaves dos seus clientes, e ela precisa ser igual à do DICT. Esta lição mostra como conferir milhões de registros comparando um único número."
+quiz:
+  question: "Um banco remove uma chave. Como ele calcula o novo VSync?"
+  options:
+    - text: "Recalcula o XOR de todas as chaves que restaram."
+      correct: false
+      why: "Daria o resultado certo, mas não é necessário percorrer a lista inteira."
+    - text: "Faz o XOR do VSync atual com o CID da chave removida."
+      correct: true
+      why: "Aplicar o XOR com o mesmo número duas vezes desfaz o efeito. Por isso a mesma conta serve para incluir e para remover."
+    - text: "Subtrai o CID da chave removida."
+      correct: false
+      why: "O VSync não é uma soma. O XOR compara bit a bit e não usa transporte de um dígito para outro."
+---
+
+## Duas cópias
+
+O DICT é o cadastro oficial, mas o banco também guarda as chaves dos próprios clientes. Ele precisa delas para mostrá-las no aplicativo e para resolver pagamentos internos. Com duas cópias, surge o risco de elas ficarem diferentes. Uma queda de conexão no momento errado basta para que uma chave exista em um lado e não no outro.
+
+Comparar tudo, registro por registro, seria lento e exigiria transportar dados pessoais. O DICT resolve o problema com dois números.
+
+## CID
+
+O **CID** é um número de 256 bits que representa uma chave junto com os dados dela. Para calculá-lo, os dados são unidos em um texto só, separados por `&`:
+
+```python
+dados = "PHONE&+5511987654321&11122233300&João Silva&&12345678&00001&0007654321&CACC"
+chave = bytes(range(1, 17))
+
+cid = hmac.new(chave, dados.encode(), hashlib.sha256).hexdigest()
+# 28c06eb41c4dc9c3ae114831efcac7446c8747777fca8b145ecd31ff8480ae88
+```
+
+O texto traz o tipo da chave, a chave, o CPF do dono, o nome, o nome fantasia (vazio neste caso), o banco, a agência, a conta e o tipo da conta. A função aplicada é a HMAC-SHA256, que mistura o texto com uma sequência de 16 bytes. Essa sequência é sorteada em cada registro. O exemplo usa os números de 1 a 16 porque assim está na documentação.
+
+Se qualquer dado mudar, o CID será completamente diferente. E como os dois lados fazem a mesma conta, devem chegar ao mesmo número.
+
+## VSync
+
+Falta comparar todas as chaves de uma vez. O **VSync** é o resultado da operação XOR aplicada a todos os CIDs de um mesmo tipo de chave.
+
+O XOR compara dois números bit a bit. O resultado tem 1 nas posições em que os bits são diferentes e 0 nas posições em que são iguais.
+
+<Diagram id="px-vsync">
+Os três CIDs e o resultado são os do exemplo da documentação do DICT.
+</Diagram>
+
+A escolha do XOR tem duas vantagens. A ordem não importa, e por isso os dois lados podem percorrer as chaves como preferirem. Além disso, incluir uma chave exige só uma conta, entre o VSync atual e o CID novo. Para remover, a conta é a mesma, pois um segundo XOR com o mesmo número desfaz o primeiro:
+
+```python
+vsync ^= cid_nova      # incluir
+vsync ^= cid_removida  # remover
+```
+
+O banco mantém cinco VSyncs, um para cada tipo de chave, e os envia ao DICT para conferência. A resposta diz apenas se cada um confere ou não.
+
+## Achar a diferença
+
+Quando um VSync não confere, é preciso descobrir qual chave está errada. Há dois caminhos. O primeiro é o registro de alterações do DICT, que mostra os CIDs incluídos e removidos. O segundo é pedir um arquivo com todos os CIDs e compará-los com os do banco.
+
+Esse arquivo não contém nome, telefone ou CPF, apenas números que não dizem nada a quem os encontrar. O banco corrige a própria cópia, calcula o VSync de novo e repete a conferência. Se houver divergência, vale o que está no DICT.
+
+<Sources>
+<Src p="api-dict#group/Diretorio">A API do DICT, com o cálculo do CID e do VSync</Src>
+<Src p="dict#p61">O fluxo de verificação de sincronismo</Src>
+<Src p="dict#p62">O que fazer quando há divergência</Src>
+</Sources>

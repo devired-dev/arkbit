@@ -1,0 +1,61 @@
+---
+title: "Devoluções"
+part: 4
+order: 15
+description: "Um Pix liquidado não pode ser cancelado, mas o dinheiro pode voltar em uma nova transferência. Esta lição explica quem pode pedir a devolução, em que casos e em quanto tempo."
+quiz:
+  question: "Ana digitou a chave errada, conferiu o nome com pressa e pagou a um desconhecido. O banco pode usar o MED para trazer o dinheiro de volta?"
+  options:
+    - text: "Sim, porque foi um engano."
+      correct: false
+      why: "O MED trata de fraudes e de falhas dos sistemas do banco. O pagamento foi feito exatamente como Ana pediu."
+    - text: "Não. A devolução depende de quem recebeu."
+      correct: true
+      why: "O recebedor pode devolver por vontade própria em até 90 dias. O guia do Banco Central cita a chave errada como exemplo do que não é falha operacional."
+    - text: "Sim, se o pedido for feito nos primeiros 40 segundos."
+      correct: false
+      why: "Esse é o prazo para liquidar o pagamento. Depois da liquidação não há cancelamento, mesmo que tenham passado poucos segundos."
+---
+
+## Uma transferência no sentido contrário
+
+Depois da [liquidação](/pix/liquidacao/), o dinheiro pertence ao recebedor. Devolver significa fazer outra transferência, e não apagar a primeira. No extrato aparecem as duas.
+
+A devolução usa uma mensagem própria, a **pacs.004**. Ela cita o EndToEndId do pagamento original e tem o próprio identificador, o `RtrId`. O restante do caminho é conhecido: o SPI bloqueia o valor, repassa a mensagem, espera o aceite e transfere. Não é permitido devolver uma devolução.
+
+## Quem pode iniciar
+
+A decisão pode partir de três lados, e cada caso tem as próprias regras. Um código na mensagem informa o motivo:
+
+| Motivo | Código | Quem decide |
+|---|---|---|
+| O recebedor quer devolver | `MD06` | o recebedor |
+| Falha operacional de um banco | `BE08` | os bancos |
+| Fraude | `FR01` | os bancos |
+| Problema em Pix Saque ou Pix Troco | `SL02` | o recebedor |
+
+O primeiro caso é o mais comum. Uma loja sem estoque ou uma pessoa que recebeu dinheiro por engano pode devolver tudo ou só uma parte, em uma ou mais vezes, até completar o valor original. O prazo é de 90 dias. Não é preciso explicar o motivo.
+
+Uma empresa faz isso pela [API Pix](/pix/api-pix/), com a requisição `PUT /pix/{e2eid}/devolucao/{id}`. O `id` no fim é escolhido pela empresa. Se a resposta se perder, ela repete a chamada com o mesmo `id`, e não com outro, para não devolver duas vezes. A devolução começa com o estado `EM_PROCESSAMENTO` e termina como `DEVOLVIDO` ou `NAO_REALIZADO`.
+
+## Falha operacional
+
+Às vezes o erro é do banco: ele envia o mesmo pagamento duas vezes, manda um valor diferente do que o cliente pediu ou paga sem que ninguém tenha pedido. Nesse caso, o banco do pagador abre uma solicitação no DICT, e o do recebedor pode debitar a conta do cliente sem pedir autorização, desde que haja saldo.
+
+O engano do cliente não entra nessa categoria. O guia do Banco Central lista exemplos que devem ser recusados, e entre eles estão indicar a chave errada e dar a mesma ordem duas vezes. Nesses casos, resta pedir a devolução a quem recebeu.
+
+## Bloqueio por precaução
+
+O banco do recebedor também pode agir sozinho. Se um Pix que acabou de chegar parecer suspeito, ele pode creditá-lo e bloquear o valor por até 72 horas, enquanto investiga. Esse procedimento se chama **bloqueio cautelar**.
+
+Se concluir que houve fraude, devolve o dinheiro com o código `FR01` e registra uma marcação contra o cliente no DICT. Se não encontrar nada errado, libera o valor. Durante o bloqueio, o cliente pode devolver o pagamento inteiro por conta própria, o que ajuda quem recebeu de boa-fé e precisa resolver a venda de outra forma.
+
+Quando a fraude só é descoberta depois, o dinheiro pode já ter passado para outras contas. A [próxima lição](/pix/med/) mostra como ele é rastreado.
+
+<Sources>
+<Src p="med#p6">Quem pode devolver e em que situações</Src>
+<Src p="med#p7">A devolução pelo próprio recebedor</Src>
+<Src p="med#p9">O que não é considerado falha operacional</Src>
+<Src p="med#p19">O bloqueio cautelar</Src>
+<Src p="openapi.yaml#L1823-L1845">A devolução na API Pix</Src>
+</Sources>

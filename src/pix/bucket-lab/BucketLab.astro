@@ -1,0 +1,55 @@
+---
+import '~/lesson/lab.css';
+import { SIZE } from './engine';
+---
+<ark-bucket-lab class="lab">
+  <div class="lab-ops" role="group" aria-label="Ações">
+    <button type="button" data-do="found">Consultar uma chave que existe</button>
+    <button type="button" data-do="missing">Consultar uma que não existe</button>
+    <button type="button" data-do="pay">Pagar</button>
+    <button type="button" data-do="tick">Esperar 1 minuto</button>
+    <button type="button" data-do="scan">Testar números ao acaso</button>
+    <button type="button" data-do="reset">Recomeçar</button>
+  </div>
+  <p class="bucket-note" aria-live="polite" data-note></p>
+  <div class="bucket-body">
+    <div class="bucket-cells" aria-hidden="true">{Array.from({ length: SIZE }, () => <i></i>)}</div>
+    <dl><div><dt>fichas</dt><dd data-tokens></dd></div><div><dt>consultas sem pagamento</dt><dd data-pending></dd></div><div><dt>minutos passados</dt><dd data-minutes></dd></div></dl>
+  </div>
+</ark-bucket-lab>
+<style is:global>
+  .prose .bucket-note { max-width: none; min-height: 5em; margin: 0; padding: 16px 20px; border-bottom: 1px solid var(--line); color: var(--head); font-size: 17px; line-height: 1.55; }
+  .bucket-body { display: grid; grid-template-columns: minmax(0, 1fr) 260px; gap: 28px; padding: 20px; }
+  .bucket-cells { display: grid; grid-template-columns: repeat(20, minmax(0, 1fr)); gap: 3px; align-content: start; }
+  .bucket-cells i { aspect-ratio: 1; background: #0e1936; }
+  .bucket-cells i.on { background: var(--blue); }
+  .bucket-cells i.debt { background: var(--hit); }
+  .prose .bucket-body dl { margin: 0; }
+  .prose .bucket-body dl > div { display: flex; justify-content: space-between; align-items: baseline; gap: 16px; padding: 10px 0; border-bottom: 1px solid var(--line); }
+  .prose .bucket-body dt { margin: 0; color: var(--muted); font-size: 16px; font-weight: 400; line-height: 1.4; }
+  .prose .bucket-body dd { margin: 0; color: var(--head); font: 400 26px/1.2 var(--display); }
+  .prose .bucket-body dd.bad { color: var(--check); }
+  ark-bucket-lab .lab-ops button:disabled { opacity: .45; cursor: default; }
+  @media (max-width: 640px) { .bucket-body { grid-template-columns: minmax(0, 1fr); padding: 16px 12px; } .prose .bucket-note { padding-inline: 12px; min-height: 8em; } }
+</style>
+<script>
+  import { lookup, pay, scan, start, tick, type State } from './engine';
+  const actions: Record<string, (s: State) => State> = { found: (s) => lookup(s, true), missing: (s) => lookup(s, false), pay, tick, scan, reset: start };
+  customElements.define('ark-bucket-lab', class extends HTMLElement {
+    state = start();
+    connectedCallback() {
+      this.addEventListener('click', (e) => {
+        const b = (e.target as HTMLElement).closest<HTMLElement>('[data-do]');
+        if (b) { this.state = actions[b.dataset.do!](this.state); this.draw(); }
+      });
+      this.draw();
+    }
+    draw() {
+      const s = this.state, put = (k: string, v: string | number) => { const e = this.querySelector(`[data-${k}]`)!; e.textContent = String(v); return e; };
+      put('note', s.note); put('pending', s.pending); put('minutes', s.minutes);
+      put('tokens', s.tokens).classList.toggle('bad', s.tokens < 1);
+      this.querySelector<HTMLButtonElement>('[data-do=pay]')!.disabled = !s.pending;
+      this.querySelectorAll('.bucket-cells i').forEach((c, i) => { c.className = i < s.tokens ? 'on' : i < -s.tokens ? 'debt' : ''; });
+    }
+  });
+</script>

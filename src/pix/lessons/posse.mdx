@@ -1,0 +1,65 @@
+---
+title: "Quando a chave já tem dono"
+part: 2
+order: 5
+description: "Uma chave pode mudar de banco ou até de pessoa, como acontece com um número de celular reaproveitado pela operadora. Esta lição compara os dois processos e mostra o que acontece quando ninguém responde."
+quiz:
+  question: "Bruno comprou um chip, e o número já é chave Pix de outra pessoa, que não responde aos avisos do banco. O que acontece?"
+  options:
+    - text: "O pedido é cancelado depois de 7 dias."
+      correct: false
+      why: "Essa é a regra da portabilidade, em que o dono é o mesmo. Aqui o pedido é uma reivindicação de posse."
+    - text: "O pedido é confirmado depois de 7 dias, e o antigo dono ainda tem outros 7 para contestar."
+      correct: true
+      why: "Se o antigo dono não responde, é provável que não use mais o número. Os 7 dias seguintes protegem quem só demorou a ver o aviso."
+    - text: "O número fica bloqueado para sempre."
+      correct: false
+      why: "Se isso acontecesse, números reaproveitados nunca mais serviriam como chave."
+---
+
+## Duas situações parecidas
+
+Bruno abre conta em outro banco e tenta registrar o telefone como chave. O DICT responde que ela já existe. Há duas explicações possíveis, e cada uma leva a um processo diferente.
+
+<Terms>
+<Term name="Portabilidade">A chave já é de Bruno, mas está ligada à conta dele em outro banco. Ele quer levá-la para a conta nova.</Term>
+<Term name="Reivindicação de posse">A chave está no nome de outra pessoa. Bruno comprou um chip, e o número pertenceu antes a alguém que o registrou.</Term>
+</Terms>
+
+Nos dois casos, o banco que pede a chave é chamado de **reivindicador**, e o que a tem no momento, de **doador**.
+
+## Como o pedido circula
+
+Os dois bancos não se falam. O reivindicador cria um pedido no DICT, e o doador o encontra ao consultar a lista de pedidos, o que deve fazer pelo menos uma vez por minuto. Em seguida, ele pergunta ao cliente.
+
+O pedido passa por estes estados:
+
+<Terms>
+<Term name="Aberto">O pedido foi criado, e o doador ainda não o viu.</Term>
+<Term name="Aguardando resolução">O doador já sabe e está esperando a resposta do cliente.</Term>
+<Term name="Confirmado">A mudança foi aceita. A chave não pertence mais ao doador.</Term>
+<Term name="Completo">A chave está registrada na conta nova.</Term>
+<Term name="Cancelado">A chave fica como estava.</Term>
+</Terms>
+
+Enquanto a resposta não vem, a chave continua funcionando e apontando para a conta antiga. Quem fizer um Pix para ela nesse período paga ao dono atual.
+
+## Se ninguém responder
+
+O cliente do doador tem 7 dias para se manifestar. Depois disso, o resultado é o oposto em cada processo:
+
+<Diagram id="px-posse">
+Os prazos em dias. A reivindicação de posse é mais longa porque envolve duas pessoas.
+</Diagram>
+
+Na portabilidade, o silêncio **cancela** o pedido. As duas contas estão no nome da mesma pessoa. Se ela não confirmou, talvez o pedido tenha sido feito por alguém que roubou os dados dela para desviar os próximos pagamentos.
+
+Na reivindicação de posse, o silêncio **confirma** o pedido. O mais provável é que o antigo dono tenha abandonado o número. Começa então um segundo prazo de 7 dias, em que ele ainda pode provar que a chave é dele e cancelar tudo. Durante esse período, as consultas respondem que a chave não existe, e ninguém recebe por ela.
+
+Ao fim desse prazo, o banco de Bruno verifica outra vez se ele tem acesso ao número, com um código enviado por mensagem. Se Bruno não fizer essa validação até o 30º dia, contado desde o início, o pedido é cancelado e a chave fica livre para um novo registro.
+
+<Sources>
+<Src p="dict#p23">O processo de portabilidade</Src>
+<Src p="dict#p33">O processo de reivindicação de posse</Src>
+<Src p="dict#p35">Os motivos e os prazos de cada etapa</Src>
+</Sources>

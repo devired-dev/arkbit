@@ -1,0 +1,84 @@
+---
+title: "A conexão com o SPI"
+part: 3
+order: 11
+description: "O Banco Central nunca liga para um banco. Quem faz todas as chamadas é o banco, tanto para enviar mensagens quanto para buscar as que chegaram. Esta lição mostra como isso funciona sem causar demora."
+quiz:
+  question: "O banco enviou uma mensagem e recebeu o código 201. O que isso garante?"
+  options:
+    - text: "Que o pagamento foi liquidado."
+      correct: false
+      why: "A liquidação ainda nem começou. O resultado chega depois, em uma pacs.002."
+    - text: "Que a mensagem foi gravada e será processada."
+      correct: true
+      why: "Nesse momento o SPI não verifica nem o formato do XML nem a assinatura. Ele só confirma que guardou a mensagem."
+    - text: "Que a assinatura da mensagem é válida."
+      correct: false
+      why: "A assinatura só é conferida depois. Se houver erro, o aviso vem em outra mensagem."
+---
+
+## Uma rede à parte
+
+Os bancos não falam com o SPI pela internet comum. Eles usam a **RSFN**, uma rede privada que liga as instituições financeiras ao Banco Central. Nela, o SPI oferece uma API HTTP chamada **ICOM**, sigla de Interface de Comunicação.
+
+A conexão exige autenticação dos dois lados. Em um site comum, só o servidor apresenta um certificado, e o navegador confere se o site é verdadeiro. Aqui o banco também apresenta o dele, emitido pela ICP-Brasil, e o servidor só aceita quem estiver cadastrado. Essa forma de conexão é conhecida como **mTLS**.
+
+## Enviar
+
+Para enviar, o banco faz um POST com o XML. O número no endereço é o código ISPB da instituição:
+
+```http
+POST /api/v1/in/11111111/msgs
+Content-Type: application/xml; charset=utf-8
+
+HTTP/1.1 201 Created
+PI-ResourceId: UEkBbgR78VqKK/uvuq9O0r9bqXyBH9Ur
+```
+
+O código 201 significa que a mensagem foi gravada. O SPI ainda não leu o conteúdo, não verificou a assinatura e não sabe se há saldo. O `PI-ResourceId` é apenas um protocolo de entrega.
+
+Se a resposta for um erro da família 400, nada foi gravado, e o problema está na requisição. Se for da família 500, a mensagem **pode ou não** ter sido gravada. O banco deve reenviá-la, e a próxima lição explica por que isso [não gera um pagamento repetido](/pix/idempotencia/).
+
+## Receber
+
+Receber é mais difícil. O Banco B precisa saber que chegou um pagamento para Bruno, mas o SPI não chama ninguém. O banco não oferece nenhum servidor para receber essas mensagens. É ele que precisa perguntar.
+
+Perguntar de segundo em segundo gastaria recursos e ainda atrasaria cada pagamento em até um segundo. A ICOM usa uma técnica chamada **long polling**. O banco faz um GET, e, se não houver nada para entregar, o servidor segura a conexão aberta por alguns segundos. Assim que uma mensagem aparece, ele responde na mesma hora.
+
+<Diagram id="px-polling">
+Na primeira tentativa, o tempo de espera acaba e a resposta vem vazia. Na segunda, um pagamento chega durante a espera.
+</Diagram>
+
+Uma leitura completa segue este formato:
+
+```http
+GET /api/v1/out/11111111/stream/start
+
+HTTP/1.1 200 OK
+PI-ResourceId: UEkBbgR78VqKK/uvuq9O0r9bqXyBH9Ur
+PI-Pull-Next: /api/v1/out/11111111/stream/f0d744d792d6
+```
+
+O cabeçalho `PI-Pull-Next` traz o endereço da próxima leitura. Ao usá-lo, o banco também confirma que recebeu a mensagem anterior. Se ele cair antes de fazer a próxima requisição, o SPI entende que a mensagem não foi recebida e a entrega outra vez. Para parar de ler, o banco faz um DELETE no mesmo endereço, o que também confirma a última mensagem.
+
+Quando não há mensagens, a resposta é 204, também com um `PI-Pull-Next`.
+
+## Gravar primeiro, pensar depois
+
+O manual recomenda que o programa que lê as mensagens faça o mínimo possível: guardar o conteúdo, avisar outra parte do sistema e pedir a próxima. Se ele verificasse a assinatura e consultasse a conta de Bruno antes de continuar, todos os pagamentos seguintes ficariam esperando.
+
+Para aumentar a capacidade, o banco pode abrir até 6 leituras ao mesmo tempo em cada canal e receber até 10 mensagens por resposta.
+
+Às vezes a mesma mensagem é entregue duas vezes. Ela terá o mesmo `PI-ResourceId`, e o banco precisa reconhecê-la para não creditar Bruno em dobro.
+
+## Dois canais
+
+Existem dois endereços separados. O **canal primário** é para pagamentos que alguém está esperando. O **secundário** é para os agendados, que podem levar alguns minutos a mais. A separação evita que um lote com um milhão de cobranças, enviado de madrugada, atrase quem está pagando um táxi.
+
+<Sources>
+<Src p="icom#p7">A rede, o TLS e os dois canais</Src>
+<Src p="icom#p14">O envio de mensagens</Src>
+<Src p="icom#p21">A leitura e o cabeçalho PI-Pull-Next</Src>
+<Src p="icom#p24">O long polling e o processamento das mensagens</Src>
+<Src p="icom#p25">Mensagens duplicadas e leitura simultânea</Src>
+</Sources>

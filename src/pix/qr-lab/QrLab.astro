@@ -1,0 +1,70 @@
+---
+import '~/lesson/lab.css';
+import { EXAMPLES } from './engine';
+---
+<ark-qr-lab class="lab">
+  <div class="lab-ops" role="group" aria-label="Exemplos">
+    <button type="button" data-example="estatico" aria-pressed="true">Estático</button>
+    <button type="button" data-example="valor" aria-pressed="false">Estático com valor</button>
+    <button type="button" data-example="dinamico" aria-pressed="false">Dinâmico</button>
+    <button type="button" data-break>Trocar uma letra do nome</button>
+    <button type="button" data-fix>Recalcular o CRC</button>
+  </div>
+  <label class="qr-text"><span>Texto do QR Code. Você pode editar ou colar outro.</span><textarea rows="4" spellcheck="false" autocomplete="off" autocapitalize="off" data-code>{EXAMPLES.estatico}</textarea></label>
+  <p class="qr-verdict" aria-live="polite" data-verdict></p>
+  <div class="qr-scroll" tabindex="0" role="group" aria-label="Campos encontrados">
+    <table class="frame qr-fields"><thead><tr><th scope="col">campo</th><th scope="col">tamanho</th><th scope="col">significado</th><th scope="col">valor</th></tr></thead><tbody data-fields></tbody></table>
+  </div>
+</ark-qr-lab>
+<style is:global>
+  .qr-text { display: block; padding: 18px 20px; border-bottom: 1px solid var(--line); }
+  .qr-text span { display: block; margin-bottom: 8px; color: var(--muted); font-size: 15px; }
+  .qr-text textarea { display: block; width: 100%; padding: 12px 14px; border: 1px solid var(--line-2); border-radius: 2px; background: var(--code); color: var(--head); font: 400 16px/1.6 var(--mono); overflow-wrap: anywhere; word-break: break-all; resize: vertical; }
+  .prose .qr-verdict { max-width: none; margin: 0; padding: 14px 20px; border-bottom: 1px solid var(--line); border-left: 4px solid var(--ok); color: var(--head); font-size: 17px; line-height: 1.55; min-height: 5em; }
+  .prose .qr-verdict.bad { border-left-color: var(--check); }
+  .qr-scroll { overflow-x: auto; }
+  .prose .qr-fields { min-width: 620px; font-size: 16px; }
+  .prose .qr-fields :is(th, td) { padding: 9px 12px; width: auto; vertical-align: top; }
+  .prose .qr-fields :is(th, td):first-child { padding-left: 20px; }
+  .prose .qr-fields td:nth-child(2) { color: var(--muted); }
+  .prose .qr-fields td:nth-child(3) { white-space: nowrap; }
+  .prose .qr-fields td:last-child { word-break: break-all; color: var(--accent); }
+  .prose .qr-fields tr.inner td:first-child { padding-left: 46px; }
+  .prose .qr-fields tr.inner { background: #0b1430; }
+  .prose .qr-fields tr.inner td:first-child::before { content: '> ' / ''; color: var(--line-2); }
+  @media (max-width: 640px) { .qr-text, .prose .qr-verdict { padding-inline: 12px; } .prose .qr-verdict { min-height: 8em; } .qr-text textarea { min-height: 190px; } }
+</style>
+<script>
+  import { EXAMPLES, read, sign, strip } from './engine';
+  customElements.define('ark-qr-lab', class extends HTMLElement {
+    connectedCallback() {
+      const box = this.querySelector('textarea')!;
+      box.addEventListener('input', () => this.draw());
+      this.addEventListener('click', (e) => {
+        const b = (e.target as HTMLElement).closest<HTMLElement>('button');
+        if (!b) return;
+        if (b.dataset.example) box.value = EXAMPLES[b.dataset.example];
+        else if (b.matches('[data-break]')) box.value = box.value.includes('Fulano') ? box.value.replace('Fulano', 'Fulana') : box.value.replace('Fulana', 'Fulano');
+        else box.value = sign(strip(box.value.trim()));
+        this.draw();
+      });
+      this.draw();
+    }
+    draw() {
+      const code = this.querySelector('textarea')!.value.trim(), r = read(code), verdict = this.querySelector('[data-verdict]')!;
+      const ok = !r.error && r.crc!.found === r.crc!.expected;
+      this.querySelectorAll<HTMLElement>('[data-example]').forEach((b) => b.setAttribute('aria-pressed', String(EXAMPLES[b.dataset.example!] === code)));
+      this.querySelector<HTMLButtonElement>('[data-break]')!.disabled = !/Fulan[oa]/.test(code);
+      verdict.classList.toggle('bad', !ok);
+      const url = r.fields.find((f) => f.depth && f.id === '25'), key = r.fields.find((f) => f.depth && f.id === '01');
+      const kind = url ? 'É um código dinâmico: ele traz um endereço, e os dados da cobrança estão nesse endereço.' : key ? 'É um código estático: a chave está escrita no próprio texto.' : 'Não há chave nem endereço do Pix neste código.';
+      verdict.textContent = r.error ?? (ok ? `O CRC confere (${r.crc!.found}). ${kind}` : `O CRC não confere. O código traz ${r.crc!.found}, e a conta feita sobre o texto dá ${r.crc!.expected}. O aplicativo deve recusar a leitura.`);
+      this.querySelector('[data-fields]')!.replaceChildren(...r.fields.map((f) => {
+        const tr = document.createElement('tr');
+        tr.className = f.depth ? 'inner' : '';
+        tr.append(...[f.id, f.size, f.name, f.value].map((t) => Object.assign(document.createElement('td'), { textContent: t })));
+        return tr;
+      }));
+    }
+  });
+</script>
