@@ -11,6 +11,7 @@ import { RUST_DIAGRAMS } from '~/rust/diagrams';
 import { GHC_DIAGRAMS } from '~/ghc/diagrams';
 import { JVM_DIAGRAMS } from '~/jvm/diagrams';
 import { ANDROID_DIAGRAMS } from '~/android/diagrams';
+import { POSTGRES_DIAGRAMS } from '~/postgres/diagrams';
 import AddressBits from '~/v8/gc/AddressBits.astro';
 import Memory from './memory/Memory.astro';
 import { MEMORY } from './memory/scenes';
@@ -22,7 +23,7 @@ import Bytes from '~/rust/Bytes.astro';
 import Niches from '~/rust/Niches.astro';
 import Thunk from '~/ghc/Thunk.astro';
 import Acumulador from '~/ghc/Acumulador.astro';
-const DIAGRAMS = { ...V8_DIAGRAMS, ...MAGLEV_DIAGRAMS, ...TURBOSHAFT_DIAGRAMS, ...GC_DIAGRAMS, ...REACT_DIAGRAMS, ...RUST_DIAGRAMS, ...GHC_DIAGRAMS, ...JVM_DIAGRAMS, ...ANDROID_DIAGRAMS };
+const DIAGRAMS = { ...V8_DIAGRAMS, ...MAGLEV_DIAGRAMS, ...TURBOSHAFT_DIAGRAMS, ...GC_DIAGRAMS, ...REACT_DIAGRAMS, ...RUST_DIAGRAMS, ...GHC_DIAGRAMS, ...JVM_DIAGRAMS, ...ANDROID_DIAGRAMS, ...POSTGRES_DIAGRAMS };
 const SCENES: Record<string, (props: Record<string, unknown>) => unknown> = {
   ...Object.fromEntries(Object.keys(MEMORY).map((k) => [k, Memory])),
   ...Object.fromEntries(Object.keys(STRIPS).map((k) => [k, Strip])),
