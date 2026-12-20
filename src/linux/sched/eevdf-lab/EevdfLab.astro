@@ -1,0 +1,86 @@
+---
+import '~/lesson/lab.css';
+import { NICES, SLICES } from './engine';
+---
+<ark-eevdf-lab class="lab">
+  <div class="lab-ops" role="group" aria-label="Operações">
+    <button type="button" data-run="1">Escolher e executar</button>
+    <button type="button" data-run="200">200 vezes</button>
+    <button type="button" class="evd-reset" data-reset>Recomeçar</button>
+  </div>
+  <div class="evd-tasks">
+    {['A', 'B', 'C'].map((name, i) => (
+      <section data-task={i}>
+        <h4>{name}</h4>
+        <div class="evd-set">
+          <label>nice <select data-what="nice" aria-label={`Nice de ${name}`}>{NICES.map((n) => <option value={n}>{String(n).replace('-', '−')}</option>)}</select></label>
+          <label>fatia <select data-what="slice" aria-label={`Fatia de ${name}`}>{SLICES.map((n) => <option value={n}>{String(n).replace('.', ',')} ms</option>)}</select></label>
+        </div>
+        <dl><div><dt>vruntime</dt><dd data-v></dd></div><div><dt>lag</dt><dd data-lag></dd></div><div><dt>prazo</dt><dd data-d></dd></div></dl>
+        <p data-state></p>
+        <div class="evd-bar"><i data-bar></i></div>
+        <small data-ran></small>
+      </section>
+    ))}
+  </div>
+  <p class="evd-note" aria-live="polite" data-note></p>
+</ark-eevdf-lab>
+<style is:global>
+  .lab-ops .evd-reset { margin-left: auto; }
+  .evd-tasks { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; padding: 18px 20px; border-bottom: 1px solid var(--line); }
+  .evd-tasks section { padding: 12px 14px 14px; background: #0f1d47; border-top: 3px solid transparent; }
+  .evd-tasks section.next { border-color: var(--accent); }
+  .evd-tasks h4 { margin: 0 0 8px; color: var(--head); font: 400 22px/1.2 var(--display); }
+  .evd-set { display: flex; flex-wrap: wrap; gap: 6px 14px; margin-bottom: 10px; }
+  .evd-set label { color: var(--muted); font-size: 15px; }
+  .evd-set select { padding: 4px 6px; border: 1px solid var(--line-2); border-radius: 2px; background: #0b1430; color: var(--head); font: inherit; }
+  .prose .evd-tasks dl { margin: 0; }
+  .evd-tasks dl div { display: flex; justify-content: space-between; gap: 8px; }
+  .evd-tasks dt { color: var(--muted); font-size: 15px; font-weight: 400; }
+  .prose .evd-tasks dd { margin: 0; color: var(--head); font: 400 16px/1.7 var(--mono); }
+  .prose .evd-tasks p { margin: 8px 0 12px; color: var(--muted); font-size: 15px; }
+  .prose .evd-tasks .next p { color: var(--accent); }
+  .evd-bar { height: 14px; background: #0b1430; }
+  .evd-bar i { display: block; height: 100%; background: var(--blue); }
+  .evd-tasks small { display: block; margin-top: 6px; color: var(--muted); font-size: 14px; }
+  .prose .evd-note { max-width: none; min-height: 6.4em; margin: 0; padding: 16px 20px 18px; color: var(--head); font-size: 17px; line-height: 1.55; }
+  @media (max-width: 760px) { .evd-tasks { grid-template-columns: minmax(0, 1fr); padding-inline: 12px; } .prose .evd-note { min-height: 11em; padding-inline: 12px; } .lab-ops .evd-reset { margin-left: 0; } }
+</style>
+<script>
+  import { average, change, eligible, pick, run, start, type State } from './engine';
+  const ms = (n: number) => n.toFixed(2).replace('.', ',').replace('-', '−');
+  customElements.define('ark-eevdf-lab', class extends HTMLElement {
+    state: State = start();
+    connectedCallback() {
+      this.addEventListener('click', (e) => {
+        const b = (e.target as HTMLElement).closest<HTMLElement>('button');
+        if (!b) return;
+        if (b.dataset.run) for (let i = 0; i < Number(b.dataset.run); i++) this.state = run(this.state);
+        else this.state = start();
+        this.draw();
+      });
+      this.addEventListener('change', (e) => {
+        const el = e.target as HTMLSelectElement, i = Number(el.closest<HTMLElement>('[data-task]')!.dataset.task);
+        this.state = change(this.state, i, el.dataset.what as 'nice' | 'slice', Number(el.value));
+        this.draw();
+      });
+      this.draw();
+    }
+    draw() {
+      const s = this.state, v = average(s.tasks), next = pick(s), total = s.tasks.reduce((n, t) => n + t.ran, 0);
+      this.querySelectorAll<HTMLElement>('[data-task]').forEach((el, i) => {
+        const t = s.tasks[i], put = (sel: string, text: string) => { el.querySelector(sel)!.textContent = text; };
+        el.classList.toggle('next', i === next);
+        el.querySelector<HTMLSelectElement>('[data-what=nice]')!.value = String(t.nice);
+        el.querySelector<HTMLSelectElement>('[data-what=slice]')!.value = String(t.slice);
+        put('[data-v]', ms(t.vruntime));
+        put('[data-lag]', ms(v - t.vruntime));
+        put('[data-d]', ms(t.deadline));
+        put('[data-state]', i === next ? 'será a próxima' : eligible(s, i) ? 'elegível, prazo maior' : 'não é elegível');
+        el.querySelector<HTMLElement>('[data-bar]')!.style.width = `${total ? (t.ran / total) * 100 : 0}%`;
+        put('[data-ran]', total ? `${((t.ran / total) * 100).toFixed(0)}% do tempo, em ${t.turns} ${t.turns === 1 ? 'turno' : 'turnos'}` : 'ainda não executou');
+      });
+      this.querySelector('[data-note]')!.textContent = s.note;
+    }
+  });
+</script>

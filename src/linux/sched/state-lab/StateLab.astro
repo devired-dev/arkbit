@@ -1,0 +1,47 @@
+---
+import '~/lesson/lab.css';
+import { ACTS } from './engine';
+---
+<ark-state-lab class="lab">
+  <div class="lab-ops" role="group" aria-label="Acontecimentos">
+    {ACTS.map(([act, label]) => <button type="button" data-act={act}>{label}</button>)}
+    <button type="button" data-reset>Recomeçar</button>
+  </div>
+  <div class="stt-now"><b data-letter></b><div><strong data-name></strong><code data-field></code><span data-pending>há um sinal guardado</span></div></div>
+  <p class="stt-note" aria-live="polite" data-note></p>
+</ark-state-lab>
+<style is:global>
+  ark-state-lab .lab-ops button:disabled { opacity: .4; cursor: default; border-color: var(--line-2); }
+  .stt-now { display: flex; align-items: center; gap: 20px; padding: 20px; border-bottom: 1px solid var(--line); }
+  .stt-now b { display: grid; place-content: center; flex: none; width: 76px; height: 76px; background: var(--blue); color: #fff; font: 400 40px/1 var(--display); }
+  .stt-now strong { display: block; color: var(--head); font: 400 21px/1.4 var(--display); }
+  .prose .stt-now code { display: block; padding: 0; background: none; color: var(--muted); font-size: 15px; overflow-wrap: anywhere; }
+  .stt-now span { display: block; color: var(--accent); font-size: 15px; }
+  .stt-now span[hidden] { display: block; visibility: hidden; }
+  .prose .stt-note { max-width: none; min-height: 6.4em; margin: 0; padding: 16px 20px 18px; color: var(--head); font-size: 17px; line-height: 1.55; }
+  @media (max-width: 640px) { .stt-now { gap: 14px; padding: 16px 12px; } .stt-now b { width: 60px; height: 60px; font-size: 32px; } .prose .stt-note { min-height: 9.5em; padding-inline: 12px; } }
+</style>
+<script>
+  import { PHASES, act, can, start, type Act, type State } from './engine';
+  customElements.define('ark-state-lab', class extends HTMLElement {
+    state: State = start();
+    connectedCallback() {
+      this.addEventListener('click', (e) => {
+        const b = (e.target as HTMLElement).closest<HTMLElement>('button');
+        if (!b) return;
+        this.state = b.dataset.act ? act(this.state, b.dataset.act as Act) : start();
+        this.draw();
+      });
+      this.draw();
+    }
+    draw() {
+      const s = this.state, p = PHASES[s.phase];
+      this.querySelector('[data-letter]')!.textContent = p.letter;
+      this.querySelector('[data-name]')!.textContent = p.name;
+      this.querySelector('[data-field]')!.textContent = p.field;
+      this.querySelector<HTMLElement>('[data-pending]')!.hidden = !s.pending;
+      this.querySelector('[data-note]')!.textContent = s.note;
+      this.querySelectorAll<HTMLButtonElement>('[data-act]').forEach((b) => { b.disabled = !can(s, b.dataset.act as Act); });
+    }
+  });
+</script>
