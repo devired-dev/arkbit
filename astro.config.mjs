@@ -10,11 +10,12 @@ import { transformerJdkLines } from './src/jvm/source.mjs';
 import { transformerAndroidLines } from './src/android/source.mjs';
 import { transformerPostgresLines } from './src/postgres/source.mjs';
 import { transformerPixLines } from './src/pix/source.mjs';
+import { transformerMongoLines } from './src/mongodb/source.mjs';
 
 export default defineConfig({
   integrations: [mdx()],
   trailingSlash: 'always',
   markdown: {
-    shikiConfig: { theme, langs: [ir, tree], transformers: [transformerMetaHighlight(), transformerV8Lines(), transformerReactLines(), transformerRustLines(), transformerGhcLines(), transformerJdkLines(), transformerAndroidLines(), transformerPostgresLines(), transformerPixLines()] },
+    shikiConfig: { theme, langs: [ir, tree], transformers: [transformerMetaHighlight(), transformerV8Lines(), transformerReactLines(), transformerRustLines(), transformerGhcLines(), transformerJdkLines(), transformerAndroidLines(), transformerPostgresLines(), transformerPixLines(), transformerMongoLines()] },
   },
 });

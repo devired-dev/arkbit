@@ -1,0 +1,6 @@
+{
+  "executeCommand": "mongo/db/service_entry_point_shard_role.cpp#L2252",
+  "insertDocumentsImpl": "mongo/db/collection_crud/collection_write_path.cpp#L230",
+  "logOplogRecords": "mongo/db/repl/oplog.cpp#L479",
+  "__wt_row_modify": "third_party/wiredtiger/src/btree/row_modify.c#L72"
+}

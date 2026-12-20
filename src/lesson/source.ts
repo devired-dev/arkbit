@@ -7,6 +7,7 @@ import jvm from '~/jvm/symbols.json';
 import android from '~/android/symbols.json';
 import postgres from '~/postgres/symbols.json';
 import pix from '~/pix/symbols.json';
+import mongodb from '~/mongodb/symbols.json';
 import { v8Url } from '~/v8/source.mjs';
 import { reactUrl } from '~/react/source.mjs';
 import { rustUrl } from '~/rust/source.mjs';
@@ -15,6 +16,7 @@ import { jdkUrl } from '~/jvm/source.mjs';
 import { androidUrl } from '~/android/source.mjs';
 import { pgUrl } from '~/postgres/source.mjs';
 import { pixLabel, pixUrl } from '~/pix/source.mjs';
+import { mongoUrl } from '~/mongodb/source.mjs';
 import { url } from '~/site/url';
 
 export interface Source { base: string; name: string; link: (p: string) => string; symbols: Record<string, string>; short: (p: string) => string; sources?: string; credit?: string; label?: (p: string) => string }
@@ -31,6 +33,7 @@ const SOURCES: Source[] = [
     base: '/pix/', name: 'Pix', link: pixUrl, symbols: pix, short: pixLabel, label: pixLabel, sources: 'Nos documentos do Banco Central',
     credit: 'Os manuais, o catálogo de mensagens e a API Pix são do Banco Central do Brasil. Este site não tem vínculo com ele. Os documentos são atualizados com frequência e podem ter mudado.',
   },
+  { base: '/mongodb/', name: 'MongoDB', link: mongoUrl, symbols: mongodb, short: last },
   { base: '/v8/turboshaft/', name: 'V8', link: v8Url, symbols: turboshaft, short: (p) => p },
   { base: '/', name: 'V8', link: v8Url, symbols: v8, short: (p) => p },
 ];
