@@ -10,5 +10,6 @@ import { POSTGRES } from '~/postgres/track';
 import { PIX } from '~/pix/track';
 import { MONGODB } from '~/mongodb/track';
 import { MM } from '~/linux/mm/track';
+import { SCHED } from '~/linux/sched/track';
 
-export const TRACKS = [MAGLEV, TURBOSHAFT, GC, REACT, RUST, GHC, JVM, ANDROID, POSTGRES, PIX, MONGODB, MM];
+export const TRACKS = [MAGLEV, TURBOSHAFT, GC, REACT, RUST, GHC, JVM, ANDROID, POSTGRES, PIX, MONGODB, SCHED, MM];
