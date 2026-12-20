@@ -25,6 +25,9 @@ import OrderLab from '~/jvm/order-lab/OrderLab.astro';
 import BinderLab from '~/android/binder-lab/BinderLab.astro';
 import LooperLab from '~/android/looper-lab/LooperLab.astro';
 import LifecycleLab from '~/android/lifecycle-lab/LifecycleLab.astro';
+import MvccLab from '~/postgres/mvcc-lab/MvccLab.astro';
+import BufferLab from '~/postgres/buffer-lab/BufferLab.astro';
+import PlanLab from '~/postgres/plan-lab/PlanLab.astro';
 import HeapLab from '~/v8/gc/heap-lab/HeapLab.astro';
 import InlineCode from './InlineCode.astro';
 import CallStack from '~/v8/maglev/CallStack.astro';
@@ -41,7 +44,7 @@ const top = crumbs[0].href!, up = { label: parts[lesson.part - 1].title, href: c
 const end = top.endsWith('/v8/') ? { label: 'Fim do V8, por enquanto', title: 'Rever as partes' } : { label: 'Fim da trilha', title: 'Rever as lições' };
 const { Content, headings } = await render(lesson.entry);
 const toc = [...headings.filter((h) => h.depth === 2), { slug: 'confira', text: 'Pergunta' }];
-const components = { a: Link, code: InlineCode, Where, Note, Src, Sources, Terms, Term, Pair, Side, Diagram, Layers, Simulator, DeoptLab, HeapLab, CopyLab, StackLab, PoolLab, OrderLab, BinderLab, LooperLab, LifecycleLab, CallStack, WorkLoop, KeysLab, BorrowLab, IncrLab, UnifyLab, RegionLab };
+const components = { a: Link, code: InlineCode, Where, Note, Src, Sources, Terms, Term, Pair, Side, Diagram, Layers, Simulator, DeoptLab, HeapLab, CopyLab, StackLab, PoolLab, OrderLab, BinderLab, LooperLab, LifecycleLab, MvccLab, BufferLab, PlanLab, CallStack, WorkLoop, KeysLab, BorrowLab, IncrLab, UnifyLab, RegionLab };
 ---
 <Base title={`${lesson.title} | ${area} | arkbit`} description={lesson.description.replaceAll('`', '')} crumbs={[...crumbs, { label: lesson.title }]}>
   <div class="read" slot="progress" data-read></div>

@@ -1,0 +1,68 @@
+---
+import '~/lesson/lab.css';
+const pages = Array.from({ length: 10 }, (_, i) => i + 1);
+---
+<ark-buffer-lab class="lab">
+  <div class="lab-ops" role="group" aria-label="Operação">
+    <button type="button" data-mode="read" aria-pressed="true">Ler</button>
+    <button type="button" data-mode="write" aria-pressed="false">Alterar</button>
+    <button type="button" class="buf-reset" data-reset>Recomeçar</button>
+  </div>
+  <div class="buf-pages" role="group" aria-label="Páginas da tabela">
+    <span>página</span>
+    {pages.map((p) => <button type="button" data-page={p}>{p}</button>)}
+  </div>
+  <ol class="buf-slots" data-slots aria-label="Shared buffers"></ol>
+  <p class="buf-note" aria-live="polite" data-note></p>
+  <p class="buf-count" data-count></p>
+</ark-buffer-lab>
+<style is:global>
+  .lab-ops .buf-reset { margin-left: auto; }
+  .buf-pages { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 14px 20px; border-bottom: 1px solid var(--line); }
+  .buf-pages span { margin-right: 8px; color: var(--muted); font-size: 15px; }
+  .buf-pages button { min-width: 42px; padding: 7px 8px; border: 1px solid transparent; border-radius: 2px; background: #14265a; color: var(--head); font: 400 15px/1.5 var(--mono); }
+  .buf-pages button.in { background: var(--blue); color: #fff; }
+  .buf-pages button:hover { border-color: var(--accent); }
+  .prose .buf-slots { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 8px; margin: 0; padding: 34px 20px 18px; list-style: none; border-bottom: 1px solid var(--line); }
+  .prose .buf-slots li { position: relative; margin: 0; padding: 12px; background: #14265a; color: var(--head); font-size: 15px; line-height: 1.5; }
+  .prose .buf-slots li.last { background: var(--ivory); color: var(--ink); }
+  .prose .buf-slots li.passed { outline: 2px dashed var(--accent); outline-offset: -2px; }
+  .prose .buf-slots strong { display: block; color: var(--head); font: 400 19px/1.4 var(--display); }
+  .prose .buf-slots .last strong { color: var(--ink); }
+  .buf-slots .use { display: grid; grid-template-columns: repeat(5, 1fr); gap: 3px; margin: 8px 0; }
+  .buf-slots .use i { height: 10px; background: #0b1430; }
+  .buf-slots .last .use i { background: #c9cfdd; }
+  .buf-slots .use i.on { background: #7db0ff; }
+  .buf-slots .last .use i.on { background: #2a5bd0; }
+  .buf-slots small { display: block; min-height: 1.5em; font-size: 14px; }
+  .buf-slots li.hand::before { content: ''; position: absolute; left: 50%; top: -16px; width: 16px; height: 10px; margin-left: -8px; background: linear-gradient(var(--accent) 0 0) 0 0 / 16px 4px no-repeat, linear-gradient(var(--accent) 0 0) 4px 4px / 8px 6px no-repeat; }
+  .prose .buf-note { max-width: none; min-height: 6.4em; margin: 0; padding: 16px 20px 0; color: var(--head); font-size: 17px; line-height: 1.55; }
+  .prose .buf-count { max-width: none; margin: 0; padding: 4px 20px 18px; color: var(--muted); font-size: 16px; }
+  @media (max-width: 640px) { .prose .buf-slots { grid-template-columns: repeat(3, minmax(0, 1fr)); row-gap: 26px; padding-inline: 12px; } .buf-pages, .prose .buf-note, .prose .buf-count { padding-inline: 12px; } .prose .buf-note { min-height: 11em; } .lab-ops .buf-reset { margin-left: 0; } }
+</style>
+<script>
+  import { MAX_USAGE, access, start, type State } from './engine';
+  customElements.define('ark-buffer-lab', class extends HTMLElement {
+    state: State = start();
+    write = false;
+    connectedCallback() {
+      this.addEventListener('click', (e) => {
+        const b = (e.target as HTMLElement).closest<HTMLElement>('button');
+        if (!b) return;
+        if (b.dataset.mode) this.write = b.dataset.mode === 'write';
+        else if (b.dataset.page) this.state = access(this.state, Number(b.dataset.page), this.write);
+        else this.state = start();
+        this.draw();
+      });
+      this.draw();
+    }
+    draw() {
+      const s = this.state;
+      this.querySelectorAll<HTMLElement>('[data-mode]').forEach((b) => b.setAttribute('aria-pressed', String((b.dataset.mode === 'write') === this.write)));
+      this.querySelectorAll<HTMLElement>('[data-page]').forEach((b) => b.classList.toggle('in', s.slots.some((x) => x?.page === Number(b.dataset.page))));
+      this.querySelector('[data-slots]')!.innerHTML = s.slots.map((b, i) => `<li class="${i === s.last ? 'last' : s.passed.includes(i) ? 'passed' : ''}${i === s.hand ? ' hand' : ''}">buffer ${i}<strong>pág. ${b!.page}</strong><span class="use" role="img" aria-label="contador de uso ${b!.usage}">${Array.from({ length: MAX_USAGE }, (_, k) => `<i class="${k < b!.usage ? 'on' : ''}"></i>`).join('')}</span><small>${b!.dirty ? 'suja' : ''}</small></li>`).join('');
+      this.querySelector('[data-note]')!.textContent = s.note;
+      this.querySelector('[data-count]')!.textContent = `Achadas na memória: ${s.hits}. Lidas do disco: ${s.reads}. Gravadas no disco: ${s.writes}.`;
+    }
+  });
+</script>

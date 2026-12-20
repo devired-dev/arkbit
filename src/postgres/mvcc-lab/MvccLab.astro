@@ -1,0 +1,93 @@
+---
+import '~/lesson/lab.css';
+---
+<ark-mvcc-lab class="lab">
+  <div class="mvcc-sides">
+    <div role="group" aria-label="Sessão A, que escreve">
+      <span>sessão A, que escreve</span>
+      <button type="button" data-do="update"><code>UPDATE saldo - 10</code></button>
+      <button type="button" data-do="commit"><code>COMMIT</code></button>
+      <button type="button" data-do="rollback"><code>ROLLBACK</code></button>
+    </div>
+    <div role="group" aria-label="Sessão B, que lê">
+      <span>sessão B, que lê</span>
+      <button type="button" data-do="read"><code>SELECT</code></button>
+      <button type="button" data-do="end"><code>COMMIT</code></button>
+      <button type="button" data-do="level" aria-pressed="false"><code>REPEATABLE READ</code></button>
+    </div>
+    <div role="group" aria-label="Manutenção">
+      <span>manutenção</span>
+      <button type="button" data-do="vacuum"><code>VACUUM</code></button>
+      <button type="button" data-do="reset">Recomeçar</button>
+    </div>
+  </div>
+  <p class="mvcc-note" aria-live="polite" data-note></p>
+  <div class="mvcc-table">
+    <table>
+      <caption>versões gravadas na página</caption>
+      <thead><tr><th>ctid</th><th>xmin</th><th>xmax</th><th>saldo</th><th>última leitura de B</th></tr></thead>
+      <tbody data-rows></tbody>
+    </table>
+  </div>
+  <p class="mvcc-xids" data-xids></p>
+</ark-mvcc-lab>
+<style is:global>
+  .mvcc-sides { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); border-bottom: 1px solid var(--line); }
+  .mvcc-sides > div { display: flex; flex-wrap: wrap; align-content: flex-start; gap: 8px; padding: 16px 20px; }
+  .mvcc-sides > div + div { border-left: 1px solid var(--line); }
+  .mvcc-sides span { width: 100%; color: var(--muted); font-size: 15px; }
+  .mvcc-sides button { padding: 7px 12px; border: 1px solid var(--line-2); border-radius: 2px; background: var(--raise); color: var(--head); font-size: 15px; line-height: 1.5; }
+  .prose .mvcc-sides button code { padding: 0; background: none; color: inherit !important; font-size: 14px !important; font-weight: 400 !important; }
+  .mvcc-sides button:hover:not(:disabled) { border-color: var(--accent); }
+  .mvcc-sides button:disabled { opacity: .45; cursor: default; }
+  .mvcc-sides button[aria-pressed='true'] { background: var(--accent); border-color: var(--accent); color: var(--ink); }
+  .prose .mvcc-note { max-width: none; min-height: 6.6em; margin: 0; padding: 16px 20px; border-bottom: 1px solid var(--line); color: var(--head); font-size: 17px; line-height: 1.55; }
+  .mvcc-table { padding: 14px 20px 6px; overflow-x: auto; }
+  .prose .mvcc-table table { display: table; width: 100%; min-width: 480px; border-collapse: collapse; font: 400 15px/1.5 var(--mono); }
+  .prose .mvcc-table caption { padding-bottom: 6px; color: var(--muted); font-size: 15px; text-align: left; }
+  .prose .lab .mvcc-table :is(th, td) { height: 36px; padding: 5px 10px; border: 0; border-bottom: 2px solid var(--panel); text-align: left; }
+  .prose .mvcc-table th { color: var(--muted); font-weight: 400; }
+  .prose .mvcc-table td { background: #14265a; color: var(--head); }
+  .prose .mvcc-table tr.old td { background: #3a1a2c; }
+  .prose .mvcc-table tr.seen td { background: var(--ivory); color: var(--ink); }
+  .prose .mvcc-table tr td:first-child { color: inherit; font-weight: 400; }
+  .prose .mvcc-table tr.seen { color: var(--ink); }
+  .prose .mvcc-table tr.free td { background: #0b1430; color: var(--muted); }
+  .prose .mvcc-xids { max-width: none; margin: 0; padding: 8px 20px 18px; color: var(--muted); font-size: 15px; line-height: 1.6; }
+  @media (max-width: 760px) { .mvcc-sides { grid-template-columns: minmax(0, 1fr); } .mvcc-sides > div { padding-inline: 12px; } .mvcc-sides > div + div { border: 0; padding-top: 0; } .prose .mvcc-note { min-height: 11em; padding-inline: 12px; } .mvcc-table, .prose .mvcc-xids { padding-inline: 12px; } }
+</style>
+<script>
+  import { canUpdate, end, finish, read, start, update, vacuum, type State } from './engine';
+  const NAMES = { running: 'em andamento', committed: 'confirmada', aborted: 'cancelada' };
+  customElements.define('ark-mvcc-lab', class extends HTMLElement {
+    state: State = start();
+    connectedCallback() {
+      const acts: Record<string, () => State> = {
+        update: () => update(this.state), commit: () => finish(this.state, 'committed'), rollback: () => finish(this.state, 'aborted'),
+        read: () => read(this.state), end: () => end(this.state), vacuum: () => vacuum(this.state), reset: () => start(this.state.level),
+        level: () => ({ ...end(this.state), level: this.state.level === 'read committed' ? 'repeatable read' : 'read committed', note: this.state.level === 'read committed' ? 'A sessão B passa a usar Repeatable Read: o snapshot da primeira leitura vale até o fim da transação.' : 'A sessão B voltou ao nível padrão, Read Committed: cada comando tira o próprio snapshot.' }),
+      };
+      this.addEventListener('click', (e) => {
+        const b = (e.target as HTMLElement).closest<HTMLElement>('[data-do]');
+        if (!b) return;
+        this.state = acts[b.dataset.do!]();
+        this.draw();
+      });
+      this.draw();
+    }
+    draw() {
+      const s = this.state, off = (name: string, v: boolean) => { this.querySelector<HTMLButtonElement>(`[data-do=${name}]`)!.disabled = v; };
+      off('update', !canUpdate(s));
+      off('commit', s.a === null);
+      off('rollback', s.a === null);
+      off('end', !s.snapshot);
+      this.querySelector('[data-do=level]')!.setAttribute('aria-pressed', String(s.level === 'repeatable read'));
+      this.querySelector('[data-note]')!.textContent = s.note;
+      const live = s.slots.findIndex((v) => v && s.xids[v.xmin] === 'committed' && (!v.xmax || s.xids[v.xmax] !== 'committed'));
+      this.querySelector('[data-rows]')!.innerHTML = s.slots.map((v, i) => v
+        ? `<tr class="${s.seen === i ? 'seen' : s.xids[v.xmin] === 'aborted' || (v.xmax && s.xids[v.xmax] === 'committed') ? 'old' : ''}"><td>(0,${i + 1})</td><td>${v.xmin}</td><td>${v.xmax}</td><td>${v.saldo}</td><td>${s.seen === i ? 'visível' : ''}</td></tr>`
+        : `<tr class="free"><td>(0,${i + 1})</td><td colspan="4">${s.root === i ? `leva à (0,${live + 1})` : 'livre'}</td></tr>`).join('');
+      this.querySelector('[data-xids]')!.textContent = `Transações: ${Object.entries(s.xids).slice(-4).map(([x, st]) => `${x} ${NAMES[st]}`).join(', ')}.${s.snapshot ? ' A sessão B mantém um snapshot aberto.' : ''}${canUpdate(s) ? '' : ' Não há mais posições livres. Uma página de verdade tem espaço para muito mais versões do que estas seis.'}`;
+    }
+  });
+</script>

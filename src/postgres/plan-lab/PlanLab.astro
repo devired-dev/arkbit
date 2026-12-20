@@ -1,0 +1,68 @@
+---
+import '~/lesson/lab.css';
+---
+<ark-plan-lab class="lab">
+  <div class="lab-ops" role="group" aria-label="Condições da tabela">
+    <button type="button" data-random="4" aria-pressed="true"><code>random_page_cost = 4</code></button>
+    <button type="button" data-random="1.1" aria-pressed="false"><code>random_page_cost = 1.1</code></button>
+    <button type="button" data-ordered aria-pressed="false">Tabela na ordem do índice</button>
+  </div>
+  <div class="plan-range">
+    <label><span>linhas que a condição aceita</span><strong data-rows></strong><input type="range" min="0" max="120" value="40" step="1" data-step /></label>
+  </div>
+  <ul class="plan-list" data-list></ul>
+  <p class="plan-note" aria-live="polite" data-note></p>
+</ark-plan-lab>
+<style is:global>
+  .plan-range { padding: 16px 20px; border-bottom: 1px solid var(--line); }
+  .plan-range label { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px 20px; align-items: baseline; }
+  .plan-range span { color: var(--muted); font-size: 15px; }
+  .plan-range strong { color: var(--head); font-size: 17px; font-variant-numeric: tabular-nums; }
+  .plan-range input { grid-column: 1 / -1; width: 100%; height: 28px; margin: 0; accent-color: var(--accent); }
+  .prose .plan-list { margin: 0; padding: 16px 20px; list-style: none; border-bottom: 1px solid var(--line); }
+  .prose .plan-list li { margin: 0; padding: 8px 0; color: var(--head); font-size: 16px; line-height: 1.5; }
+  .plan-list div { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0 20px; }
+  .plan-list small { color: var(--muted); font-size: 15px; font-variant-numeric: tabular-nums; }
+  .plan-list i { display: block; height: 18px; margin-top: 4px; background: #0b1430; }
+  .plan-list b { display: block; height: 100%; min-width: 2px; background: #2a5bd0; }
+  .plan-list .best b { background: var(--ivory); }
+  .plan-list .best strong { color: var(--accent); }
+  .prose .plan-note { max-width: none; min-height: 6.5em; margin: 0; padding: 16px 20px; color: var(--head); font-size: 17px; line-height: 1.55; }
+  @media (max-width: 640px) { .plan-range, .prose .plan-list, .prose .plan-note { padding-inline: 12px; } .prose .plan-note { min-height: 11em; } }
+</style>
+<script>
+  import { TABLE, cheapest, plans, rowsAt, type Options } from './engine';
+  const n = (v: number) => Math.round(v).toLocaleString('pt-BR');
+  customElements.define('ark-plan-lab', class extends HTMLElement {
+    options: Options = { rows: rowsAt(40), random: 4, ordered: false };
+    connectedCallback() {
+      this.addEventListener('click', (e) => {
+        const b = (e.target as HTMLElement).closest<HTMLElement>('button');
+        if (!b) return;
+        if (b.dataset.random) this.options.random = Number(b.dataset.random);
+        else this.options.ordered = !this.options.ordered;
+        this.draw();
+      });
+      this.querySelector<HTMLInputElement>('[data-step]')!.addEventListener('input', (e) => {
+        this.options.rows = rowsAt(Number((e.target as HTMLInputElement).value));
+        this.draw();
+      });
+      this.draw();
+    }
+    draw() {
+      const o = this.options, list = plans(o), best = cheapest(list), max = Math.max(...list.map((p) => p.cost));
+      this.querySelectorAll<HTMLElement>('[data-random]').forEach((b) => b.setAttribute('aria-pressed', String(Number(b.dataset.random) === o.random)));
+      this.querySelector('[data-ordered]')!.setAttribute('aria-pressed', String(o.ordered));
+      const share = (o.rows / TABLE.rows) * 100, text = `${n(o.rows)} de ${n(TABLE.rows)}`;
+      this.querySelector('[data-rows]')!.textContent = text;
+      this.querySelector('[data-step]')!.setAttribute('aria-valuetext', `${text} linhas`);
+      this.querySelector('[data-list]')!.innerHTML = list.map((p) => `<li class="${p === best ? 'best' : ''}"><div><strong>${p.name}${p === best ? ', escolhido' : ''}</strong><small>custo ${n(p.cost)}</small></div><i><b style="width:${(p.cost / max) * 100}%"></b></i></li>`).join('');
+      const seq = list[0], pct = share < 0.01 ? 'menos de 0,01%' : `${share.toLocaleString('pt-BR', { maximumFractionDigits: share < 1 ? 2 : 0 })}%`;
+      this.querySelector('[data-note]')!.textContent = best.id === 'seq'
+        ? `A condição aceita ${pct} da tabela. Passar pelo índice sairia mais caro do que ler as ${n(TABLE.pages)} páginas em ordem.`
+        : best.id === 'bitmap'
+          ? `A condição aceita ${pct} da tabela, e essas linhas estão em cerca de ${n(best.pages)} páginas. O bitmap visita cada página uma vez só, em ordem, por um custo ${(seq.cost / best.cost).toLocaleString('pt-BR', { maximumFractionDigits: 1 })} vezes menor que o da leitura completa.`
+          : `A condição aceita ${pct} da tabela, e as linhas estão em ${best.pages === 1 ? 'uma página' : `cerca de ${n(best.pages)} páginas`}. ${o.ordered ? 'Como a tabela segue a ordem do índice, as linhas procuradas são vizinhas.' : 'Com tão poucas linhas, ordenar as páginas antes de visitá-las não compensa.'}`;
+    }
+  });
+</script>
