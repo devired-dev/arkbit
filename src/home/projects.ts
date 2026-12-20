@@ -2,7 +2,7 @@ import { url } from '~/site/url';
 
 export interface Project { name: string; dir: string; names: string; href?: string }
 export const PROJECTS: Project[] = [
-  { name: 'linux', dir: 'kernel/sched', names: 'start_kernel schedule context_switch copy_process do_sys_openat2 handle_mm_fault wake_up_process ' },
+  { name: 'linux', dir: 'mm', href: url('/linux/'), names: 'handle_mm_fault do_anonymous_page do_wp_page __alloc_pages rmqueue_pcplist __free_one_page kmalloc alloc_from_pcs __slab_free refill_objects kswapd evict_folios do_swap_page out_of_memory ' },
   { name: 'v8', dir: 'v8/src', href: url('/v8/'), names: 'ParseFunctionLiteral GenerateBytecode VisitSingleBytecode BuildCheckMaps TryMonomorphicCase EvacuateObject CompileLazy ' },
   { name: 'react', dir: 'packages/react-reconciler', href: url('/react/'), names: 'performUnitOfWork beginWork completeWork reconcileChildFibers renderWithHooks dispatchSetState getNextLanes commitRoot flushPassiveEffects ' },
   { name: 'jvm', dir: 'openjdk/src/hotspot', href: url('/jvm/'), names: 'create_vm parse_stream initialize_impl dispatch_next CompiledIC uncommon_trap mem_allocate do_copy_to_survivor_space arm_safepoint lightweight_lock freeze_fast_copy ' },
