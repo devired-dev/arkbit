@@ -1,0 +1,119 @@
+---
+title: "Quanto custa cada plano"
+part: 7
+order: 20
+description: "O planejador compara as formas de executar uma consulta atribuindo um número a cada uma. Esta lição refaz as contas e mostra por que, às vezes, ler a tabela inteira é melhor do que usar o índice."
+quiz:
+  question: "Uma consulta aceita metade das linhas da tabela. Por que o PostgreSQL ignora o índice?"
+  options:
+    - text: "Porque o índice só funciona com igualdade."
+      correct: false
+      why: "Uma B-tree atende bem a intervalos. O motivo é o custo."
+    - text: "Porque passar pelo índice e depois por quase todas as páginas custa mais do que ler a tabela em ordem."
+      correct: true
+      why: "As linhas estão espalhadas por todas as páginas. A leitura completa percorre as mesmas páginas, sem o trabalho extra do índice."
+    - text: "Porque as estatísticas estão desatualizadas."
+      correct: false
+      why: "Isso pode causar uma escolha ruim, mas aqui a escolha é correta mesmo com estatísticas perfeitas."
+---
+
+## Três formas de ler a tabela
+
+Considere a consulta `SELECT * FROM pedido WHERE valor < 1000`, com um índice em `valor`. O PostgreSQL pode executá-la de três maneiras:
+
+<Terms>
+<Term name="Seq Scan">Lê a tabela inteira, na ordem do arquivo, e descarta o que não interessa.</Term>
+<Term name="Index Scan">Percorre o índice e, para cada entrada, busca a linha na tabela. A mesma página pode ser visitada várias vezes.</Term>
+<Term name="Bitmap Heap Scan">Percorre o índice primeiro e anota em um mapa as páginas que têm alguma linha. Depois visita cada página uma vez só, na ordem do arquivo.</Term>
+</Terms>
+
+O resultado é o mesmo. Para decidir, o planejador calcula o custo de cada uma.
+
+## A unidade
+
+O custo não é um tempo. É um número relativo, em que 1 equivale a ler uma página de 8 kB em sequência. Os outros valores são definidos em comparação com esse:
+
+```text
+seq_page_cost         1       uma página, em sequência
+random_page_cost      4       uma página, fora de ordem
+cpu_tuple_cost        0.01    processar uma linha
+cpu_index_tuple_cost  0.005   processar uma entrada de índice
+cpu_operator_cost     0.0025  executar uma comparação
+```
+
+O custo do `Seq Scan` é fácil de conferir. A tabela tem 7.353 páginas e um milhão de linhas, e cada linha passa por uma comparação:
+
+```text
+7353 × 1 + 1000000 × (0.01 + 0.0025) = 19853
+
+Seq Scan on pedido  (cost=0.00..19853.00 rows=502125 width=28)
+```
+
+No código, as duas parcelas aparecem separadas:
+
+```c pg="backend/optimizer/path/costsize.c:323,0,329,330,0,359" {1,3,4,6}
+disk_run_cost = spc_seq_page_cost * baserel->pages;
+// ...
+cpu_per_tuple = cpu_tuple_cost + qpqual_cost.per_tuple;
+cpu_run_cost = cpu_per_tuple * baserel->tuples;
+// ...
+path->total_cost = startup_cost + cpu_run_cost + disk_run_cost;
+```
+
+O `EXPLAIN` mostra dois números. O primeiro é o custo até a primeira linha ficar pronta, e o segundo, o custo total. Com `LIMIT`, o primeiro importa mais, porque a execução para cedo.
+
+## O custo do índice
+
+Com o índice, a conta depende de quantas páginas da tabela serão visitadas, e isso depende de duas coisas: quantas linhas a condição aceita e como elas estão distribuídas no arquivo. O planejador calcula o pior caso, com as linhas espalhadas, e o melhor, com as linhas vizinhas. Depois escolhe um ponto entre os dois, conforme a correlação entre a ordem da coluna e a do arquivo:
+
+```c pg="backend/optimizer/path/costsize.c:741,0,751,752,753,0,795,797" {1,5,8}
+    max_IO_cost = pages_fetched * spc_random_page_cost;
+        // ...
+        min_IO_cost = spc_random_page_cost;
+        if (pages_fetched > 1)
+            min_IO_cost += (pages_fetched - 1) * spc_seq_page_cost;
+            // ...
+csquared = indexCorrelation * indexCorrelation;
+run_cost += max_IO_cost + csquared * (min_IO_cost - max_IO_cost);
+```
+
+O laboratório usa essas fórmulas, com os números da tabela `pedido`. Mova o controle para mudar a quantidade de linhas aceitas:
+
+<PlanLab />
+
+Com 10.613 linhas, por exemplo, o resultado é 7.992 para o bitmap, 19.853 para a leitura completa e 24.898 para o índice simples. São os mesmos valores que o `EXPLAIN` apresenta. A condição aceita só 1% das linhas, mas elas estão em 6 mil páginas diferentes.
+
+## O valor de random_page_cost
+
+O valor 4 representa um disco mecânico, em que mudar de posição é lento, com boa parte das leituras atendida pelo cache. Em discos SSD, a diferença entre ler em ordem e fora de ordem é muito menor, e é comum usar 1.1. O laboratório mostra o efeito: com esse valor, os índices passam a ser escolhidos para uma parte maior da tabela.
+
+## Comparar e descartar
+
+O planejador gera muitos planos parciais, chamados de *paths*. Cada um é entregue à função `add_path`, que o compara com os que já existem. Um path só é mantido se for melhor em algum aspecto: custo total, custo inicial ou ordem das linhas. Um plano um pouco mais caro que já devolve as linhas ordenadas pode sair ganhando no fim, se evitar uma ordenação.
+
+Para forçar uma comparação, é possível desligar um tipo de plano com parâmetros como `enable_seqscan = off`. Isso é útil para investigar, e não para usar em produção.
+
+## Consultas preparadas
+
+Em uma consulta preparada, os valores vêm depois do texto. Nas cinco primeiras execuções, o PostgreSQL cria um plano para os valores recebidos. Da sexta em diante, ele pode usar um plano genérico, que serve para qualquer valor e poupa o trabalho de planejar:
+
+```c pg="backend/utils/cache/plancache.c:1194,1195,0,1197,0,1209,1210" {1,4,6}
+if (plansource->num_custom_plans < 5)
+    return true;
+    // ...
+avg_custom_cost = plansource->total_custom_cost / plansource->num_custom_plans;
+// ...
+if (plansource->generic_cost < avg_custom_cost)
+    return false;
+```
+
+A troca só acontece se o plano genérico não parecer mais caro. Se uma consulta fica lenta depois de algumas execuções com a mesma conexão, vale testar com `plan_cache_mode = force_custom_plan`.
+
+<Sources>
+<Src p="backend/optimizer/path/costsize.c#L295-L360">O custo da leitura completa</Src>
+<Src p="backend/optimizer/path/costsize.c#L560-L831">O custo do índice</Src>
+<Src p="backend/optimizer/path/costsize.c#L1023-L1115">O custo do bitmap</Src>
+<Src p="backend/optimizer/path/costsize.c#L908-L961">A estimativa de páginas visitadas</Src>
+<Src p="backend/optimizer/util/pathnode.c#L464-L671">A comparação entre planos</Src>
+<Src p="backend/utils/cache/plancache.c#L1166-L1213">A escolha do plano genérico</Src>
+</Sources>

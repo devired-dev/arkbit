@@ -1,0 +1,125 @@
+---
+title: "A página de 8 kB"
+part: 2
+order: 4
+description: "Uma tabela é um arquivo dividido em blocos de 8 kB, chamados de páginas. Esta lição mostra o que existe dentro de uma página e como o PostgreSQL encontra uma linha nela."
+quiz:
+  question: "Uma linha foi movida dentro da página durante uma limpeza. Por que o índice não precisou mudar?"
+  options:
+    - text: "Porque o índice guarda a posição do ponteiro, e só o conteúdo do ponteiro mudou."
+      correct: true
+      why: "O índice guarda o número da página e o número do ponteiro. O ponteiro continua no mesmo lugar e passa a indicar outra posição dentro da página."
+    - text: "Porque o índice guarda uma cópia da linha inteira."
+      correct: false
+      why: "O índice guarda só as colunas indexadas e a localização da linha na tabela."
+    - text: "Porque o índice é refeito a cada limpeza."
+      correct: false
+      why: "Refazer o índice por causa de uma página seria caro demais. Nada foi alterado nele."
+---
+
+## Um arquivo em blocos
+
+Cada tabela é gravada em um ou mais arquivos dentro do diretório de dados. O PostgreSQL diz onde eles estão:
+
+```text
+SELECT pg_relation_filepath('conta'), pg_relation_size('conta');
+ pg_relation_filepath | pg_relation_size
+----------------------+------------------
+ base/5/16464         |             8192
+```
+
+A tabela `conta` tem três linhas curtas e mesmo assim ocupa 8.192 bytes. Esse é o tamanho de uma **página**, a unidade em que o PostgreSQL lê e grava dados. Para ler uma linha, ele carrega a página inteira, e toda tabela cresce de página em página. O arquivo que passa de 1 GB é dividido em outros.
+
+## O que há na página
+
+Uma página começa com um cabeçalho de 24 bytes. Depois dele vem uma lista de ponteiros de linha, com 4 bytes cada um. As linhas em si ficam na outra ponta.
+
+<Diagram id="pg-pagina">
+Uma página da tabela pedido em quatro momentos. Os ponteiros crescem em uma direção e as linhas em outra, e o espaço livre fica sempre no meio.
+</Diagram>
+
+Esse é o cabeçalho, como está declarado no código:
+
+```c pg="include/storage/bufpage.h:159,160,162,163,164,165,166,167,168,169,170,171,172" {7,8,12}
+typedef struct PageHeaderData
+{
+    PageXLogRecPtr pd_lsn;      /* LSN: next byte after last byte of xlog
+                                 * record for last change to this page */
+    uint16      pd_checksum;    /* checksum */
+    uint16      pd_flags;       /* flag bits, see below */
+    LocationIndex pd_lower;     /* offset to start of free space */
+    LocationIndex pd_upper;     /* offset to end of free space */
+    LocationIndex pd_special;   /* offset to start of special space */
+    uint16      pd_pagesize_version;
+    TransactionId pd_prune_xid; /* oldest prunable XID, or zero if none */
+    ItemIdData  pd_linp[FLEXIBLE_ARRAY_MEMBER]; /* line pointer array */
+} PageHeaderData;
+```
+
+Os campos `pd_lower` e `pd_upper` marcam o começo e o fim do espaço livre. Quando uma linha nova é inserida, o primeiro aumenta 4 bytes e o segundo diminui conforme o tamanho da linha. A conta é feita em `PageAddItemExtended`:
+
+```c pg="backend/storage/page/bufpage.c:310,0,314,315,316,317,318,319" {1,5,7}
+    lower = phdr->pd_lower + sizeof(ItemIdData);
+    // ...
+alignedSize = MAXALIGN(size);
+
+upper = (int) phdr->pd_upper - (int) alignedSize;
+
+if (lower > upper)
+    return InvalidOffsetNumber;
+```
+
+Se os dois se cruzarem, não há espaço, e a linha precisa ir para outra página.
+
+## O ponteiro de linha
+
+O ponteiro é um número de 32 bits dividido em três partes:
+
+```c pg="include/storage/itemid.h:25,26,27,28,29,30"
+typedef struct ItemIdData
+{
+    unsigned    lp_off:15,      /* offset to tuple (from start of page) */
+                lp_flags:2,     /* state of line pointer, see below */
+                lp_len:15;      /* byte length of tuple */
+} ItemIdData;
+```
+
+`lp_off` é a posição da linha dentro da página, `lp_len` é o tamanho dela, e `lp_flags` diz se o ponteiro está em uso. A extensão `pageinspect` permite ver esses valores:
+
+```text
+SELECT lp, lp_off, lp_len FROM heap_page_items(get_raw_page('conta', 0));
+ lp | lp_off | lp_len
+----+--------+--------
+  1 |   8152 |     36
+  2 |   8112 |     36
+  3 |   8072 |     40
+```
+
+A primeira linha está perto do byte 8.192, e cada uma das seguintes ficou antes da anterior. As duas primeiras têm 36 bytes, mas ocupam 40, porque cada linha começa em uma posição múltipla de 8.
+
+## O endereço de uma linha
+
+O endereço de uma linha é formado pelo número da página e pelo número do ponteiro. Ele se chama `ctid` e pode ser consultado como se fosse uma coluna:
+
+```text
+SELECT ctid, id FROM pedido WHERE id = 424242;
+   ctid    |   id
+-----------+--------
+ (3119,58) | 424242
+```
+
+A linha está na página 3.119, no ponteiro 58. Esse é o valor que os índices guardam. O ponteiro acrescenta um passo à busca, mas em troca a linha pode mudar de posição dentro da página sem que os índices percebam. É o que acontece quando linhas são removidas: as que sobram são agrupadas no fim, e só os ponteiros delas são corrigidos.
+
+Já o `ctid` não serve como identificador para a aplicação, porque muda quando a linha é atualizada.
+
+## Onde há espaço
+
+Ao inserir uma linha, o PostgreSQL precisa achar uma página com espaço suficiente. Percorrer todas seria lento. Cada tabela tem um arquivo auxiliar, o mapa de espaço livre, que guarda um byte por página com o espaço aproximado. Outro arquivo, o mapa de visibilidade, guarda dois bits por página e aparece nas lições sobre [VACUUM](/postgres/vacuum/) e [índices](/postgres/btree/).
+
+No diretório de dados, esses arquivos têm o mesmo número da tabela, com os finais `_fsm` e `_vm`.
+
+<Sources>
+<Src p="include/storage/bufpage.h#L159-L172">O cabeçalho da página</Src>
+<Src p="backend/storage/page/bufpage.c#L193-L355">A inserção de um item na página</Src>
+<Src p="backend/storage/page/bufpage.c#L698-L812">O agrupamento das linhas que sobraram</Src>
+</Sources>

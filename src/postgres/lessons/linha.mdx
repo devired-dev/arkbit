@@ -1,0 +1,103 @@
+---
+title: "Uma linha por dentro"
+part: 2
+order: 5
+description: "Cada linha gravada traz um cabeçalho com informações que a consulta não mostra. Esta lição examina os 40 bytes de uma linha e explica por que a ordem das colunas muda o tamanho da tabela."
+quiz:
+  question: "Uma tabela tem as colunas `bool`, `bigint` e `bool`, nessa ordem. Por que ela ocupa mais espaço do que com o `bigint` primeiro?"
+  options:
+    - text: "Porque o `bool` ocupa 8 bytes quando vem antes de um número."
+      correct: false
+      why: "O `bool` ocupa sempre 1 byte. O espaço extra fica entre as colunas."
+    - text: "Porque o `bigint` precisa começar em uma posição múltipla de 8."
+      correct: true
+      why: "Depois do primeiro `bool` sobram 7 bytes sem uso até a próxima posição múltipla de 8. Com o `bigint` na frente, os dois `bool` ficam juntos."
+    - text: "Porque o PostgreSQL grava o nome das colunas em cada linha."
+      correct: false
+      why: "Os nomes ficam no catálogo, uma vez só. A linha guarda apenas os valores."
+---
+
+## Os 40 bytes do Caio
+
+A terceira linha da tabela `conta` guarda o número 3, o nome `caio` e o saldo 80. Os dados somam 13 bytes, mas a linha ocupa 40. A maior parte é o cabeçalho:
+
+<Diagram id="pg-linha">
+Os bytes da linha (3, 'caio', 80), lidos da página com a extensão pageinspect. Os 24 primeiros formam o cabeçalho.
+</Diagram>
+
+Os primeiros campos são declarados assim:
+
+```c pg="include/access/htup_details.h:122,123,124,125,0,129" {3,4}
+typedef struct HeapTupleFields
+{
+    TransactionId t_xmin;       /* inserting xact ID */
+    TransactionId t_xmax;       /* deleting or locking xact ID */
+        // ...
+        CommandId   t_cid;      /* inserting or deleting command ID, or both */
+```
+
+`t_xmin` é o número da transação que criou a linha, e `t_xmax`, o da que a apagou. Com esses dois valores, cada consulta decide se pode ver a linha ou não, o que é o assunto da lição sobre [versões](/postgres/mvcc/). Em uma linha que ninguém apagou, o `t_xmax` vale 0.
+
+Os dois podem ser lidos como colunas comuns:
+
+```text
+SELECT xmin, xmax, * FROM conta WHERE id = 3;
+ xmin | xmax | id | dono | saldo
+------+------+----+------+-------
+  758 |    0 |  3 | caio |    80
+```
+
+## Valores NULL
+
+Uma coluna com `NULL` não ocupa espaço nos dados. A linha ganha um mapa, com um bit por coluna, que diz quais têm valor. Ele fica no fim do cabeçalho:
+
+```c pg="backend/access/common/heaptuple.c:1215,1216,1217,1218,1219,1220,1221,1222,1223,1224" {3,4,6}
+len = offsetof(HeapTupleHeaderData, t_bits);
+
+if (hasnull)
+    len += BITMAPLEN(numberOfAttributes);
+
+hoff = len = MAXALIGN(len); /* align user data safely */
+
+data_len = heap_compute_data_size(tupleDescriptor, values, isnull);
+
+len += data_len;
+```
+
+O cabeçalho fixo tem 23 bytes, e o tamanho final é arredondado para um múltiplo de 8. Há espaço para um mapa de 1 byte sem que nada cresça. Assim, em uma tabela com até oito colunas, os valores `NULL` saem de graça.
+
+O mapa também explica por que acrescentar uma coluna sem valor padrão é instantâneo, mesmo em uma tabela enorme. As linhas antigas têm menos colunas do que a tabela, e o cabeçalho registra quantas são. Ao ler uma delas, o PostgreSQL considera que as colunas que faltam são `NULL`.
+
+## Tamanho dos textos
+
+Um `text` pode ter qualquer tamanho, e por isso o valor começa com um prefixo que informa o comprimento. Até 126 bytes de conteúdo, o prefixo ocupa 1 byte. Para textos maiores, ocupa 4.
+
+O tipo `varchar(50)` é gravado exatamente da mesma forma. O número entre parênteses é apenas um limite, conferido na hora de gravar, e não reserva espaço.
+
+## A ordem das colunas
+
+O processador lê com mais facilidade um número que começa em um endereço múltiplo do tamanho dele. O PostgreSQL respeita essa regra dentro da linha: um `integer` começa em uma posição múltipla de 4, e um `bigint`, em uma múltipla de 8. Quando a coluna anterior termina antes, os bytes do meio ficam vazios.
+
+Duas tabelas com as mesmas colunas podem, assim, ter tamanhos diferentes:
+
+```sql
+CREATE TABLE ruim (a bool, b bigint, c bool, d bigint, e int);
+CREATE TABLE boa  (b bigint, d bigint, e int, a bool, c bool);
+```
+
+Com um milhão de linhas em cada uma, a diferença aparece:
+
+```text
+       | bytes por linha | tabela
+-------+-----------------+--------
+ ruim  |              60 | 65 MB
+ boa   |              46 | 50 MB
+```
+
+Na primeira, cada `bool` é seguido de 7 bytes sem uso. O PostgreSQL não reordena as colunas sozinho, e grava na ordem do `CREATE TABLE`. Em tabelas grandes, pode valer a pena declarar primeiro as colunas de 8 bytes, depois as de 4 e, por último, as menores e os textos.
+
+<Sources>
+<Src p="include/access/htup_details.h#L122-L203">O cabeçalho da linha</Src>
+<Src p="backend/access/common/heaptuple.c#L1181-L1266">A montagem de uma linha</Src>
+<Src p="backend/access/common/heaptuple.c#L447-L489">A gravação dos valores, com o alinhamento</Src>
+</Sources>

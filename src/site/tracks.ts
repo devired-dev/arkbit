@@ -6,5 +6,6 @@ import { RUST } from '~/rust/track';
 import { GHC } from '~/ghc/track';
 import { JVM } from '~/jvm/track';
 import { ANDROID } from '~/android/track';
+import { POSTGRES } from '~/postgres/track';
 
-export const TRACKS = [MAGLEV, TURBOSHAFT, GC, REACT, RUST, GHC, JVM, ANDROID];
+export const TRACKS = [MAGLEV, TURBOSHAFT, GC, REACT, RUST, GHC, JVM, ANDROID, POSTGRES];

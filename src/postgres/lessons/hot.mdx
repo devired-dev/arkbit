@@ -1,0 +1,102 @@
+---
+title: "Atualizações HOT"
+part: 4
+order: 13
+description: "Se cada versão nova de uma linha exigisse uma entrada em todos os índices, atualizar seria muito caro. O mecanismo HOT evita isso quando nenhuma coluna indexada muda e há espaço na mesma página."
+quiz:
+  question: "Uma tabela tem índices em `id` e em `visto_em`, e cada acesso atualiza só `visto_em`. O HOT ajuda?"
+  options:
+    - text: "Sim, porque só uma coluna muda."
+      correct: false
+      why: "A quantidade de colunas não importa. O que conta é se alguma delas faz parte de um índice."
+    - text: "Não, porque a coluna alterada está em um índice."
+      correct: true
+      why: "O índice de `visto_em` precisa apontar para o valor novo. A versão recebe entradas em todos os índices, inclusive no de `id`, que não mudou."
+    - text: "Sim, desde que o índice de `id` seja único."
+      correct: false
+      why: "A unicidade não faz diferença. Basta um índice sobre a coluna alterada para impedir o HOT."
+---
+
+## O custo dos índices
+
+Um índice guarda a posição de cada linha na tabela. Como um `UPDATE` cria uma versão em outra posição, em princípio todos os índices precisariam de uma entrada nova, inclusive os de colunas que não mudaram. Em uma tabela com dez índices, alterar um contador causaria onze gravações.
+
+O HOT, sigla em inglês para "linha apenas na tabela", dispensa essas entradas em dois casos que precisam ocorrer juntos: a versão nova cabe na mesma página da antiga, e nenhuma coluna indexada foi alterada.
+
+```c pg="backend/access/heap/heapam.c:4133,4134,0,4140,4141,4142" {1,4,6}
+if (newbuf == buffer)
+{
+    // ...
+    if (!bms_overlap(modified_attrs, hot_attrs))
+    {
+        use_hot_update = true;
+```
+
+A primeira linha verifica se a página é a mesma, e `bms_overlap` compara o conjunto das colunas alteradas com o das indexadas. Índices do tipo BRIN não contam, porque não apontam para linhas individuais.
+
+## A corrente de versões
+
+Na tabela abaixo, `id` e `m` têm índice, e `n` não tem. Depois de três atualizações em `n`, há quatro versões na página:
+
+```text
+ lp | t_xmin | t_xmax | t_ctid | só na tabela
+----+--------+--------+--------+--------------
+  1 |    820 |    821 | (0,2)  | f
+  2 |    821 |    822 | (0,3)  | t
+  3 |    822 |    823 | (0,4)  | t
+  4 |    823 |      0 | (0,4)  | t
+```
+
+Os índices só conhecem a primeira. Uma busca chega à posição 1 e segue o `ctid` de versão em versão, até achar a que é visível para ela. Como todas estão na mesma página, isso não exige nenhuma leitura a mais.
+
+<Diagram id="pg-hot">
+A corrente criada por três atualizações da coluna n. A quarta atualização muda a coluna m, e os índices recebem uma entrada para a posição 5.
+</Diagram>
+
+Quando a coluna `m` é alterada, o HOT não pode ser usado, e os dois índices ganham uma entrada. As estatísticas da tabela mostram a proporção, em `pg_stat_user_tables`: quatro atualizações, três delas HOT.
+
+## Limpeza sem VACUUM
+
+Há uma segunda vantagem. Como nenhum índice aponta para as versões do meio da corrente, elas podem ser removidas sem passar pelos índices. Qualquer comando que leia a página, até um `SELECT`, pode fazer essa limpeza, desde que reste pouco espaço livre:
+
+```c pg="backend/access/heap/pruneheap.c:238,239,240,241,242,0,245,246" {3,5}
+minfree = RelationGetTargetPageFreeSpace(relation,
+                                         HEAP_DEFAULT_FILLFACTOR);
+minfree = Max(minfree, BLCKSZ / 10);
+
+if (PageIsFull(page) || PageGetHeapFreeSpace(page) < minfree)
+    // ...
+    if (!ConditionalLockBufferForCleanup(buffer))
+        return;
+```
+
+O limite é 10% da página, ou o valor do `fillfactor`, se for maior. A primeira posição não pode ser liberada, porque os índices a usam. Ela deixa de guardar uma linha e passa a indicar a posição da versão atual. No exemplo da tabela `conta`, depois de uma limpeza, aparece assim:
+
+```text
+ lp | lp_off | lp_flags | lp_len
+----+--------+----------+--------
+  1 |      4 |        2 |      0
+  2 |   8152 |        1 |     36
+  3 |   8112 |        1 |     40
+  4 |   8072 |        1 |     36
+```
+
+O valor 2 em `lp_flags` significa redirecionamento, e `lp_off` deixa de ser uma posição em bytes: é o número do ponteiro a seguir, o 4.
+
+## Como aproveitar
+
+Para o HOT funcionar, a página precisa ter espaço sobrando. Por padrão, uma carga de dados enche as páginas por completo, e a primeira atualização de cada linha vai parar em outra. O parâmetro `fillfactor` reserva uma parte:
+
+```sql
+ALTER TABLE sessao SET (fillfactor = 80);
+```
+
+Com esse valor, as inserções param de usar a página em 80%, e o restante fica para as atualizações. O ajuste vale para páginas preenchidas dali em diante.
+
+A outra medida é revisar os índices. Um índice sobre uma coluna que muda a todo momento, como a data do último acesso, tira o HOT de todas as atualizações que a alteram. Se ele não for usado por nenhuma consulta importante, removê-lo acelera as escritas de várias formas ao mesmo tempo.
+
+<Sources>
+<Src p="backend/access/heap/heapam.c#L3325-L4435">A decisão de usar HOT</Src>
+<Src p="backend/access/heap/pruneheap.c#L193-L294">A limpeza durante a leitura</Src>
+<Src p="backend/access/heap/README.HOT">A descrição do mecanismo, no próprio repositório</Src>
+</Sources>

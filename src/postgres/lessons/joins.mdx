@@ -1,0 +1,122 @@
+---
+title: "Três formas de juntar tabelas"
+part: 8
+order: 23
+description: "Para combinar pedidos com clientes, o PostgreSQL conhece três algoritmos. Esta lição mostra como cada um funciona, quando cada um é melhor e como a ordem das tabelas é escolhida."
+quiz:
+  question: "Uma consulta pega 10 pedidos e o cliente de cada um. Por que um Nested Loop é a melhor escolha?"
+  options:
+    - text: "Porque ele é o único que aceita índices."
+      correct: false
+      why: "O Merge Join também pode ler as tabelas por índices. A diferença aqui é a quantidade de linhas."
+    - text: "Porque dez buscas no índice custam menos do que ler a tabela de clientes inteira."
+      correct: true
+      why: "Cada busca lê cerca de três páginas. Um Hash Join precisaria ler os 50 mil clientes antes de devolver a primeira linha."
+    - text: "Porque ele usa menos memória."
+      correct: false
+      why: "É verdade que usa pouca memória, mas a escolha é feita pelo custo, e o que pesa aqui são as páginas lidas."
+---
+
+## Nested Loop
+
+O algoritmo mais simples são dois laços. Para cada linha da primeira tabela, procura as correspondentes na segunda:
+
+```c pg="backend/executor/nodeNestloop.c:108,0,151,0,159,0,162,163,0,166" {1,3,5,10}
+    outerTupleSlot = ExecProcNode(outerPlan);
+    // ...
+    ExecReScan(innerPlan);
+    // ...
+innerTupleSlot = ExecProcNode(innerPlan);
+// ...
+if (TupIsNull(innerTupleSlot))
+{
+    // ...
+    node->nl_NeedNewOuter = true;
+```
+
+`outerPlan` é a primeira tabela e `innerPlan`, a segunda. Quando a segunda termina, o laço pede outra linha à primeira e recomeça a busca com o valor novo.
+
+O desempenho depende de quanto custa cada busca na segunda tabela. Com um índice e poucas linhas, é o melhor dos três:
+
+```text
+EXPLAIN ANALYZE SELECT c.nome, p.valor
+FROM pedido p JOIN cliente c ON c.id = p.cliente_id WHERE p.id <= 10;
+
+ Nested Loop (actual time=0.008..0.035 rows=10.00 loops=1)
+   ->  Index Scan using pedido_pkey on pedido p (rows=10.00 loops=1)
+   ->  Index Scan using cliente_pkey on cliente c (rows=1.00 loops=10)
+ Execution Time: 0.044 ms
+```
+
+O `loops=10` mostra que a busca por cliente foi repetida para cada pedido. Com um milhão de pedidos, seriam um milhão de buscas.
+
+## Hash Join
+
+Para muitas linhas, compensa preparar a segunda tabela antes. O Hash Join lê a menor das duas inteira e monta uma tabela hash na memória, indexada pela coluna da junção. Depois lê a outra e, para cada linha, consulta essa tabela.
+
+<Diagram id="pg-hashjoin">
+As duas fases de um Hash Join entre clientes e pedidos. Nenhum índice é usado, e cada tabela é lida uma vez só.
+</Diagram>
+
+```text
+ Hash Join (actual time=6.654..277.296 rows=1000000.00 loops=1)
+   Hash Cond: (p.cliente_id = c.id)
+   ->  Seq Scan on pedido p (rows=1000000.00)
+   ->  Hash
+         Buckets: 65536  Batches: 1  Memory Usage: 3048kB
+         ->  Seq Scan on cliente c (rows=50000.00)
+```
+
+A tabela hash de clientes ocupou 3 MB. O limite é `work_mem` vezes `hash_mem_multiplier`, o que dá 8 MB com os valores padrão.
+
+Se ela não couber, o PostgreSQL divide as duas tabelas em lotes, usando alguns bits do hash. Só o primeiro lote fica na memória, e os outros vão para arquivos temporários:
+
+```c pg="backend/executor/nodeHash.c:1968,1969,1970,1971,1972,1973" {3,4}
+if (nbatch > 1)
+{
+    *bucketno = hashvalue & (nbuckets - 1);
+    *batchno = pg_rotate_right32(hashvalue,
+                                 hashtable->log2_nbuckets) & (nbatch - 1);
+}
+```
+
+Como as duas tabelas usam o mesmo cálculo, linhas que combinam caem sempre no mesmo lote. Com `work_mem` de 1 MB, a consulta usou `Batches: 2` e passou de 305 ms para 459 ms. Um número alto de lotes indica que mais memória ajudaria.
+
+Esse algoritmo só funciona com igualdade, porque valores próximos têm hashes sem nenhuma relação.
+
+## Merge Join
+
+Se as duas entradas estão na mesma ordem, basta percorrê-las lado a lado, avançando sempre a que tem o menor valor. É como juntar duas listas telefônicas. Cada tabela é percorrida uma vez, sem tabela hash.
+
+O custo está em conseguir a ordem. Quando há índices que já a fornecem, ou quando o resultado precisa sair ordenado pela mesma coluna, o Merge Join pode ser a melhor opção. Se for preciso ordenar as duas tabelas antes, raramente compensa.
+
+## A ordem das tabelas
+
+Em uma consulta com várias tabelas, a ordem das junções muda muito o custo. Juntar primeiro as que eliminam mais linhas deixa menos trabalho para as etapas seguintes. A ordem escrita no SQL não importa para `JOIN` comuns, porque o planejador testa outras.
+
+Ele começa pelos pares, guarda a melhor forma de juntar cada um, e usa esses resultados para montar grupos de três, de quatro, e assim por diante:
+
+```c pg="backend/optimizer/path/allpaths.c:3500,0,3502,3503,0,3511" {1,3,6}
+root->join_rel_level[1] = initial_rels;
+// ...
+for (lev = 2; lev <= levels_needed; lev++)
+{
+    // ...
+    join_search_one_level(root, lev);
+```
+
+O número de combinações cresce muito depressa. Por isso há limites: com mais de 8 tabelas, o valor de `join_collapse_limit`, os `JOIN` escritos de forma explícita são divididos em grupos, e a ordem do texto passa a influenciar. A partir de 12, o planejador troca a busca completa por um algoritmo genético, que testa uma parte das ordens e fica com a melhor que encontrar.
+
+## O que observar
+
+Um Nested Loop com muitos `loops` e uma estimativa de poucas linhas é o problema mais comum em consultas lentas. O planejador escolheu o algoritmo certo para o número que esperava, e o número estava errado. A correção costuma estar nas [estatísticas](/postgres/estatisticas/), e não no join.
+
+Outra causa frequente é a falta de um índice na coluna que referencia outra tabela. O PostgreSQL cria um índice para cada chave primária, mas não para as chaves estrangeiras. Além de prejudicar as junções, isso deixa lento cada `DELETE` na tabela referenciada, que precisa verificar se ainda há linhas apontando para ela.
+
+<Sources>
+<Src p="backend/executor/nodeNestloop.c#L60-L255">Nested Loop</Src>
+<Src p="backend/executor/nodeHashjoin.c#L221-L675">Hash Join</Src>
+<Src p="backend/executor/nodeHash.c#L1960-L1979">A escolha do lote</Src>
+<Src p="backend/executor/nodeMergejoin.c#L594-L1432">Merge Join</Src>
+<Src p="backend/optimizer/path/allpaths.c#L3476-L3560">A busca pela melhor ordem</Src>
+</Sources>

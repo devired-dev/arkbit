@@ -1,0 +1,112 @@
+---
+title: "Bloqueios e deadlock"
+part: 3
+order: 10
+description: "Duas transações não podem alterar a mesma linha ao mesmo tempo, e uma delas precisa esperar. Esta lição mostra onde o bloqueio fica registrado, como a espera funciona e o que acontece quando duas esperam uma pela outra."
+quiz:
+  question: "Uma transação bloqueou um milhão de linhas com um `UPDATE`. Onde esses bloqueios ficam registrados?"
+  options:
+    - text: "Na tabela de bloqueios, com um milhão de entradas."
+      correct: false
+      why: "A tabela de bloqueios fica na memória compartilhada, que tem tamanho fixo. Ela não comportaria uma entrada por linha."
+    - text: "No campo `xmax` de cada linha."
+      correct: true
+      why: "A própria linha guarda o número da transação que a alterou. Quem quiser mexer nela vê esse número e espera a transação terminar."
+    - text: "Em um arquivo temporário da transação."
+      correct: false
+      why: "Outras sessões precisam achar o bloqueio rapidamente, a partir da linha. O registro fica na própria linha."
+---
+
+## O bloqueio está na linha
+
+A leitura não bloqueia nada, graças às versões. Duas escritas na mesma linha, porém, precisam acontecer uma depois da outra. O bloqueio que garante isso não exige nenhuma estrutura nova: é o campo `xmax`. Quando uma transação altera uma linha, ela escreve ali o próprio número. Outra que chegue depois encontra esse número, percebe que a transação ainda está em andamento e espera:
+
+```c pg="backend/access/heap/heapam.c:3726,3727,3728,3729,3730,0,3732" {2,4,7}
+LockBuffer(buffer, BUFFER_LOCK_UNLOCK);
+heap_acquire_tuplock(relation, &(oldtup.t_self), *lockmode,
+                     LockWaitBlock, &have_tuple_lock);
+XactLockTableWait(xwait, relation, &oldtup.t_self,
+                  XLTW_Update);
+                  // ...
+LockBuffer(buffer, BUFFER_LOCK_EXCLUSIVE);
+```
+
+`XactLockTableWait` espera pela transação, e não pela linha. Toda transação que altera dados mantém um bloqueio sobre o próprio número até terminar. Quem pede esse bloqueio só o consegue depois do `COMMIT` ou do `ROLLBACK`.
+
+## Ver quem espera
+
+Enquanto isso acontece, a visão `pg_locks` mostra os bloqueios da memória compartilhada. O processo 203 alterou a conta 1 e ainda não confirmou. O 210 quer alterar a mesma linha:
+
+```text
+ pid |   locktype    | transactionid |       mode       | granted
+-----+---------------+---------------+------------------+---------
+ 203 | relation      |               | RowExclusiveLock | t
+ 203 | transactionid |           804 | ExclusiveLock    | t
+ 210 | relation      |               | RowExclusiveLock | t
+ 210 | transactionid |           804 | ShareLock        | f
+ 210 | tuple         |               | ExclusiveLock    | t
+```
+
+A linha com `f` é a espera: o processo 210 pediu o bloqueio da transação 804 e ainda não o recebeu. O bloqueio `tuple` organiza a fila quando há várias sessões atrás da mesma linha. Para descobrir quem está atrapalhando quem, a função `pg_blocking_pids(210)` devolve `{203}`.
+
+## Bloqueios de tabela
+
+Há também bloqueios sobre a tabela inteira. Até um `SELECT` pega um, do tipo mais fraco. São oito modos, e uma tabela no código define quais não podem coexistir. Estas são três das entradas, para os modos `AccessShareLock`, `RowExclusiveLock` e `AccessExclusiveLock`:
+
+```c pg="backend/storage/lmgr/lock.c:68,69,0,74,75,76,0,99,100,101,102,103" {2,5,9}
+/* AccessShareLock */
+LOCKBIT_ON(AccessExclusiveLock),
+// ...
+/* RowExclusiveLock */
+LOCKBIT_ON(ShareLock) | LOCKBIT_ON(ShareRowExclusiveLock) |
+LOCKBIT_ON(ExclusiveLock) | LOCKBIT_ON(AccessExclusiveLock),
+// ...
+/* AccessExclusiveLock */
+LOCKBIT_ON(AccessShareLock) | LOCKBIT_ON(RowShareLock) |
+LOCKBIT_ON(RowExclusiveLock) | LOCKBIT_ON(ShareUpdateExclusiveLock) |
+LOCKBIT_ON(ShareLock) | LOCKBIT_ON(ShareRowExclusiveLock) |
+LOCKBIT_ON(ExclusiveLock) | LOCKBIT_ON(AccessExclusiveLock)
+```
+
+Os nomes confundem, mas a ideia é simples. O `SELECT` usa `AccessShareLock`, que só entra em conflito com o modo mais forte. `INSERT`, `UPDATE` e `DELETE` usam `RowExclusiveLock`, que é compatível com ele mesmo, de modo que várias sessões podem escrever na mesma tabela. O `AccessExclusiveLock` entra em conflito com todos, e é usado por `DROP TABLE`, `TRUNCATE` e várias formas de `ALTER TABLE`.
+
+A fila desses bloqueios respeita a ordem de chegada. Se um `ALTER TABLE` está esperando um relatório longo terminar, os `SELECT` que chegam depois ficam atrás dele, e a tabela para. Antes de mudar o esquema de um banco em uso, convém definir `lock_timeout` com poucos segundos e tentar de novo se falhar.
+
+## Deadlock
+
+Duas transações podem esperar uma pela outra. A primeira altera a conta 1 e depois quer a 2. A segunda altera a conta 2 e depois quer a 1. Nenhuma pode continuar, e nenhuma vai terminar. Essa situação se chama **deadlock**.
+
+<Diagram id="pg-deadlock">
+As setas mostram o caminho da espera. Cada processo espera por uma linha alterada pelo outro, e o caminho volta ao ponto de partida.
+</Diagram>
+
+Evitar isso exigiria saber de antemão o que cada transação vai pedir. O PostgreSQL prefere detectar. Um processo que espera há mais de um segundo, o valor de `deadlock_timeout`, acorda e examina quem espera por quem:
+
+```c pg="backend/storage/lmgr/proc.c:1493,1494,1495,1496,1497" {1,3}
+if (got_deadlock_timeout)
+{
+    CheckDeadLock();
+    got_deadlock_timeout = false;
+}
+```
+
+Se o caminho das esperas volta para ele mesmo, o processo cancela a própria transação, e a outra segue:
+
+```text
+ERROR:  deadlock detected
+DETAIL:  Process 238 waits for ShareLock on transaction 809; blocked by process 245.
+         Process 245 waits for ShareLock on transaction 808; blocked by process 238.
+```
+
+O intervalo de um segundo existe porque a verificação é cara e a maioria das esperas termina muito antes. A prevenção fica por conta da aplicação: se todas as transações alterarem as contas na mesma ordem, por exemplo do menor `id` para o maior, o ciclo não se forma.
+
+## Bloqueios curtos
+
+Além desses, existem bloqueios internos, usados por instantes para proteger estruturas da memória, como uma página enquanto um processo escreve nela. Eles são chamados de `LWLock` e não aparecem em `pg_locks`. Quando há disputa por um deles, o nome aparece na coluna `wait_event` de `pg_stat_activity`.
+
+<Sources>
+<Src p="backend/access/heap/heapam.c#L3325-L4435">A espera por outra transação</Src>
+<Src p="backend/storage/lmgr/lock.c#L65-L105">A tabela de conflitos</Src>
+<Src p="backend/storage/lmgr/proc.c#L1345-L1737">A fila e a espera</Src>
+<Src p="backend/storage/lmgr/deadlock.c#L220-L282">A procura por ciclos</Src>
+</Sources>

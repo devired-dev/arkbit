@@ -1,0 +1,100 @@
+---
+title: "Um processo por conexão"
+part: 1
+order: 2
+description: "O servidor do PostgreSQL é um conjunto de processos que dividem uma área de memória. Esta lição mostra quem são eles e o que acontece quando um cliente se conecta."
+quiz:
+  question: "Por que centenas de conexões paradas ainda custam alguma coisa ao servidor?"
+  options:
+    - text: "Porque cada uma é um processo do sistema operacional, com memória própria."
+      correct: true
+      why: "Cada conexão tem um backend só para ela, mesmo sem nenhuma consulta em andamento. Por isso é comum colocar um pool de conexões entre a aplicação e o banco."
+    - text: "Porque o postmaster executa uma consulta de teste em cada uma."
+      correct: false
+      why: "O postmaster não executa consultas. Ele só cria e acompanha os outros processos."
+    - text: "Porque cada conexão guarda uma cópia das tabelas."
+      correct: false
+      why: "As páginas das tabelas ficam na memória compartilhada, em uma cópia só para todos os processos."
+---
+
+## O postmaster
+
+O primeiro processo a ser iniciado é o postmaster. Ele reserva a memória compartilhada, inicia os processos auxiliares e passa a esperar conexões. Quando uma chega, ele não a atende: cria outro processo para isso.
+
+```c pg="backend/postmaster/postmaster.c:1697,1698,1699,0,1701,1702" {5,6}
+if (events[i].events & WL_SOCKET_ACCEPT)
+{
+    ClientSocket s;
+    // ...
+    if (AcceptConnection(events[i].fd, &s) == STATUS_OK)
+        BackendStartup(&s);
+```
+
+Esse trecho fica no laço principal do postmaster, em `ServerLoop`. No Linux, `BackendStartup` usa a chamada `fork`, que cria um processo novo como cópia do atual. O resultado é um **backend**, o processo que conversa com aquele cliente até a conexão terminar.
+
+<Diagram id="pg-processos">
+Os processos de um servidor e a memória que eles dividem. Os da parte de baixo são processos auxiliares, que existem mesmo quando ninguém está conectado.
+</Diagram>
+
+## O laço do backend
+
+O backend passa a vida em um laço, dentro da função `PostgresMain`. Ele espera uma mensagem do cliente, executa o que foi pedido e volta a esperar. O primeiro byte de cada mensagem diz de que tipo ela é:
+
+```c pg="backend/tcop/postgres.c:4756,4757,4758,0,4765,4766,0,4774" {1,3,8}
+switch (firstchar)
+{
+    case PqMsg_Query:
+            // ...
+            query_string = pq_getmsgstring(&input_message);
+            pq_getmsgend(&input_message);
+                // ...
+                exec_simple_query(query_string);
+```
+
+`PqMsg_Query` é a mensagem mais simples, que traz o texto de uma consulta. Há outra forma de conversar, chamada de protocolo estendido, em que o cliente envia primeiro o texto com marcadores como `$1` e depois os valores. Ela é usada pela maioria das bibliotecas, porque evita misturar dados com código SQL e permite reaproveitar o trabalho de preparação.
+
+Cada backend usa um processo, e não uma thread. Se um deles tiver um erro grave, como um acesso inválido à memória, o sistema operacional encerra só aquele processo. Ainda assim, o postmaster reinicia todos os outros, porque a memória compartilhada pode ter ficado em um estado inconsistente.
+
+## A memória compartilhada
+
+Processos comuns não enxergam a memória uns dos outros. O PostgreSQL pede ao sistema operacional uma área especial, visível a todos os seus processos, e guarda nela o que precisa ser comum:
+
+<Terms>
+<Term name="shared buffers">Cópias em memória das páginas das tabelas e dos índices. O padrão é 128 MB.</Term>
+<Term name="WAL buffers">Descrições de mudanças que ainda não foram gravadas no disco.</Term>
+<Term name="tabela de bloqueios">Quem está segurando cada bloqueio e quem está esperando por ele.</Term>
+<Term name="lista de processos">Que transação cada backend está executando. Ela serve para decidir o que cada consulta pode ver.</Term>
+</Terms>
+
+Fora dela, cada backend tem memória própria, usada para ordenar linhas, montar tabelas hash e guardar o plano da consulta. O parâmetro `work_mem`, de 4 MB por padrão, limita o tamanho de cada uma dessas operações. Ele vale por operação, e não por conexão. Uma consulta com três ordenações pode usar o limite três vezes.
+
+## Os processos auxiliares
+
+A lista de processos de um servidor sem nenhum cliente conectado fica assim:
+
+```text
+PID  PPID  COMMAND
+  1     0  postgres
+116     1  postgres: io worker 0
+117     1  postgres: io worker 1
+118     1  postgres: io worker 2
+119     1  postgres: checkpointer
+120     1  postgres: background writer
+122     1  postgres: walwriter
+123     1  postgres: autovacuum launcher
+124     1  postgres: logical replication launcher
+```
+
+Todos têm o mesmo pai, o postmaster. O `checkpointer` e o `background writer` gravam no disco as páginas alteradas, e o `walwriter` grava o WAL de tempos em tempos. O `autovacuum launcher` procura tabelas que precisam de limpeza. Os `io worker` chegaram na versão 18. Eles leem páginas do disco a pedido dos backends, que podem adiantar outro trabalho enquanto a leitura não termina.
+
+## O limite de conexões
+
+O parâmetro `max_connections` vale 100 por padrão. Ele existe porque parte da memória compartilhada é reservada na inicialização, de acordo com o número de conexões possíveis. Aumentá-lo muito tem outro efeito: cada consulta precisa verificar quais transações estão em andamento, e essa lista cresce com o número de backends.
+
+Por isso, aplicações com muitos clientes costumam usar um pool, um programa como o PgBouncer, que mantém poucas conexões abertas com o banco e as empresta a quem precisa.
+
+<Sources>
+<Src p="backend/postmaster/postmaster.c#L1652-L1802">O laço do postmaster</Src>
+<Src p="backend/postmaster/postmaster.c#L3531-L3610">A criação de um backend</Src>
+<Src p="backend/tcop/postgres.c#L4192-L5030">O laço de um backend</Src>
+</Sources>

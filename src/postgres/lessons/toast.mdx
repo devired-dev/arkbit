@@ -1,0 +1,112 @@
+---
+title: "Valores que não cabem"
+part: 2
+order: 6
+description: "Uma linha não pode ocupar mais de uma página, mas um texto pode ter centenas de megabytes. O PostgreSQL resolve isso comprimindo o valor ou guardando-o em outra tabela, um mecanismo chamado TOAST."
+quiz:
+  question: "Uma tabela tem uma coluna `corpo` com textos enormes. Por que `SELECT id FROM nota` continua rápido?"
+  options:
+    - text: "Porque a linha guarda só um ponteiro para o texto, que não é seguido."
+      correct: true
+      why: "O texto está em outra tabela. Como a consulta não pede `corpo`, os pedaços dele nunca são lidos."
+    - text: "Porque textos grandes ficam sempre na memória."
+      correct: false
+      why: "Eles ocupam páginas comuns, que precisam ser lidas do disco como as outras."
+    - text: "Porque o PostgreSQL cria um índice para a coluna `corpo`."
+      correct: false
+      why: "Existe um índice na tabela auxiliar, mas ele serve para achar os pedaços de um texto, e nem é usado nesta consulta."
+---
+
+## O limite
+
+Uma linha precisa caber inteira em uma página de 8 kB. Ao mesmo tempo, uma coluna `text` aceita até 1 GB. O mecanismo que concilia as duas coisas se chama TOAST, sigla em inglês para "técnica de armazenamento de atributos grandes demais".
+
+Ele entra em ação quando a linha passa de cerca de 2 kB, um quarto de página. A meta é fazer com que pelo menos quatro linhas caibam em cada página, para que ler a tabela não exija uma página por linha.
+
+## Comprimir, depois mover
+
+O PostgreSQL age sobre uma coluna por vez, começando pela maior, até a linha caber no limite:
+
+```c pg="backend/access/heap/heaptoast.c:184,185,186,187,0,190,0,197,198,0,216,217,218" {5,8,12}
+while (heap_compute_data_size_ext(tupleDesc,
+                                  toast_values, toast_isnull,
+                                  true) > maxDataLen)
+{
+    // ...
+    biggest_attno = toast_tuple_find_biggest_attribute(&ttc, true, false);
+    // ...
+    if (TupleDescAttr(tupleDesc, biggest_attno)->attstorage == TYPSTORAGE_EXTENDED)
+        toast_tuple_try_compression(&ttc, biggest_attno);
+        // ...
+    if (toast_attr[biggest_attno].tai_size > maxDataLen &&
+        rel->rd_rel->reltoastrelid != InvalidOid)
+        toast_tuple_externalize(&ttc, biggest_attno, options);
+```
+
+Primeiro, ele tenta comprimir o valor. Se o resultado ainda for maior que o limite, o valor vai para uma tabela auxiliar, criada automaticamente junto com a principal. Na linha fica só um ponteiro de 18 bytes.
+
+Três textos mostram os três resultados possíveis:
+
+```sql
+CREATE TABLE nota (id int, corpo text);
+-- 1: mil letras 'a'
+-- 2: cem mil letras 'a'
+-- 3: cem mil letras variadas, difíceis de comprimir
+```
+
+```text
+SELECT id, length(corpo), pg_column_size(corpo), pg_column_compression(corpo) FROM nota;
+ id | length | pg_column_size | pg_column_compression
+----+--------+----------------+-----------------------
+  1 |   1000 |           1004 |
+  2 | 100000 |           1156 | pglz
+  3 | 100000 |         100000 |
+```
+
+O primeiro texto cabe na linha e fica como está. O segundo, muito repetitivo, encolhe para 1.156 bytes e também fica na linha. O terceiro não pode ser comprimido a ponto de caber, e vai para a tabela auxiliar.
+
+## A tabela auxiliar
+
+A tabela auxiliar é uma tabela comum, com três colunas: o número do valor, a ordem do pedaço e os bytes. O valor é cortado em pedaços de até 1.996 bytes:
+
+```c pg="backend/access/common/toast_internals.c:307,308,0,316,0,321,322,323,324,0,326" {4,6,11}
+while (data_todo > 0)
+{
+    // ...
+    chunk_size = Min(TOAST_MAX_CHUNK_SIZE, data_todo);
+    // ...
+    t_values[1] = Int32GetDatum(chunk_seq++);
+    SET_VARSIZE(&chunk_data, chunk_size + VARHDRSZ);
+    memcpy(VARDATA(&chunk_data), data_p, chunk_size);
+    toasttup = heap_form_tuple(toasttupDesc, t_values, t_isnull);
+    // ...
+    heap_insert(toastrel, toasttup, mycid, options, NULL);
+```
+
+<Diagram id="pg-toast">
+O terceiro texto, dividido em 51 pedaços. Para lê-lo, o PostgreSQL usa o número guardado na linha e o índice da tabela auxiliar.
+</Diagram>
+
+A linha principal dessa nota tem 46 bytes: 24 do cabeçalho, 4 do `id` e 18 do ponteiro. Quem lê a tabela sem pedir a coluna `corpo` nunca toca nos pedaços. Essa é uma das razões para evitar `SELECT *` em tabelas com colunas grandes, já que cada texto pedido exige uma busca no índice e a leitura de várias páginas.
+
+## Atualizações
+
+Quando um `UPDATE` altera outra coluna, a nova versão da linha aproveita o mesmo ponteiro, e o texto grande não é copiado. Se a própria coluna grande mudar, mesmo que em uma letra, todos os pedaços são gravados de novo. Isso vale também para `jsonb`: alterar um campo de um documento de 100 kB grava outro documento inteiro.
+
+## Opções por coluna
+
+O comportamento pode ser ajustado com `ALTER TABLE ... SET STORAGE`:
+
+<Terms>
+<Term name="EXTENDED">O padrão para textos: comprime e, se necessário, move.</Term>
+<Term name="EXTERNAL">Move sem comprimir. Acelera a leitura de um trecho do valor com `substr`, porque só os pedaços necessários são lidos.</Term>
+<Term name="MAIN">Comprime e só move em último caso.</Term>
+<Term name="PLAIN">Nunca comprime nem move. É o único modo para tipos de tamanho fixo, como `integer`.</Term>
+</Terms>
+
+O algoritmo padrão de compressão é o `pglz`, do próprio PostgreSQL. O `lz4` costuma ser mais rápido e pode ser escolhido com o parâmetro `default_toast_compression`.
+
+<Sources>
+<Src p="backend/access/heap/heaptoast.c#L96-L340">As quatro passadas sobre as colunas</Src>
+<Src p="backend/access/common/toast_internals.c#L120-L379">O corte em pedaços</Src>
+</Sources>

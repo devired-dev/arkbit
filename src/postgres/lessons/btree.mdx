@@ -1,0 +1,112 @@
+---
+title: "B-tree"
+part: 6
+order: 18
+description: "O índice padrão do PostgreSQL é uma árvore com poucas camadas, em que cada página tem centenas de chaves. Esta lição acompanha uma busca pelas páginas reais de um índice com um milhão de entradas."
+quiz:
+  question: "Existe um índice em `(cidade, nome)`. Qual consulta pode ir direto ao trecho certo dele?"
+  options:
+    - text: "`WHERE nome = 'Ana'`"
+      correct: false
+      why: "As entradas estão ordenadas primeiro pela cidade. As pessoas chamadas Ana estão espalhadas por todo o índice."
+    - text: "`WHERE cidade = 'Recife'`"
+      correct: true
+      why: "Todas as entradas de Recife são vizinhas, porque a cidade é a primeira coluna da ordenação."
+    - text: "`WHERE lower(cidade) = 'recife'`"
+      correct: false
+      why: "O índice guarda os valores originais, e não o resultado da função. Para esta consulta seria preciso um índice em `lower(cidade)`."
+---
+
+## Três páginas em vez de 7 mil
+
+Um índice é uma estrutura separada, com uma cópia das colunas escolhidas e a posição de cada linha na tabela. A do tipo B-tree mantém as chaves em ordem. Ela é usada pelo `CREATE INDEX` quando nenhum outro tipo é pedido, e também por toda `PRIMARY KEY` e `UNIQUE`.
+
+O índice da chave primária de `pedido` tem um milhão de entradas em 2.745 páginas, organizadas em três níveis. Para achar o pedido 424.242, o PostgreSQL lê uma página de cada nível:
+
+<Diagram id="pg-btree">
+O caminho até o pedido 424.242. As páginas do nível de baixo, chamadas de folhas, também estão ligadas umas às outras.
+</Diagram>
+
+A página de cima se chama raiz e tem só 10 entradas. Cada entrada traz a menor chave de uma página do nível seguinte:
+
+```text
+SELECT itemoffset, ctid, data FROM bt_page_items('pedido_pkey', 412);
+ itemoffset |   ctid   | data (convertido)
+------------+----------+-------------------
+          1 | (3,0)    | menos que todas
+          2 | (411,1)  | 104311
+          3 | (698,1)  | 208621
+          4 | (984,1)  | 312931
+          5 | (1270,1) | 417241
+          6 | (1556,1) | 521551
+```
+
+Como 424.242 está entre 417.241 e 521.551, a busca segue para a página 1.270. Nela, o mesmo procedimento leva à folha, onde está a chave com o `ctid` da linha. A descida é um laço curto:
+
+```c pg="backend/access/nbtree/nbtsearch.c:151,152,153,154,0,160,161,162,0,164" {3,6,10}
+page = BufferGetPage(*bufP);
+opaque = BTPageGetOpaque(page);
+if (P_ISLEAF(opaque))
+    break;
+    // ...
+offnum = _bt_binsrch(rel, key, *bufP);
+itemid = PageGetItemId(page, offnum);
+itup = (IndexTuple) PageGetItem(page, itemid);
+// ...
+child = BTreeTupleGetDownLink(itup);
+```
+
+`_bt_binsrch` faz uma busca binária dentro da página. Como cada página aponta para centenas de outras, a altura cresce devagar. Com um nível a mais, caberiam centenas de milhões de entradas.
+
+## Ordem e intervalos
+
+As folhas guardam as chaves em ordem, e cada uma sabe qual é a próxima. Uma condição como `id BETWEEN 100 AND 200` desce a árvore uma vez só, até a chave 100, e depois segue pelas folhas. O mesmo índice atende a `ORDER BY id`, nos dois sentidos, sem ordenar nada.
+
+Em um índice com várias colunas, a ordem é a da lista telefônica: primeiro a coluna da esquerda, e as seguintes só desempatam. Um índice em `(cidade, nome)` serve bem a consultas por cidade ou por cidade e nome. Para consultas só por nome, a versão 18 passou a conseguir usá-lo em alguns casos, saltando de uma cidade para outra, mas isso só compensa quando a primeira coluna tem poucos valores diferentes.
+
+## Quando uma página enche
+
+Se a folha certa está cheia, ela é dividida em duas, e a página de cima recebe uma entrada para a nova. Em geral, cada uma fica com metade das chaves. Quando a divisão é na última folha, o que ocorre com números crescentes, a da esquerda fica 90% cheia, porque nada mais será inserido nela.
+
+Chaves aleatórias, como UUIDs da versão 4, caem em qualquer folha. O índice acaba com páginas menos cheias, e quase toda inserção altera uma página diferente. A versão 18 tem a função `uuidv7()`, que gera valores crescentes no tempo e evita o problema.
+
+Um processo pode estar descendo a árvore enquanto outro divide uma página. Em vez de bloquear o caminho todo, o PostgreSQL guarda em cada página a maior chave que ela aceita. Quem chega e percebe que procura uma chave maior segue para a vizinha da direita:
+
+```c pg="backend/access/nbtree/nbtsearch.c:311,312,0,314,315,316" {1,5}
+if (P_IGNORE(opaque) || _bt_compare(rel, key, page, P_HIKEY) >= cmpval)
+{
+    // ...
+    buf = _bt_relandgetbuf(rel, buf, opaque->btpo_next, access);
+    continue;
+}
+```
+
+## Responder sem abrir a tabela
+
+Se o índice contém todas as colunas pedidas, talvez não seja preciso ler a tabela. O problema é que o índice não guarda o `xmin` e o `xmax`, e por isso não sabe se a linha é visível. A solução é o mapa de visibilidade, que diz em quais páginas tudo é visível para todos. Esse plano se chama `Index Only Scan`:
+
+```text
+EXPLAIN (ANALYZE, BUFFERS) SELECT id FROM pedido WHERE id BETWEEN 100 AND 200;
+ Index Only Scan using pedido_pkey on pedido (actual rows=101.00)
+   Heap Fetches: 0
+   Buffers: shared hit=4
+
+-- depois de um UPDATE nessas mesmas linhas
+   Heap Fetches: 202
+   Buffers: shared hit=207
+```
+
+`Heap Fetches` conta as vezes em que foi preciso abrir a tabela. Depois da atualização, as páginas saíram do mapa, e a mesma consulta passou de 4 páginas para 207. Um `VACUUM` resolve.
+
+Com a cláusula `INCLUDE`, é possível acrescentar ao índice colunas que não fazem parte da ordenação e só servem para esse tipo de leitura.
+
+## Valores repetidos
+
+Em um índice sobre `cliente_id`, o mesmo valor aparece muitas vezes. O PostgreSQL junta as repetições em uma entrada só, com a chave e uma lista de posições. O índice de `cliente_id` ocupa 975 páginas, contra 2.745 do índice de `id`, com o mesmo milhão de linhas.
+
+<Sources>
+<Src p="backend/access/nbtree/nbtsearch.c#L107-L212">A descida pela árvore</Src>
+<Src p="backend/access/nbtree/nbtsearch.c#L246-L326">O passo para a vizinha</Src>
+<Src p="backend/access/nbtree/nbtinsert.c#L1467-L2080">A divisão de uma página</Src>
+<Src p="backend/access/nbtree/README">A descrição do algoritmo e das suas origens</Src>
+</Sources>

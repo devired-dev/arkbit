@@ -1,0 +1,123 @@
+---
+title: "O executor"
+part: 8
+order: 22
+description: "Um plano é uma árvore de operações, e cada uma pede linhas à de baixo, uma de cada vez. Esta lição mostra esse mecanismo e ensina a ler a saída do EXPLAIN ANALYZE."
+quiz:
+  question: "No `EXPLAIN ANALYZE`, um nó mostra `actual time=0.003..0.003 rows=1.00 loops=10000`. Quanto tempo ele consumiu ao todo?"
+  options:
+    - text: "0,003 ms."
+      correct: false
+      why: "Esse é o tempo médio de cada repetição. O nó foi executado 10 mil vezes."
+    - text: "Cerca de 30 ms."
+      correct: true
+      why: "O tempo mostrado é por repetição, e precisa ser multiplicado por `loops`. São 10.000 vezes 0,003 ms."
+    - text: "10 segundos."
+      correct: false
+      why: "O valor está em milissegundos. 10.000 vezes 0,003 ms são 30 ms."
+---
+
+## Uma linha de cada vez
+
+O plano escolhido é uma árvore. As folhas leem tabelas e índices, e cada nó acima delas faz uma operação sobre as linhas que recebe, como filtrar, combinar ou ordenar.
+
+<Diagram id="pg-executor">
+A árvore de um plano que combina pedidos e clientes. Os pedidos descem pela árvore, e as linhas sobem.
+</Diagram>
+
+Todos os nós obedecem ao mesmo contrato: quando alguém pede, devolvem a próxima linha, ou avisam que acabou. O laço que executa a consulta só conversa com o nó do topo:
+
+```c pg="backend/executor/execMain.c:1719,1720,0,1727,0,1733,1734,0,1751,1752,0,1758,0,1775,1776,1777,1778" {4,6,12,15}
+for (;;)
+{
+    // ...
+    slot = ExecProcNode(planstate);
+    // ...
+    if (TupIsNull(slot))
+        break;
+        // ...
+    if (sendTuples)
+    {
+        // ...
+        if (!dest->receiveSlot(slot, dest))
+        // ...
+    current_tuple_count++;
+    if (numberTuples && numberTuples == current_tuple_count)
+        break;
+}
+```
+
+`ExecProcNode` pede uma linha ao topo, que pede uma ao nó de baixo, e assim por diante até a folha. A linha sobe, é enviada ao cliente, e o laço recomeça.
+
+Esse modelo tem duas vantagens. O resultado não precisa caber na memória, já que as linhas passam uma a uma. E a execução pode parar a qualquer momento: com `LIMIT 5`, o nó `Limit` pede cinco linhas e encerra.
+
+## Ler e filtrar
+
+A leitura de uma tabela mostra o contrato em ação. O nó busca linhas até achar uma que satisfaça a condição:
+
+```c pg="include/executor/execScan.h:191,192,0,195,0,203,204,0,223,224,0,234,0,244,245" {4,9,12,15}
+for (;;)
+{
+    // ...
+    slot = ExecScanFetch(node, epqstate, accessMtd, recheckMtd);
+    // ...
+    if (TupIsNull(slot))
+    {
+    // ...
+    if (qual == NULL || ExecQual(qual, econtext))
+    {
+            // ...
+            return ExecProject(projInfo);
+            // ...
+    else
+        InstrCountFiltered1(node, 1);
+```
+
+`ExecQual` avalia o `WHERE`. Se a linha passa, `ExecProject` monta o resultado com as colunas pedidas. Se não passa, ela é contada como descartada e o laço continua. Essa contagem aparece no `EXPLAIN ANALYZE` como `Rows Removed by Filter`.
+
+## Nós que esperam tudo
+
+Alguns nós não conseguem devolver nada antes de ler toda a entrada. Para ordenar, é preciso conhecer todas as linhas. O `Sort` pede linhas até o fim, guarda todas, ordena e só então devolve a primeira:
+
+```text
+EXPLAIN ANALYZE SELECT * FROM pedido ORDER BY criado_em DESC;
+ Sort (actual time=239.826..305.231 rows=1000000.00 loops=1)
+   Sort Method: external merge  Disk: 41200kB
+   ->  Seq Scan on pedido (actual time=0.004..35.736 rows=1000000.00 loops=1)
+```
+
+O primeiro número do `actual time` é o momento em que a primeira linha ficou pronta, 239 ms depois do início. Como o milhão de linhas não cabe nos 4 MB de `work_mem`, a ordenação usou arquivos temporários, e daí vem o `Disk`.
+
+Com um `LIMIT 5`, a mesma ordenação muda de método:
+
+```text
+ Limit (actual time=121.586..121.588 rows=5.00 loops=1)
+   ->  Sort
+         Sort Method: top-N heapsort  Memory: 25kB
+         ->  Seq Scan on pedido (rows=1000000.00)
+```
+
+Basta manter na memória as cinco melhores linhas vistas até o momento. A tabela ainda é lida por inteiro, mas o disco não é usado. Com um índice em `criado_em`, nem isso seria necessário.
+
+## Ler um EXPLAIN ANALYZE
+
+A saída mostra a árvore com o topo na primeira linha, e cada seta marca um nó que alimenta o de cima. Alguns cuidados evitam os erros mais comuns:
+
+<Terms>
+<Term name="tempo">O tempo de um nó inclui o de todos os que estão abaixo. Para saber o que ele gastou sozinho, é preciso subtrair o dos filhos.</Term>
+<Term name="loops">Quantas vezes o nó foi executado do começo. O tempo e as linhas mostrados são a média de cada vez.</Term>
+<Term name="Buffers">As páginas usadas, com as dos filhos incluídas. É uma medida mais estável do que o tempo, que varia com a carga da máquina.</Term>
+<Term name="rows">A estimativa no primeiro parêntese e o valor real no segundo. Uma diferença grande merece investigação.</Term>
+</Terms>
+
+O comando executa a consulta de verdade. Para examinar um `UPDATE` ou `DELETE` sem guardar o efeito, use-o dentro de uma transação e termine com `ROLLBACK`.
+
+## Compilação
+
+Em consultas muito pesadas, com custo estimado acima de 100 mil, o PostgreSQL pode gerar código de máquina para avaliar as condições e montar as linhas. Essa técnica se chama JIT e usa o LLVM. Ela compensa em relatórios que processam muitos milhões de linhas. Em consultas médias com custo superestimado, o tempo de compilar pode ser maior que o ganho. Quando o JIT é usado, o `EXPLAIN ANALYZE` mostra uma seção com o tempo gasto nele.
+
+<Sources>
+<Src p="backend/executor/execMain.c#L1676-L1789">O laço principal</Src>
+<Src p="include/executor/execScan.h#L159-L252">A leitura com filtro</Src>
+<Src p="backend/executor/nodeSeqscan.c#L51-L84">A próxima linha de uma tabela</Src>
+</Sources>

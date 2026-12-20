@@ -1,0 +1,115 @@
+---
+title: "Shared buffers"
+part: 2
+order: 7
+description: "O PostgreSQL mantém na memória uma cópia das páginas usadas com mais frequência. Esta lição explica como ele acha uma página nessa área e como decide qual sai quando não há mais lugar."
+quiz:
+  question: "Uma página alterada precisa sair da memória para dar lugar a outra. O que acontece com ela?"
+  options:
+    - text: "Ela é gravada no arquivo da tabela antes de o buffer ser reaproveitado."
+      correct: true
+      why: "A página está marcada como suja, ou seja, diferente da que está no disco. Descartá-la perderia a alteração."
+    - text: "Ela é descartada, porque a alteração está no WAL."
+      correct: false
+      why: "O WAL permitiria refazer a alteração depois de uma queda, mas em operação normal a próxima leitura traria do disco a versão antiga."
+    - text: "Ela nunca sai enquanto a transação não terminar."
+      correct: false
+      why: "Ela pode sair até antes do `COMMIT`. A página carrega o número da transação, e quem a ler saberá que a mudança não foi confirmada."
+---
+
+## Uma cópia para todos
+
+Ler uma página do disco é muito mais lento do que lê-la da memória. O PostgreSQL reserva uma área da memória compartilhada, chamada **shared buffers**, dividida em espaços de 8 kB. Cada espaço é um buffer e guarda uma página. Com a configuração padrão, de 128 MB, são 16.384 buffers.
+
+Todo acesso passa por ali. Um backend não lê o arquivo de uma tabela diretamente: ele pede a página, recebe o número do buffer onde ela está e trabalha nessa cópia. O mesmo vale para escritas. Assim, dois processos que usam a mesma página enxergam sempre o mesmo conteúdo.
+
+## Encontrar uma página
+
+Para saber se uma página já está na memória, existe uma tabela hash, cuja chave é formada pela tabela e pelo número da página. A busca acontece em `BufferAlloc`:
+
+```c pg="backend/storage/buffer/bufmgr.c:2034,2035,2036,2037,0,2046,2047,2048" {2,3,8}
+LWLockAcquire(newPartitionLock, LW_SHARED);
+existing_buf_id = BufTableLookup(&newTag, newHash);
+if (existing_buf_id >= 0)
+{
+    // ...
+    buf = GetBufferDescriptor(existing_buf_id);
+
+    valid = PinBuffer(buf, strategy);
+```
+
+<Diagram id="pg-busca">
+O caminho de um pedido. Se a página não está na memória, é preciso escolher um buffer para recebê-la.
+</Diagram>
+
+`PinBuffer` marca o buffer como em uso. Enquanto essa marca existir, a página não pode ser retirada. A mesma função aumenta o contador de uso daquele buffer, que vai até 5:
+
+```c pg="backend/storage/buffer/bufmgr.c:3116,3117,3118,3119,3120,3121,3122,3123,3124" {2,7,8}
+/* increase refcount */
+buf_state += BUF_REFCOUNT_ONE;
+
+if (strategy == NULL)
+{
+    /* Default case: increase usagecount unless already max. */
+    if (BUF_STATE_GET_USAGECOUNT(buf_state) < BM_MAX_USAGE_COUNT)
+        buf_state += BUF_USAGECOUNT_ONE;
+}
+```
+
+## Escolher quem sai
+
+Quando a área está cheia, uma página precisa sair para outra entrar. A escolha ideal seria a que vai demorar mais para ser usada de novo, o que não há como saber. O PostgreSQL usa uma aproximação barata, conhecida como *clock sweep*, o ponteiro de relógio.
+
+Um ponteiro percorre os buffers em círculo. Se o contador de uso de um buffer é maior que zero, o ponteiro o diminui em 1 e segue adiante. O primeiro buffer encontrado com contador zero é o escolhido:
+
+```c pg="backend/storage/buffer/freelist.c:326,327,328,329,330,0,333,334,335,0,340,341" {3,5,11}
+if (BUF_STATE_GET_REFCOUNT(local_buf_state) == 0)
+{
+    if (BUF_STATE_GET_USAGECOUNT(local_buf_state) != 0)
+    {
+        local_buf_state -= BUF_USAGECOUNT_ONE;
+        // ...
+    }
+    else
+    {
+        // ...
+        return buf;
+    }
+```
+
+Páginas usadas com frequência recuperam o contador antes de o ponteiro voltar, e por isso permanecem. O laboratório tem apenas seis buffers. O marcador sobre cada coluna mostra onde o ponteiro está:
+
+<BufferLab />
+
+Uma página alterada fica marcada como **suja**, o que quer dizer que a versão da memória é diferente da que está no disco. Se ela for a escolhida para sair, precisa ser gravada antes. Os processos `checkpointer` e `background writer` adiantam esse trabalho, para que um backend raramente precise parar no meio de uma consulta para gravar a página de outro.
+
+## Tabelas grandes
+
+Uma leitura completa de uma tabela enorme poderia expulsar da memória tudo o que é útil. Para evitar isso, quando a tabela é maior que um quarto dos shared buffers, a leitura usa um conjunto pequeno de buffers, que são reaproveitados em rodízio.
+
+Um experimento com uma tabela de 26.667 páginas mostra o efeito. Depois de ler a tabela inteira, quase nada dela está na memória:
+
+```text
+EXPLAIN (ANALYZE, BUFFERS) SELECT count(*) FROM gr;
+  Buffers: shared read=26667
+
+SELECT count(*) FROM pg_buffercache WHERE relfilenode = pg_relation_filenode('gr');
+ count
+-------
+    94
+```
+
+Uma segunda leitura acha só essas 94 páginas em shared buffers. Mesmo assim ela não precisa ir ao disco, porque o sistema operacional também guarda em memória os arquivos lidos há pouco. Para o PostgreSQL, uma página que veio desse segundo cache aparece como `read`, e não como `hit`.
+
+## Quanto reservar
+
+O padrão de 128 MB foi escolhido para funcionar em qualquer máquina. A documentação sugere começar com um quarto da memória em servidores dedicados ao banco. O restante não é desperdiçado, pois o sistema operacional o usa para o seu próprio cache e os backends, para ordenações e tabelas hash.
+
+O parâmetro `effective_cache_size` costuma causar confusão. Ele não reserva memória nenhuma. É só uma informação para o planejador sobre o tamanho total dos caches, e influencia a decisão de usar ou não um índice.
+
+<Sources>
+<Src p="backend/storage/buffer/bufmgr.c#L2009-L2167">A busca por uma página</Src>
+<Src p="backend/storage/buffer/bufmgr.c#L3090-L3176">A marca de uso</Src>
+<Src p="backend/storage/buffer/freelist.c#L196-L357">O ponteiro de relógio</Src>
+<Src p="backend/storage/buffer/freelist.c#L541-L616">O rodízio das leituras grandes</Src>
+</Sources>

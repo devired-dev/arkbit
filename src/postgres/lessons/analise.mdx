@@ -1,0 +1,103 @@
+---
+title: "Do texto à árvore"
+part: 1
+order: 3
+description: "Antes de executar uma consulta, o PostgreSQL precisa entender o que ela diz. Esta lição mostra como o texto vira uma árvore, como os nomes são conferidos no catálogo e o que acontece com as views."
+quiz:
+  question: "`SELECT nada FROM conta` falha porque a coluna não existe. Em que etapa o erro aparece?"
+  options:
+    - text: "No parser, que conhece as colunas de cada tabela."
+      correct: false
+      why: "O parser só conhece a gramática do SQL. Para ele, `nada` é um nome válido como qualquer outro."
+    - text: "Na análise, que procura os nomes no catálogo."
+      correct: true
+      why: "A análise busca a tabela e depois a coluna. Como não encontra `nada`, interrompe a consulta antes de existir um plano."
+    - text: "No executor, ao ler a primeira linha."
+      correct: false
+      why: "A consulta falharia mesmo com a tabela vazia. O erro acontece antes de qualquer leitura da tabela."
+---
+
+## O parser
+
+O texto de uma consulta é, no começo, uma sequência de letras. O parser a separa em palavras, números e símbolos e verifica se eles seguem a gramática do SQL. O resultado é uma árvore, em que cada nó representa uma parte do comando. Um `SELECT` vira um nó chamado `SelectStmt`.
+
+Essa etapa não consulta nenhuma tabela. Por isso, os erros que ela encontra são só de forma:
+
+```text
+postgres=# selec 1;
+ERROR:  syntax error at or near "selec"
+LINE 1: selec 1;
+        ^
+```
+
+A separação tem um motivo prático. O parser precisa funcionar até quando a transação atual já falhou, porque é preciso reconhecer o comando `ROLLBACK` para sair dela. Nessa situação, consultar o catálogo não seria permitido.
+
+## A análise
+
+A segunda etapa dá significado aos nomes. Ela percorre a árvore e transforma cada parte:
+
+```c pg="backend/parser/analyze.c:1426,0,1429,1430,0,1436,1437" {1,3,6}
+transformFromClause(pstate, stmt->fromClause);
+// ...
+qry->targetList = transformTargetList(pstate, stmt->targetList,
+                                      EXPR_KIND_SELECT_TARGET);
+                                      // ...
+qual = transformWhereClause(pstate, stmt->whereClause,
+                            EXPR_KIND_WHERE, "WHERE");
+```
+
+A ordem segue a dependência entre as partes. O `FROM` vem primeiro, porque só depois de saber quais são as tabelas é possível descobrir a que coluna um nome se refere. Em seguida vêm a lista de colunas e o `WHERE`.
+
+<Diagram id="pg-arvore">
+A consulta <code>SELECT dono FROM conta WHERE saldo &gt; 60</code> depois da análise. Na linha de baixo está o que cada nome passou a significar.
+</Diagram>
+
+Os operadores também são resolvidos. O sinal `>` existe para números, textos, datas e muitos outros tipos, e cada combinação usa uma função diferente. Como `saldo` e 60 são inteiros, a análise escolhe o operador de número 521, executado pela função `int4gt`.
+
+## O catálogo
+
+A informação sobre tabelas, colunas e tipos fica no catálogo, que é formado por tabelas comuns. É possível consultá-las com SQL:
+
+```text
+SELECT oid, relname, relkind FROM pg_class WHERE relname = 'conta';
+  oid  | relname | relkind
+-------+---------+---------
+ 16464 | conta   | r
+
+SELECT attnum, attname, atttypid::regtype FROM pg_attribute
+WHERE attrelid = 'conta'::regclass AND attnum > 0;
+ attnum | attname | atttypid
+--------+---------+----------
+      1 | id      | integer
+      2 | dono    | text
+      3 | saldo   | integer
+```
+
+A tabela `pg_class` tem uma linha para cada tabela, índice ou view, e `pg_attribute`, uma para cada coluna. O `oid` é o número que identifica cada objeto. Um `CREATE TABLE` é, em boa parte, uma série de inserções nessas tabelas. Como elas seguem as mesmas regras das outras, criar uma tabela dentro de uma transação e depois usar `ROLLBACK` faz a tabela deixar de existir.
+
+Toda consulta precisa dessas informações, e lê-las do disco a cada vez seria lento. Cada backend guarda uma cópia do que já consultou. Quando alguém altera uma tabela, os outros processos recebem um aviso e descartam a cópia antiga.
+
+## A reescrita
+
+Uma view é uma consulta com nome. O catálogo guarda a definição dela, e nenhum dado. Na reescrita, a view é trocada por essa definição:
+
+```text
+CREATE VIEW ricos AS SELECT * FROM conta WHERE saldo > 60;
+
+EXPLAIN (COSTS OFF) SELECT dono FROM ricos WHERE id = 1;
+              QUERY PLAN
+---------------------------------------
+ Seq Scan on conta
+   Filter: ((saldo > 60) AND (id = 1))
+```
+
+O plano não menciona `ricos`. As duas condições foram reunidas, como se a consulta tivesse sido escrita direto sobre a tabela. Usar uma view como essa, portanto, não deixa a consulta mais lenta.
+
+A exceção são as *materialized views*, que guardam o resultado em disco e são lidas como uma tabela. Elas só mudam quando alguém executa `REFRESH MATERIALIZED VIEW`.
+
+<Sources>
+<Src p="backend/parser/parser.c#L42-L86">A entrada do parser</Src>
+<Src p="backend/parser/analyze.c#L1395-L1528">A análise de um SELECT</Src>
+<Src p="backend/parser/parse_relation.c#L1467-L1506">A procura por uma tabela, com o erro de tabela inexistente</Src>
+<Src p="backend/rewrite/rewriteHandler.c#L4667-L4756">A reescrita</Src>
+</Sources>

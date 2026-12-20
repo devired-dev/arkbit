@@ -1,0 +1,104 @@
+---
+title: "O fim dos números de transação"
+part: 4
+order: 14
+description: "O número de uma transação tem 32 bits e, depois de 4 bilhões, volta ao começo. Esta lição explica como o PostgreSQL compara números que dão a volta e por que linhas antigas precisam ser congeladas."
+quiz:
+  question: "O que significa congelar uma linha?"
+  options:
+    - text: "Impedir que ela seja alterada."
+      correct: false
+      why: "Uma linha congelada pode ser alterada e apagada como qualquer outra."
+    - text: "Marcá-la como criada em um passado que vale para todas as transações."
+      correct: true
+      why: "Depois disso, o número em `xmin` deixa de ser comparado, e a linha continua visível mesmo quando a contagem der a volta."
+    - text: "Movê-la para uma área comprimida do arquivo."
+      correct: false
+      why: "A linha fica no mesmo lugar e com o mesmo tamanho. Só algumas marcas do cabeçalho mudam."
+---
+
+## Um contador que dá a volta
+
+Cada transação que altera dados recebe um número de 32 bits, o que permite cerca de 4,29 bilhões de valores. Um sistema com mil escritas por segundo usa todos em menos de dois meses. Depois do último, a contagem recomeça. Os números 0, 1 e 2 são reservados, e o primeiro normal é o 3.
+
+Isso cria uma dificuldade, porque a visibilidade de uma linha depende de saber se uma transação veio antes de outra. Com uma contagem que recomeça, comparar com o sinal de menor não basta.
+
+## Passado e futuro
+
+A comparação usa uma subtração:
+
+```c pg="backend/access/transam/transam.c:286,0,288,289,0,291,292" {1,6,7}
+int32       diff;
+// ...
+if (!TransactionIdIsNormal(id1) || !TransactionIdIsNormal(id2))
+    return (id1 < id2);
+    // ...
+diff = (int32) (id1 - id2);
+return (diff < 0);
+```
+
+A diferença é guardada em um inteiro com sinal, de 32 bits. O efeito é dividir todos os números em duas metades, a partir do atual: 2,1 bilhões são o passado e 2,1 bilhões são o futuro.
+
+<Diagram id="pg-xid">
+A contagem vista pela transação de número 3 bilhões. As metades acompanham o número atual conforme ele avança.
+</Diagram>
+
+A regra funciona enquanto nenhuma linha tiver mais de 2,1 bilhões de transações de idade. Passado esse ponto, uma linha antiga cairia do lado do futuro. Ela continuaria no disco, mas nenhuma consulta a veria.
+
+## Congelar
+
+Para evitar isso, o VACUUM marca as linhas suficientemente antigas como congeladas. Uma linha congelada é considerada anterior a qualquer transação, e o número dela deixa de ser comparado. Na função de visibilidade, essa é a primeira condição testada quando o `xmin` já foi confirmado:
+
+```c pg="backend/access/heap/heapam_visibility.c:1079,1080,1081" {1}
+if (!HeapTupleHeaderXminFrozen(tuple) &&
+    XidInMVCCSnapshot(HeapTupleHeaderGetRawXmin(tuple), snapshot))
+    return false;       /* treat as still in progress */
+```
+
+Cada tabela registra no catálogo, em `relfrozenxid`, um limite: todas as linhas com números anteriores a ele já foram congeladas. O banco guarda o menor desses limites entre as suas tabelas. É possível ver quão antigo ele está:
+
+```text
+SELECT datname, age(datfrozenxid) FROM pg_database;
+  datname  | age
+-----------+-----
+ postgres  |  86
+ template1 |  86
+ template0 |  86
+```
+
+Nesse servidor recém-criado, a idade é de 86 transações. Em um sistema em uso, é comum ver valores de centenas de milhões, e isso não indica um problema.
+
+## Os limites
+
+À medida que a idade cresce, o PostgreSQL reage de formas cada vez mais enérgicas:
+
+<Terms>
+<Term name="200 milhões">O autovacuum é iniciado para congelar a tabela, mesmo que esteja desligado na configuração.</Term>
+<Term name="1,6 bilhão">O VACUUM entra em modo de emergência: deixa de fazer pausas e pula a limpeza dos índices.</Term>
+<Term name="40 milhões antes do fim">Cada transação nova que altera dados passa a emitir um aviso.</Term>
+<Term name="3 milhões antes do fim">O servidor recusa comandos que precisem de um número novo. Leituras continuam funcionando.</Term>
+</Terms>
+
+Os dois últimos são calculados a partir do ponto em que a contagem alcançaria a linha mais antiga:
+
+```c pg="backend/access/transam/varsup.c:389,0,405,0,419" {1,3,5}
+xidWrapLimit = oldest_datfrozenxid + (MaxTransactionId >> 1);
+// ...
+xidStopLimit = xidWrapLimit - 3000000;
+// ...
+xidWarnLimit = xidWrapLimit - 40000000;
+```
+
+## Como se chega a esse ponto
+
+Para alcançar o último limite, o autovacuum precisa falhar por muito tempo. As causas mais comuns são as mesmas que impedem a limpeza normal: uma transação aberta há semanas, uma réplica que deixou de se conectar e continua segurando o limite, ou uma transação preparada com `PREPARE TRANSACTION` que ninguém concluiu.
+
+O remédio também é o mesmo. Primeiro se encerra o que está segurando o limite, e depois se executa um `VACUUM` comum nas tabelas mais antigas. Não é preciso usar `VACUUM FULL`, que seria mais demorado.
+
+Um autovacuum com a indicação `to prevent wraparound` em uma tabela grande não é um sinal de emergência. É a manutenção de rotina, que ocorre a cada 200 milhões de transações.
+
+<Sources>
+<Src p="backend/access/transam/transam.c#L280-L293">A comparação entre dois números</Src>
+<Src p="backend/access/transam/varsup.c#L77-L282">A entrega de um número, com os avisos</Src>
+<Src p="backend/access/transam/varsup.c#L372-L503">O cálculo dos limites</Src>
+</Sources>

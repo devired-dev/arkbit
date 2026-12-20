@@ -1,0 +1,103 @@
+---
+title: "Consultas em paralelo"
+part: 8
+order: 24
+description: "Uma consulta pesada pode ser dividida entre vários processos, que leem partes diferentes da mesma tabela. Esta lição mostra como a divisão é feita e por que ela nem sempre é usada."
+quiz:
+  question: "Com dois processos auxiliares, uma contagem usou três processos. Quem é o terceiro?"
+  options:
+    - text: "O próprio backend, que também lê parte da tabela."
+      correct: true
+      why: "O líder não fica só esperando. Enquanto os auxiliares não enviam nada, ele executa uma cópia da mesma parte do plano."
+    - text: "O postmaster, que distribui as páginas."
+      correct: false
+      why: "O postmaster só cria os processos. As páginas são distribuídas por um contador na memória compartilhada."
+    - text: "Um io worker, que lê as páginas do disco."
+      correct: false
+      why: "Os io workers podem participar da leitura, mas não executam o plano nem aparecem nessa contagem."
+---
+
+## Dividir a tabela
+
+Contar e somar um milhão de pedidos exige ler a tabela inteira. Esse trabalho pode ser repartido, porque a soma de três partes é igual à soma do todo. O planejador percebe isso e cria um plano com uma parte paralela:
+
+```text
+EXPLAIN ANALYZE SELECT count(*), sum(valor) FROM pedido;
+
+ Finalize Aggregate (actual rows=1.00 loops=1)
+   ->  Gather (actual rows=3.00 loops=1)
+         Workers Planned: 2
+         Workers Launched: 2
+         ->  Partial Aggregate (actual rows=1.00 loops=3)
+               ->  Parallel Seq Scan on pedido (actual rows=333333.33 loops=3)
+ Execution Time: 56.197 ms
+```
+
+<Diagram id="pg-paralelo">
+O plano dividido entre três processos. Tudo o que está abaixo do Gather é executado por cada um deles.
+</Diagram>
+
+O nó `Gather` marca a fronteira. Cada processo executa uma cópia do que está abaixo dele e produz um resultado parcial. O líder, que é o backend da conexão, recebe os três e faz a soma final. O `loops=3` indica as três cópias, e as 333.333 linhas são a média de cada uma.
+
+## Quem lê o quê
+
+As páginas não são repartidas com antecedência. Se fossem, um processo mais lento atrasaria todos. Existe um contador na memória compartilhada com a próxima página a ser lida, e cada processo pega um bloco de páginas quando termina o anterior:
+
+```c pg="backend/access/table/tableam.c:564,565,566,567,0,569,570,571" {4,6}
+if (pbscanwork->phsw_chunk_size > 1 &&
+    pbscanwork->phsw_nallocated > pbscan->phs_nblocks -
+    (pbscanwork->phsw_chunk_size * PARALLEL_SEQSCAN_RAMPDOWN_CHUNKS))
+    pbscanwork->phsw_chunk_size >>= 1;
+    // ...
+nallocated = pbscanwork->phsw_nallocated =
+    pg_atomic_fetch_add_u64(&pbscan->phs_nallocated,
+                            pbscanwork->phsw_chunk_size);
+```
+
+`pg_atomic_fetch_add_u64` soma ao contador e devolve o valor antigo em uma operação só, de modo que dois processos nunca recebem o mesmo bloco. Os blocos grandes favorecem a leitura em sequência. Perto do fim da tabela, o tamanho cai pela metade várias vezes, para que os processos terminem quase juntos.
+
+## Quantos processos
+
+O planejador decide pelo tamanho da tabela. Abaixo de 8 MB, não usa paralelismo. A partir daí, cada vez que o tamanho triplica, acrescenta um processo:
+
+```c pg="backend/optimizer/path/allpaths.c:4506,4507,4508,4509,4510" {2,4}
+heap_parallel_threshold = Max(min_parallel_table_scan_size, 1);
+while (heap_pages >= (BlockNumber) (heap_parallel_threshold * 3))
+{
+    heap_parallel_workers++;
+    heap_parallel_threshold *= 3;
+```
+
+A tabela `pedido` tem 7.353 páginas. O primeiro limite é 1.024 páginas e o segundo, 3.072, o que resulta em dois auxiliares. O terceiro seria em 9.216. O resultado ainda é limitado por `max_parallel_workers_per_gather`, que vale 2 por padrão.
+
+Esses processos vêm de um conjunto com tamanho fixo, compartilhado pelo servidor todo. Se não houver nenhum livre, a consulta roda assim mesmo, com menos processos ou só com o líder. `Workers Launched` menor que `Workers Planned` indica que isso aconteceu.
+
+## O custo de dividir
+
+Criar processos e trocar linhas entre eles tem um preço. O planejador soma 1.000 ao custo pela preparação e 0,1 por linha enviada ao líder. A contagem envia só três linhas e compensa com folga. Já um `SELECT *` sem filtro teria de passar um milhão de linhas de um processo a outro, e o plano comum sai mais barato.
+
+Também é preciso considerar a memória. O limite de `work_mem` vale para cada processo. Uma ordenação com quatro auxiliares pode usar cinco vezes o valor configurado.
+
+## O que não pode ser paralelo
+
+Um comando que altera linhas de uma tabela existente, como `UPDATE` ou `DELETE`, não usa plano paralelo, nem na parte que só lê. `CREATE TABLE AS` e `CREATE INDEX` podem usar.
+
+Funções escritas pelo usuário também impedem o paralelismo, a não ser que sejam declaradas seguras. O padrão é conservador, porque o PostgreSQL não tem como saber se a função altera dados ou depende do estado da sessão:
+
+```sql
+CREATE FUNCTION imposto(v int) RETURNS int
+LANGUAGE sql IMMUTABLE PARALLEL SAFE
+AS 'SELECT v * 12 / 100';
+```
+
+## Fim do percurso
+
+Com isso, o caminho de uma consulta está completo. O texto chegou a um backend, virou uma árvore, foi comparado com o catálogo e com as estatísticas e se transformou em um plano. O executor leu páginas da memória compartilhada, conferiu a visibilidade de cada linha e devolveu o resultado. Nas escritas, o WAL garantiu que nada se perdesse, e o VACUUM recolheu o que ficou para trás.
+
+Um bom próximo passo é executar `EXPLAIN (ANALYZE, BUFFERS)` em uma consulta do seu próprio sistema e tentar explicar cada linha da saída.
+
+<Sources>
+<Src p="backend/executor/nodeGather.c#L137-L242">A junção dos resultados</Src>
+<Src p="backend/access/table/tableam.c#L492-L601">A distribuição das páginas</Src>
+<Src p="backend/optimizer/path/allpaths.c#L4468-L4544">A quantidade de processos</Src>
+</Sources>

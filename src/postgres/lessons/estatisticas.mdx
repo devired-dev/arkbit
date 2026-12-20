@@ -1,0 +1,120 @@
+---
+title: "Estatísticas"
+part: 7
+order: 21
+description: "O planejador precisa estimar quantas linhas cada condição aceita, sem ler a tabela. Ele usa um resumo dos dados, feito a partir de uma amostra. Quando esse resumo engana, o plano sai errado."
+quiz:
+  question: "O `EXPLAIN ANALYZE` mostra `rows=12` na estimativa e `rows=80000` na execução. O que investigar primeiro?"
+  options:
+    - text: "Se as estatísticas estão atualizadas e se as condições dependem uma da outra."
+      correct: true
+      why: "Uma diferença desse tamanho costuma vir de uma tabela que mudou desde o último `ANALYZE` ou de colunas relacionadas, que o planejador supõe independentes."
+    - text: "Se o servidor tem memória suficiente."
+      correct: false
+      why: "A memória afeta o tempo de execução, mas não a quantidade de linhas estimada."
+    - text: "Se falta um índice."
+      correct: false
+      why: "Um índice não corrige a estimativa. Com ela errada, o planejador pode até usar o índice quando não deveria."
+---
+
+## O ANALYZE
+
+As estimativas vêm do comando `ANALYZE`, que também é executado pelo autovacuum depois de muitas alterações. Ele não lê a tabela toda. Sorteia 30 mil linhas e resume cada coluna. Esse número não depende do tamanho da tabela, porque a precisão de uma amostra depende quase só da quantidade sorteada.
+
+O resumo pode ser consultado na visão `pg_stats`:
+
+```text
+  attname   | n_distinct |  correlation  |     most_common_vals      |     most_common_freqs
+------------+------------+---------------+---------------------------+----------------------------
+ id         |         -1 |             1 |                           |
+ cliente_id |      47618 |  -0.007978028 |                           |
+ valor      |      91252 | 1.2987419e-05 |                           |
+ situacao   |          3 |    0.94753325 | {entregue,enviado,aberto} | {0.97276664,0.0214,0.0058}
+```
+
+<Terms>
+<Term name="n_distinct">Quantos valores diferentes existem. Um número negativo é uma proporção: -1 quer dizer que todos são diferentes.</Term>
+<Term name="correlation">Quanto a ordem da coluna acompanha a ordem do arquivo. Perto de 1, valores próximos estão em páginas próximas.</Term>
+<Term name="most_common_vals">Os valores mais frequentes, com a proporção de cada um.</Term>
+</Terms>
+
+## Igualdade
+
+Para `situacao = 'aberto'`, o planejador procura o valor na lista dos mais frequentes e encontra a proporção 0,0058. Multiplicada por um milhão de linhas, resulta em 5.800. A execução encontrou 6.046, uma estimativa muito boa.
+
+Se o valor não está na lista, ele divide o que sobra pelos valores restantes:
+
+```c pg="backend/utils/adt/selfuncs.c:406,407,0,412,413,414,0,424,425,426,0,434,435,436,437" {4,10,15}
+if (match)
+{
+    // ...
+    selec = sslot.numbers[i];
+}
+else
+    // ...
+    for (i = 0; i < sslot.nnumbers; i++)
+        sumcommon += sslot.numbers[i];
+    selec = 1.0 - sumcommon - nullfrac;
+    // ...
+    otherdistinct = get_variable_numdistinct(vardata, &isdefault) -
+        sslot.nnumbers;
+    if (otherdistinct > 1)
+        selec /= otherdistinct;
+```
+
+A suposição é que os valores menos frequentes aparecem todos na mesma quantidade. É uma aproximação, e falha quando um valor foi inserido em massa depois do último `ANALYZE`.
+
+## Intervalos
+
+Para condições como `valor < 1000`, a lista de valores frequentes não ajuda. O `ANALYZE` guarda também um histograma, com 101 limites que dividem os valores em 100 grupos com a mesma quantidade de linhas. Os primeiros limites de `valor` são:
+
+```text
+{3, 940, 1901, 2897, 4001, 4983, ...}
+```
+
+Cada grupo tem 1% das linhas. O valor 1.000 está no segundo grupo, entre 940 e 1.901. O planejador soma o primeiro grupo inteiro com a parte proporcional do segundo:
+
+```c pg="backend/utils/adt/selfuncs.c:1249,0,1280,1281" {1,3,4}
+        binfrac = (val - low) / (high - low);
+        // ...
+histfrac = (double) (i - 1) + binfrac;
+histfrac /= (double) (sslot.nvalues - 1);
+```
+
+```text
+1% + 1% × (1000 - 940) / (1901 - 940) = 1,06%, cerca de 10.600 linhas
+```
+
+O `EXPLAIN` mostra 10.613, e a execução encontrou 10.055.
+
+## Colunas que dependem uma da outra
+
+O resumo é feito por coluna. Quando há duas condições, o planejador multiplica as proporções, como se uma não tivesse relação com a outra. Com endereços, isso dá errado, porque toda linha de Recife também é de PE:
+
+```text
+EXPLAIN ANALYZE SELECT * FROM endereco WHERE cidade = 'Recife' AND uf = 'PE';
+ Seq Scan on endereco  (rows=2500) (actual rows=5000.00)
+```
+
+A tabela tem metade das linhas em cada cidade. O planejador calculou metade da metade, e o resultado real é o dobro. Com mais condições, o erro se multiplica. É possível avisar que as colunas estão relacionadas:
+
+```sql
+CREATE STATISTICS endereco_dep (dependencies) ON cidade, uf FROM endereco;
+ANALYZE endereco;
+```
+
+Depois disso, a estimativa passa a ser 5.000.
+
+## Por que isso importa
+
+Uma estimativa errada em uma leitura simples raramente causa problemas. Em consultas com várias tabelas, porém, o resultado de cada etapa alimenta a seguinte. Se o planejador espera 12 linhas e chegam 80 mil, uma estratégia ótima para poucas linhas será repetida 80 mil vezes.
+
+Por isso, ao investigar uma consulta lenta, o mais útil é comparar o `rows` estimado com o real em cada linha do `EXPLAIN ANALYZE`, de dentro para fora. O primeiro ponto em que os dois se afastam muito costuma ser a origem do problema.
+
+Algumas condições não têm estatística nenhuma, como uma comparação com o resultado de uma função. Um índice sobre a expressão, como `lower(email)`, faz o `ANALYZE` coletar dados também para ela. Para colunas com distribuição irregular, o comando `ALTER TABLE ... SET STATISTICS 1000` aumenta o número de grupos e a amostra.
+
+<Sources>
+<Src p="backend/commands/analyze.c#L278-L859">A coleta</Src>
+<Src p="backend/utils/adt/selfuncs.c#L304-L467">A estimativa de uma igualdade</Src>
+<Src p="backend/utils/adt/selfuncs.c#L1051-L1403">O uso do histograma</Src>
+</Sources>

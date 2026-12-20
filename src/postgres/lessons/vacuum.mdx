@@ -1,0 +1,93 @@
+---
+title: "VACUUM"
+part: 4
+order: 12
+description: "Linhas apagadas e versões antigas continuam ocupando espaço até que o VACUUM as remova. Esta lição acompanha as três fases da limpeza e mostra quando ela é iniciada automaticamente."
+quiz:
+  question: "Metade das linhas de uma tabela foi apagada, e o VACUUM terminou. Por que o arquivo continua do mesmo tamanho?"
+  options:
+    - text: "Porque o espaço liberado fica dentro das páginas, para as próximas linhas."
+      correct: true
+      why: "O VACUUM não muda linhas de página. Ele só devolve espaço ao sistema operacional quando há páginas vazias no fim do arquivo."
+    - text: "Porque o VACUUM só marca as linhas, e outro comando as remove."
+      correct: false
+      why: "As linhas foram mesmo removidas. O espaço delas já pode ser usado."
+    - text: "Porque o tamanho só é atualizado depois de um checkpoint."
+      correct: false
+      why: "O checkpoint grava páginas da memória no disco. Ele não diminui arquivos."
+---
+
+## Quando uma linha pode ser removida
+
+Uma versão substituída não pode ser removida logo que a transação é confirmada, porque outra transação, mais antiga, talvez ainda precise dela. O VACUUM calcula um limite: o número da transação mais antiga que algum snapshot aberto ainda considera. As versões substituídas antes desse limite não interessam a mais ninguém.
+
+É por isso que uma única transação esquecida aberta prejudica o banco inteiro. Ela segura o limite, e o VACUUM passa por todas as tabelas sem poder remover quase nada.
+
+## As três fases
+
+Remover uma linha exige cuidado com os índices. Se o ponteiro de uma linha morta fosse reaproveitado de imediato, uma entrada antiga no índice levaria a uma linha nova, que não tem nada a ver com a busca. O trabalho precisa seguir uma ordem:
+
+<Diagram id="pg-vacuum">
+Uma página com vinte linhas, das quais dez foram apagadas, e as entradas correspondentes no índice.
+</Diagram>
+
+Na primeira fase, o VACUUM lê a tabela, libera o espaço das linhas mortas e anota os ponteiros delas em uma lista na memória. Na segunda, percorre cada índice por inteiro e remove as entradas que levam a algum ponteiro da lista. Na terceira, volta às páginas da tabela e libera os ponteiros. As duas últimas fases são chamadas em sequência:
+
+```c pg="backend/access/heap/vacuumlazy.c:2549,2550,0,2555,2556" {1,4}
+else if (lazy_vacuum_all_indexes(vacrel))
+{
+    // ...
+    lazy_vacuum_heap_rel(vacrel);
+}
+```
+
+A segunda fase costuma ser a mais demorada, porque cada índice é lido completamente. Se menos de 2% das páginas têm linhas mortas, o PostgreSQL deixa as fases dos índices para a próxima vez.
+
+## Um exemplo
+
+Uma tabela `fila` com 100 mil linhas ocupa 1.728 páginas. Metade das linhas é apagada, e o VACUUM informa o que fez:
+
+```text
+DELETE FROM fila WHERE id % 2 = 0;
+VACUUM (VERBOSE) fila;
+
+pages: 0 removed, 1728 remain, 1728 scanned (100.00% of total)
+tuples: 50000 removed, 50000 remain, 0 are dead but not yet removable
+index scan needed: 1725 pages from table (99.83% of total)
+                   had 50000 dead item identifiers removed
+```
+
+Nenhuma página foi removida, pois todas ainda têm linhas vivas. O espaço, no entanto, está disponível: depois de inserir outras 50 mil linhas, a tabela continua com 1.728 páginas. Em uma tabela com um ritmo constante de alterações, o tamanho se estabiliza, e isso é o esperado.
+
+O valor `dead but not yet removable` merece atenção. Se ele for alto, alguma transação antiga está segurando a limpeza.
+
+## Devolver o espaço
+
+O VACUUM comum só encurta o arquivo quando as últimas páginas estão vazias. Para compactar a tabela de verdade, existe o `VACUUM FULL`, que grava uma cópia nova, sem os buracos, e refaz os índices. Durante esse tempo, a tabela fica bloqueada até para leitura, e é preciso ter espaço em disco para as duas cópias. Em produção, é mais comum usar extensões como a `pg_repack`, que fazem o mesmo com bloqueios curtos.
+
+## O autovacuum
+
+O `autovacuum launcher` verifica os bancos periodicamente e inicia processos que limpam as tabelas necessárias. O critério é a quantidade de linhas mortas em relação ao tamanho da tabela:
+
+```c pg="backend/postmaster/autovacuum.c:3122,3123,3124,0,3145" {1,5}
+vacthresh = (float4) vac_base_thresh + vac_scale_factor * reltuples;
+if (vac_max_thresh >= 0 && vacthresh > (float4) vac_max_thresh)
+    vacthresh = (float4) vac_max_thresh;
+    // ...
+*dovacuum = force_vacuum || (vactuples > vacthresh) ||
+```
+
+Com a configuração padrão, o limite é de 50 linhas mais 20% da tabela. A versão 18 acrescentou um teto de 100 milhões, porque em tabelas com bilhões de linhas os 20% demoravam demais para serem atingidos. Os valores podem ser mudados por tabela, com `ALTER TABLE fila SET (autovacuum_vacuum_scale_factor = 0.02)`.
+
+Para não disputar o disco com as consultas, o autovacuum faz pausas curtas enquanto trabalha. Quando ele parece lento demais, a primeira medida é diminuir essas pausas, com `autovacuum_vacuum_cost_limit`. Desligá-lo piora o problema, pois o que deixou de ser limpo se acumula.
+
+## O mapa de visibilidade
+
+O VACUUM aproveita a passagem para marcar, em um arquivo à parte, as páginas em que todas as linhas são visíveis para todos. Na próxima vez, ele pode pular essas páginas. As consultas também se beneficiam, como mostra a lição sobre [B-tree](/postgres/btree/).
+
+<Sources>
+<Src p="backend/access/heap/vacuumlazy.c#L615-L1161">A entrada do VACUUM</Src>
+<Src p="backend/access/heap/vacuumlazy.c#L1200-L1559">A primeira fase</Src>
+<Src p="backend/access/heap/vacuumlazy.c#L2464-L2578">A chamada das duas últimas</Src>
+<Src p="backend/postmaster/autovacuum.c#L2967-L3163">O critério do autovacuum</Src>
+</Sources>

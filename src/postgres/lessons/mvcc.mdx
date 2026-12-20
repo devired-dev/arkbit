@@ -1,0 +1,105 @@
+---
+title: "Várias versões da mesma linha"
+part: 3
+order: 8
+description: "No PostgreSQL, atualizar uma linha cria outra versão dela e mantém a antiga. Esta lição mostra o que fica gravado na página e como cada consulta decide qual versão enxergar."
+quiz:
+  question: "Uma transação atualizou mil linhas e depois executou `ROLLBACK`. O que precisa ser desfeito nas páginas?"
+  options:
+    - text: "Os valores antigos precisam ser copiados de volta."
+      correct: false
+      why: "Os valores antigos nunca saíram do lugar. A atualização gravou versões novas ao lado deles."
+    - text: "Nada. A transação só é registrada como cancelada."
+      correct: true
+      why: "As versões novas trazem o número de uma transação cancelada, e as leituras as ignoram. O espaço é recuperado depois pela limpeza."
+    - text: "As mil versões novas são apagadas antes de o comando terminar."
+      correct: false
+      why: "Isso tornaria o `ROLLBACK` tão lento quanto a atualização. A remoção fica para depois."
+---
+
+## O problema
+
+Um banco de dados atende muitas transações ao mesmo tempo. Enquanto uma altera o saldo de uma conta, outra pode estar somando o saldo de todas. Se a segunda visse metade das alterações da primeira, o total estaria errado.
+
+Uma solução é fazer uma esperar pela outra. O PostgreSQL adota outra, conhecida pela sigla MVCC, de controle de concorrência por múltiplas versões. Cada alteração cria uma versão nova da linha, e cada leitura escolhe a versão correta para o momento em que começou. Com isso, quem lê nunca espera por quem escreve, e quem escreve nunca espera por quem lê.
+
+## Um UPDATE na página
+
+Cada transação que altera dados recebe um número, sempre maior que o anterior. A transação 759 muda o saldo da Ana de 100 para 90. Depois dela, a página tem isto:
+
+```text
+UPDATE conta SET saldo = 90 WHERE id = 1;
+
+ lp | t_xmin | t_xmax | t_ctid |
+----+--------+--------+--------+---------------------
+  1 |    758 |    759 | (0,4)  | ana, 100
+  2 |    758 |      0 | (0,2)  | bia, 50
+  3 |    758 |      0 | (0,3)  | caio, 80
+  4 |    759 |      0 | (0,4)  | ana, 90
+```
+
+A linha original continua na posição 1. Ela recebeu 759 no campo `xmax`, que indica quem a substituiu, e o campo `ctid` passou a informar onde está a versão seguinte. A posição 4 tem a versão nova, com `xmin` igual a 759.
+
+Um `DELETE` faz só a primeira parte: escreve o `xmax` e não cria nada. Um `INSERT` faz só a segunda.
+
+## Quem vê o quê
+
+Ao encontrar uma versão, a consulta precisa decidir se ela é visível. A regra tem duas perguntas. A transação do `xmin` já estava confirmada quando a leitura começou? Se não, a versão ainda não existe para essa leitura. E a do `xmax`? Se sim, a versão já foi substituída.
+
+A função que faz essa conta se chama `HeapTupleSatisfiesMVCC`. Esta é a parte sobre o `xmin`:
+
+```c pg="backend/access/heap/heapam_visibility.c:1063,1064,1065,1066,1067,1068,1069,0,1073,1074" {1,2,3,9}
+else if (XidInMVCCSnapshot(HeapTupleHeaderGetRawXmin(tuple), snapshot))
+    return false;
+else if (TransactionIdDidCommit(HeapTupleHeaderGetRawXmin(tuple)))
+    SetHintBits(tuple, buffer, HEAP_XMIN_COMMITTED,
+                HeapTupleHeaderGetRawXmin(tuple));
+else
+{
+    // ...
+    return false;
+}
+```
+
+E esta é a parte sobre o `xmax`, quando a versão foi criada por uma transação já confirmada:
+
+```c pg="backend/access/heap/heapam_visibility.c:1129,1130,1131,1132,1133,0,1137,1138,0,1153" {1,2,7,10}
+    if (XidInMVCCSnapshot(HeapTupleHeaderGetRawXmax(tuple), snapshot))
+        return true;
+
+    if (!TransactionIdDidCommit(HeapTupleHeaderGetRawXmax(tuple)))
+    {
+        // ...
+        return true;
+    }
+    // ...
+return false;
+```
+
+`XidInMVCCSnapshot` responde se a transação estava em andamento quando a leitura começou, e `TransactionIdDidCommit`, se ela foi confirmada. Uma transação que não está em andamento nem foi confirmada só pode ter sido cancelada.
+
+No laboratório, a sessão A altera a linha e a sessão B a lê. Experimente ler antes e depois do `COMMIT`, e depois repita com `REPEATABLE READ` ligado:
+
+<MvccLab />
+
+## COMMIT e ROLLBACK
+
+Confirmar uma transação não altera as linhas que ela gravou. O PostgreSQL mantém um registro separado, no diretório `pg_xact`, com 2 bits para cada transação. Eles dizem se ela está em andamento, confirmada ou cancelada. O `COMMIT` muda esses bits, e no mesmo instante todas as versões criadas por aquela transação passam a valer.
+
+O `ROLLBACK` é igualmente simples. A transação é registrada como cancelada, e as versões dela ficam na página, ignoradas por todos.
+
+## Marcas que evitam consultas
+
+Consultar o `pg_xact` para cada linha lida seria lento. A primeira leitura que descobre o estado de uma transação anota o resultado no cabeçalho da linha, com a função `SetHintBits` que aparece no trecho acima. As leituras seguintes olham apenas a anotação.
+
+Isso tem uma consequência curiosa: um `SELECT` pode modificar páginas. Depois de carregar uma grande quantidade de dados, a primeira consulta sobre eles costuma ser mais lenta e causar gravações no disco, mesmo sem alterar nenhum valor.
+
+## O preço
+
+As versões antigas ocupam espaço e precisam ser removidas em algum momento, o que é tarefa do [VACUUM](/postgres/vacuum/). Além disso, alterar uma coluna pequena grava a linha inteira de novo. Em uma tabela com linhas largas e um contador atualizado a todo momento, pode ser melhor mover o contador para uma tabela separada.
+
+<Sources>
+<Src p="backend/access/heap/heapam_visibility.c#L960-L1154">A regra de visibilidade completa</Src>
+<Src p="backend/access/heap/heapam.c#L3325-L4435">A gravação de uma versão nova</Src>
+<Src p="backend/access/heap/heapam.c#L2832-L3268">A marcação de uma linha apagada</Src>
+</Sources>

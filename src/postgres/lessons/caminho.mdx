@@ -1,0 +1,99 @@
+---
+title: "Do SQL ao resultado"
+part: 1
+order: 1
+description: "Um resumo do que o PostgreSQL faz entre receber uma consulta e devolver as linhas. Cada etapa deste resumo é explicada em detalhe nas lições seguintes."
+quiz:
+  question: "Qual etapa decide se a consulta vai usar um índice?"
+  options:
+    - text: "O parser, ao ler o `WHERE`."
+      correct: false
+      why: "O parser só verifica se o texto segue a gramática do SQL. Ele nem sabe se a tabela existe."
+    - text: "O planejador, ao comparar custos."
+      correct: true
+      why: "O planejador monta várias formas de responder à mesma consulta, estima o custo de cada uma e fica com a mais barata."
+    - text: "O executor, quando começa a ler a tabela."
+      correct: false
+      why: "O executor recebe um plano pronto e o segue. A escolha do índice já foi feita."
+---
+
+## Os dados desta trilha
+
+Quase todos os exemplos usam duas tabelas. A primeira é pequena, com três contas, e serve para olhar os bytes de perto:
+
+```sql
+CREATE TABLE conta (id int PRIMARY KEY, dono text NOT NULL, saldo int NOT NULL);
+INSERT INTO conta VALUES (1, 'ana', 100), (2, 'bia', 50), (3, 'caio', 80);
+```
+
+A segunda se chama `pedido` e tem um milhão de linhas, com as colunas `id`, `cliente_id`, `valor`, `situacao` e `criado_em`. Ela aparece quando o assunto é desempenho. As saídas mostradas nas lições vieram de um PostgreSQL 18.7 com a configuração padrão, exceto onde está indicado.
+
+## As etapas de uma consulta
+
+O SQL é uma linguagem declarativa: a consulta descreve o resultado desejado, e não os passos para chegar até ele. Transformar uma coisa na outra é o trabalho do servidor, que o divide em cinco etapas.
+
+<Diagram id="pg-caminho">
+As etapas de uma consulta. A análise consulta o catálogo, que é o conjunto de tabelas onde o PostgreSQL descreve as outras tabelas. O executor é quem lê os dados.
+</Diagram>
+
+<Terms>
+<Term name="parser">Lê o texto e monta uma árvore com as partes da consulta. Um erro de digitação em `SELECT` é descoberto aqui.</Term>
+<Term name="análise">Descobre a que tabela e a que coluna cada nome se refere. Uma coluna que não existe é descoberta aqui.</Term>
+<Term name="reescrita">Substitui cada view pela consulta que a define e aplica as regras de segurança por linha.</Term>
+<Term name="planejador">Compara as formas possíveis de executar a consulta e escolhe a de menor custo estimado.</Term>
+<Term name="executor">Segue o plano escolhido e produz as linhas.</Term>
+</Terms>
+
+Essas etapas aparecem, nessa ordem, na função `exec_simple_query`, que recebe o texto enviado pelo cliente:
+
+```c pg="backend/tcop/postgres.c:1065,0,1190,1191,1192,1193,1194,0,1274,1275,1276,1277,1278,1279" {1,3,6,9}
+parsetree_list = pg_parse_query(query_string);
+    // ...
+    querytree_list = pg_analyze_and_rewrite_fixedparams(parsetree, query_string,
+                                                        NULL, 0, NULL);
+
+    plantree_list = pg_plan_queries(querytree_list, query_string,
+                                    CURSOR_OPT_PARALLEL_OK, NULL);
+                                    // ...
+    (void) PortalRun(portal,
+                     FETCH_ALL,
+                     true,  /* always top level */
+                     receiver,
+                     receiver,
+                     &qc);
+```
+
+`pg_parse_query` é o parser, e `pg_analyze_and_rewrite_fixedparams` reúne a análise e a reescrita. `pg_plan_queries` chama o planejador. Por fim, `PortalRun` executa o plano e envia as linhas ao cliente conforme elas ficam prontas.
+
+## O plano
+
+O resultado do planejador pode ser visto com o comando `EXPLAIN`. Com a opção `ANALYZE`, o PostgreSQL também executa a consulta e mostra o que aconteceu de fato:
+
+```text
+EXPLAIN (ANALYZE, BUFFERS) SELECT * FROM pedido WHERE id = 424242;
+
+Index Scan using pedido_pkey on pedido  (cost=0.42..8.44 rows=1 width=28)
+                                        (actual time=0.005..0.005 rows=1.00 loops=1)
+  Index Cond: (id = 424242)
+  Index Searches: 1
+  Buffers: shared hit=4
+Execution Time: 0.010 ms
+```
+
+A linha `Index Scan` diz que o plano usou o índice da chave primária. O primeiro par de parênteses traz a estimativa feita antes da execução, e o segundo, o resultado medido. Já `Buffers: shared hit=4` informa que bastou olhar quatro páginas, os blocos de 8 kB em que o PostgreSQL divide seus arquivos. Três pertencem ao índice e uma, à tabela, que tem 7.353.
+
+## Alterar dados
+
+Um `UPDATE` passa pelas mesmas cinco etapas, e a diferença está no que o executor faz ao encontrar a linha. Em vez de escrever por cima dos valores antigos, ele grava uma versão nova da linha e marca a anterior como substituída. Essa escolha permite que outras conexões continuem lendo a versão antiga, e dela vêm vários assuntos desta trilha, como a limpeza feita pelo VACUUM.
+
+A mudança é feita primeiro na memória. Antes de confirmar a transação, o servidor grava no disco apenas uma descrição curta do que mudou, em um arquivo chamado WAL. A tabela em si pode ser gravada minutos depois.
+
+## Como ler esta trilha
+
+Os trechos de código são do PostgreSQL 18.7 e trazem um link para a linha exata no repositório. O banco é escrito em C, mas as lições explicam o que cada trecho faz, e não é preciso conhecer a linguagem para acompanhar. Quando um trecho pula linhas, há um comentário com reticências no lugar delas.
+
+<Sources>
+<Src p="backend/tcop/postgres.c#L1012-L1382">exec_simple_query, com todas as etapas</Src>
+<Src p="backend/optimizer/plan/planner.c#L327-L639">A entrada do planejador</Src>
+<Src p="backend/executor/execMain.c#L1676-L1789">O laço principal do executor</Src>
+</Sources>

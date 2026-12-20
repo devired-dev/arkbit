@@ -1,0 +1,122 @@
+---
+title: "Snapshots e isolamento"
+part: 3
+order: 9
+description: "Um snapshot é a lista das transações que uma leitura deve considerar confirmadas. O momento em que ele é tirado é a diferença entre os dois níveis de isolamento mais usados."
+quiz:
+  question: "Em Read Committed, dois `SELECT` iguais na mesma transação podem devolver valores diferentes?"
+  options:
+    - text: "Sim, porque cada comando tira um snapshot novo."
+      correct: true
+      why: "Se outra transação confirmar uma mudança entre os dois comandos, o segundo já a enxerga."
+    - text: "Não, porque uma transação sempre vê os dados do momento em que começou."
+      correct: false
+      why: "Essa é a garantia de Repeatable Read. O nível padrão do PostgreSQL é Read Committed."
+    - text: "Sim, porque ele pode ler mudanças que ainda não foram confirmadas."
+      correct: false
+      why: "Nenhum nível de isolamento do PostgreSQL permite isso, nem mesmo o que se chama Read Uncommitted."
+---
+
+## O que é um snapshot
+
+Para decidir se uma versão é visível, a consulta precisa saber quais transações estavam confirmadas quando ela começou. Essa informação se chama **snapshot** e tem três partes:
+
+<Terms>
+<Term name="xmin">A transação mais antiga ainda em andamento. Todas as anteriores já terminaram.</Term>
+<Term name="xmax">O primeiro número que ainda não tinha terminado. Dele em diante, tudo é considerado futuro.</Term>
+<Term name="xip">As transações entre os dois que estavam em andamento.</Term>
+</Terms>
+
+Esses nomes são parecidos com os dos campos da linha, mas descrevem outra coisa. Com eles, a pergunta "esta transação estava em andamento?" quase sempre é respondida por uma comparação:
+
+```c pg="backend/utils/time/snapmgr.c:1915,1916,1917,1918,1919,1920" {2,5}
+/* Any xid < xmin is not in-progress */
+if (TransactionIdPrecedes(xid, snapshot->xmin))
+    return false;
+/* Any xid >= xmax is in-progress */
+if (TransactionIdFollowsOrEquals(xid, snapshot->xmax))
+    return true;
+```
+
+Só quando o número cai entre os dois é preciso procurar na lista.
+
+## Como ele é montado
+
+Tirar um snapshot não copia nenhum dado. A função `GetSnapshotData` percorre a lista de processos na memória compartilhada e anota as transações em andamento:
+
+```c pg="backend/storage/ipc/procarray.c:2273,2274,0,2276,0,2285,2286,0,2320,2321,0,2323,2324,0" {1,4,6,9,13}
+for (int pgxactoff = 0; pgxactoff < numProcs; pgxactoff++)
+{
+    // ...
+    TransactionId xid = UINT32_ACCESS_ONCE(other_xids[pgxactoff]);
+    // ...
+    if (likely(xid == InvalidTransactionId))
+        continue;
+        // ...
+    if (NormalTransactionIdPrecedes(xid, xmin))
+        xmin = xid;
+        // ...
+    /* Add XID to snapshot. */
+    xip[count++] = xid;
+    // ...
+```
+
+Um processo que só leu dados não tem número de transação, e é pulado logo no começo. O PostgreSQL só gasta um número quando a transação altera alguma coisa pela primeira vez.
+
+O custo cresce com a quantidade de conexões abertas. Por isso, desde a versão 14, se nenhuma transação terminou desde o último snapshot, o backend reaproveita o anterior.
+
+## Read Committed e Repeatable Read
+
+A diferença entre os dois níveis está em uma condição:
+
+```c pg="backend/utils/time/snapmgr.c:336,337,0,342,343,344" {1,2,4}
+if (IsolationUsesXactSnapshot())
+    return CurrentSnapshot;
+    // ...
+CurrentSnapshot = GetSnapshotData(&CurrentSnapshotData);
+
+return CurrentSnapshot;
+```
+
+Em Repeatable Read, a primeira consulta da transação tira um snapshot, e as outras usam o mesmo. Em Read Committed, o padrão, cada comando tira o seu.
+
+<Diagram id="pg-snapshots">
+Duas sessões leem o saldo da Ana antes e depois do COMMIT da sessão A. A segunda leitura é a que muda conforme o nível.
+</Diagram>
+
+O primeiro nível de isolamento do padrão SQL, Read Uncommitted, permitiria ver mudanças não confirmadas. O PostgreSQL aceita o nome, mas se comporta como em Read Committed.
+
+## Escrever sobre uma versão antiga
+
+A diferença mais importante aparece nas escritas. A sessão B leu o saldo, e em seguida outra sessão o alterou e confirmou. O que acontece se B também quiser alterá-lo?
+
+Em Read Committed, o PostgreSQL segue até a versão mais recente da linha, confere se ela ainda satisfaz o `WHERE` e aplica a mudança sobre ela. A função que faz essa segunda verificação é `EvalPlanQual`. É por isso que `SET saldo = saldo - 10` funciona mesmo com várias sessões ao mesmo tempo.
+
+Em Repeatable Read, isso quebraria a promessa de que a transação só enxerga o passado. Ela recebe um erro:
+
+```text
+BEGIN ISOLATION LEVEL REPEATABLE READ;
+SELECT saldo FROM conta WHERE id = 1;    -- 70
+-- outra sessão altera a mesma linha e confirma
+UPDATE conta SET saldo = 0 WHERE id = 1;
+ERROR:  could not serialize access due to concurrent update
+```
+
+Quem usa esse nível precisa estar preparado para executar a transação de novo.
+
+## Ler na aplicação e gravar depois
+
+Um erro comum em Read Committed é ler o saldo, calcular o novo valor na aplicação e gravar o resultado com `SET saldo = 90`. Se duas sessões fizerem isso juntas, as duas leem 100, as duas gravam 90, e uma das retiradas desaparece. O banco não tem como perceber, porque para ele 90 é um valor como outro qualquer.
+
+Há três saídas: fazer a conta no próprio `UPDATE`, ler com `SELECT ... FOR UPDATE`, que bloqueia a linha, ou usar Repeatable Read e repetir a transação em caso de erro.
+
+## Transações longas
+
+Um snapshot mantido aberto impede a limpeza de qualquer versão que ele ainda possa enxergar, em todas as tabelas do banco. Uma transação em Repeatable Read esquecida por horas, ou um relatório muito demorado, faz as tabelas crescerem sem parar. O parâmetro `idle_in_transaction_session_timeout` encerra as sessões que ficam paradas com uma transação aberta.
+
+<Sources>
+<Src p="backend/utils/time/snapmgr.c#L271-L345">A escolha entre usar o snapshot antigo e tirar um novo</Src>
+<Src p="backend/storage/ipc/procarray.c#L2175-L2519">A montagem do snapshot</Src>
+<Src p="backend/utils/time/snapmgr.c#L1905-L1999">A consulta ao snapshot</Src>
+<Src p="backend/executor/execMain.c#L2675-L2728">A segunda verificação em Read Committed</Src>
+</Sources>

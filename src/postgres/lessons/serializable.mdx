@@ -1,0 +1,91 @@
+---
+title: "Serializable"
+part: 3
+order: 11
+description: "Existem erros que nem o Repeatable Read evita, porque cada transação, sozinha, está correta. O nível Serializable os detecta acompanhando o que cada uma leu."
+quiz:
+  question: "O que o nível Serializable faz quando duas transações poderiam produzir um resultado incorreto?"
+  options:
+    - text: "Cancela uma delas com um erro, e a aplicação tenta de novo."
+      correct: true
+      why: "Ele observa as leituras e escritas sem bloquear ninguém. Quando encontra uma combinação perigosa, cancela uma das transações."
+    - text: "Executa as transações uma de cada vez."
+      correct: false
+      why: "O resultado é equivalente ao de uma execução em sequência, mas elas rodam ao mesmo tempo."
+    - text: "Bloqueia as linhas lidas até o fim da transação."
+      correct: false
+      why: "As leituras são registradas, mas o registro não faz ninguém esperar."
+---
+
+## Um erro sem conflito
+
+Um hospital exige que ao menos um médico esteja de plantão. Ana e Bia estão ativas, e as duas pedem para sair ao mesmo tempo. O sistema conta os médicos ativos e só permite a saída se houver mais de um:
+
+```sql
+BEGIN ISOLATION LEVEL REPEATABLE READ;
+SELECT count(*) FROM plantao WHERE ativo;                  -- 2, pode sair
+UPDATE plantao SET ativo = false WHERE medico = 'ana';
+COMMIT;
+```
+
+<Diagram id="pg-plantao">
+As duas transações rodam ao mesmo tempo. Cada uma conta dois médicos e altera uma linha diferente.
+</Diagram>
+
+Cada transação seguiu a regra, e as duas foram confirmadas. Como alteraram linhas diferentes, não houve conflito nem espera. O resultado, porém, é um plantão vazio:
+
+```text
+ medico | ativo
+--------+-------
+ ana    | f
+ bia    | f
+```
+
+Esse tipo de erro se chama *write skew*. Ele não aconteceria se as transações rodassem uma depois da outra, porque a segunda contaria apenas um médico.
+
+## O que o Serializable garante
+
+No nível Serializable, o resultado final é sempre igual ao de alguma ordem em que as transações tivessem rodado uma de cada vez. Repetindo o exemplo com esse nível, a primeira é confirmada e a segunda recebe um erro:
+
+```text
+ERROR:  could not serialize access due to read/write dependencies among transactions
+DETAIL:  Reason code: Canceled on identification as a pivot, during commit attempt.
+HINT:  The transaction might succeed if retried.
+```
+
+Ao tentar de novo, a Bia encontra só um médico ativo, e a regra da aplicação impede a saída.
+
+## Como ele descobre
+
+O PostgreSQL registra o que cada transação serializável leu. O registro se chama `SIReadLock`. Apesar do nome, ele não bloqueia ninguém e serve só para a comparação posterior. Quando uma transação altera um dado que outra leu sem ver a alteração, forma-se uma dependência: a que leu precisa vir antes da que escreveu.
+
+No exemplo há duas dependências. A transação da Ana leu a linha da Bia antes da mudança, e por isso precisa vir antes. A da Bia leu a linha da Ana, e também precisa vir antes. As duas exigências se contradizem.
+
+Procurar ciclos completos a cada escrita custaria caro. A pesquisa em que o mecanismo se baseia mostrou que todo ciclo contém uma transação com uma dependência chegando e outra saindo, seguidas. O PostgreSQL procura só esse trecho, que chama de estrutura perigosa:
+
+```c pg="backend/storage/lmgr/predicate.c:4585,4586,4587,4588,4589,4590,4591,0,4598,4599,4600" {1,7,10}
+dlist_foreach(iter, &writer->outConflicts)
+{
+    RWConflict  conflict =
+        dlist_container(RWConflictData, outLink, iter.cur);
+    SERIALIZABLEXACT *t2 = conflict->sxactIn;
+
+    if (SxactIsPrepared(t2)
+    // ...
+    {
+        failure = true;
+        break;
+```
+
+O preço dessa simplificação é cancelar, às vezes, uma transação que não causaria problema algum.
+
+## Quando usar
+
+O nível só protege se todas as transações envolvidas o usarem, porque as leituras das outras não são registradas. A aplicação precisa repetir qualquer transação que falhe com o código `40001`, desde o primeiro comando. E o registro das leituras tem limite: se uma transação ler muitas linhas de uma tabela, o PostgreSQL passa a registrar páginas inteiras e depois a tabela toda, o que aumenta os cancelamentos.
+
+Para uma regra isolada como a do plantão, há alternativas mais simples em Read Committed. Uma delas é bloquear as linhas lidas com `SELECT ... FOR UPDATE`, o que faz a segunda transação esperar pela primeira. O Serializable vale mais a pena quando as regras são muitas e é difícil saber quais combinações são perigosas.
+
+<Sources>
+<Src p="backend/storage/lmgr/predicate.c#L4536-L4684">A procura pela estrutura perigosa</Src>
+<Src p="backend/storage/lmgr/README-SSI">O texto dos autores sobre o mecanismo</Src>
+</Sources>

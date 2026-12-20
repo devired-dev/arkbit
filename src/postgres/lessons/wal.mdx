@@ -1,0 +1,104 @@
+---
+title: "WAL"
+part: 5
+order: 15
+description: "Antes de confirmar uma transação, o PostgreSQL grava no disco uma descrição das mudanças. Esse registro, o WAL, é o que permite recuperar os dados se o servidor for desligado de repente."
+quiz:
+  question: "O `COMMIT` respondeu, e a energia caiu antes de a página da tabela ser gravada. O que acontece com a mudança?"
+  options:
+    - text: "Ela se perde, porque a tabela no disco está desatualizada."
+      correct: false
+      why: "A tabela está mesmo desatualizada, mas a descrição da mudança já estava no disco antes da resposta ao cliente."
+    - text: "Ela é refeita a partir do WAL quando o servidor volta."
+      correct: true
+      why: "O `COMMIT` só responde depois que o WAL está gravado. Na volta, o servidor aplica às páginas o que falta."
+    - text: "Ela nunca teria sido confirmada, porque o COMMIT espera a tabela."
+      correct: false
+      why: "Esperar pela tabela seria lento. O `COMMIT` espera só pelo WAL."
+---
+
+## Gravar a descrição primeiro
+
+Uma transação pode alterar dezenas de páginas espalhadas pelo disco. Gravar todas a cada `COMMIT` seria lento, e uma queda no meio do processo deixaria parte delas com os valores novos e parte com os antigos.
+
+O PostgreSQL grava antes uma descrição do que mudou, em um arquivo que só cresce. Ele se chama WAL, sigla em inglês para "registro escrito antes". As páginas alteradas ficam na memória e podem ir para o disco mais tarde.
+
+<Diagram id="pg-commit">
+O caminho de uma alteração. A transação é confirmada quando o WAL chega ao disco, e o arquivo da tabela é atualizado depois.
+</Diagram>
+
+## Um registro
+
+A extensão `pg_walinspect` mostra o conteúdo do WAL. Um `UPDATE` em uma linha da tabela `conta`, com o `COMMIT` que o segue, gera dois registros:
+
+```text
+ start_lsn  | resource_manager | record_type | record_length | block_ref
+------------+------------------+-------------+---------------+-----------------------------
+ 0/1BDE7820 | Heap             | HOT_UPDATE  |            82 | rel 1663/5/16464 ... blk 0
+ 0/1BDE7878 | Transaction      | COMMIT      |            46 |
+```
+
+O primeiro tem 82 bytes e diz que, no bloco 0 daquela tabela, uma linha foi atualizada. Dentro dele estão a posição antiga, a nova e os bytes da linha que mudaram. O segundo, com 46 bytes, confirma a transação.
+
+O valor `0/1BDE7820` é a posição do registro no WAL, contada em bytes desde o início, e se chama LSN. Como o arquivo só cresce, comparar dois LSNs diz qual mudança aconteceu primeiro.
+
+## Duas regras
+
+O mecanismo depende de duas regras. A primeira: o `COMMIT` só responde ao cliente depois que o WAL está no disco. Em `RecordTransactionCommit`, isso são duas chamadas em sequência:
+
+```c pg="backend/access/transam/xact.c:1502,1503,1504,1505,1506,0,1517,1518" {5,8}
+if ((wrote_xlog && markXidCommitted &&
+     synchronous_commit > SYNCHRONOUS_COMMIT_OFF) ||
+    forceSyncCommit || nrels > 0)
+{
+    XLogFlush(XactLastRecEnd);
+    // ...
+    if (markXidCommitted)
+        TransactionIdCommitTree(xid, nchildren, children);
+```
+
+`XLogFlush` grava o WAL e espera o disco confirmar, com a operação `fsync`. Só então a transação é marcada como confirmada.
+
+A segunda regra: uma página da tabela nunca vai para o disco antes do WAL que a descreve. Toda página guarda no cabeçalho o LSN da última mudança, e quem a grava confere esse valor:
+
+```c pg="backend/storage/buffer/bufmgr.c:4347,0,4370,4371" {1,4}
+recptr = BufferGetLSN(buf);
+// ...
+if (buf_state & BM_PERMANENT)
+    XLogFlush(recptr);
+```
+
+Sem essa regra, uma queda poderia deixar no disco uma mudança da qual não há registro, e não haveria como saber que ela precisava ser desfeita.
+
+## Várias confirmações de uma vez
+
+Cada `fsync` leva tempo, e em discos comuns só algumas centenas cabem em um segundo. Para que isso não limite o número de transações, um processo que grava o WAL leva junto tudo o que os outros já escreveram na memória. Quando os demais chegam, descobrem que o trabalho está feito:
+
+```c pg="backend/access/transam/xlog.c:2851,2852,0,2858,2859,0,2862,2863,2864,2865,2866" {1,7,8}
+if (!LWLockAcquireOrWait(WALWriteLock, LW_EXCLUSIVE))
+{
+    // ...
+    continue;
+}
+// ...
+RefreshXLogWriteResult(LogwrtResult);
+if (record <= LogwrtResult.Flush)
+{
+    LWLockRelease(WALWriteLock);
+    break;
+```
+
+`LWLockAcquireOrWait` espera o bloqueio ser liberado e, em vez de pegá-lo, volta para conferir até onde o WAL já foi gravado. Com muitas sessões ao mesmo tempo, um `fsync` atende várias confirmações.
+
+## Trocar segurança por velocidade
+
+O parâmetro `synchronous_commit` pode ser desligado por sessão ou até por transação. O `COMMIT` então responde sem esperar o disco, e o `walwriter` grava o WAL em seguida, em fração de segundo. Se o servidor cair nesse intervalo, as últimas transações confirmadas se perdem, mas o banco continua consistente. É uma opção razoável para registros de acesso e péssima para pagamentos.
+
+O parâmetro `fsync` é diferente. Desligá-lo faz o PostgreSQL nunca esperar pelo disco, nem mesmo para manter a ordem das gravações. Uma queda pode então corromper o banco inteiro. Ele só deve ser desligado quando os dados podem ser descartados, como em testes.
+
+<Sources>
+<Src p="backend/access/transam/xloginsert.c#L548-L939">A montagem de um registro</Src>
+<Src p="backend/access/transam/xact.c#L1316-L1582">A confirmação</Src>
+<Src p="backend/access/transam/xlog.c#L2777-L2938">A gravação no disco</Src>
+<Src p="backend/storage/buffer/bufmgr.c#L4307-L4436">A gravação de uma página, depois do WAL</Src>
+</Sources>

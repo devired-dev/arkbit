@@ -1,0 +1,93 @@
+---
+title: "Checkpoint e recuperação"
+part: 5
+order: 16
+description: "O checkpoint grava no disco as páginas alteradas e define de onde uma recuperação precisa começar. Esta lição derruba um servidor de propósito e acompanha a volta dele."
+quiz:
+  question: "Por que o primeiro registro de uma página depois de um checkpoint pode conter a página inteira?"
+  options:
+    - text: "Para que a réplica tenha uma cópia de segurança da tabela."
+      correct: false
+      why: "A réplica também usa essas cópias, mas elas existem por causa de uma falha que pode ocorrer em um servidor sozinho."
+    - text: "Porque uma queda pode deixar a página gravada pela metade."
+      correct: true
+      why: "O disco pode gravar só parte dos 8 kB. Aplicar uma mudança pequena sobre uma página misturada não daria certo, e a cópia inteira resolve isso."
+    - text: "Porque a página inteira ocupa menos espaço do que a descrição."
+      correct: false
+      why: "Ela ocupa muito mais. É um custo aceito em troca de segurança."
+---
+
+## Até onde voltar
+
+Com o WAL, qualquer página pode ser refeita. Mas aplicar todos os registros desde a criação do banco levaria dias, e os arquivos ocupariam todo o disco. É preciso um ponto a partir do qual se tenha certeza de que o resto já está gravado.
+
+Esse ponto é criado pelo **checkpoint**. O processo `checkpointer` anota a posição atual do WAL, chamada de *redo point*, e depois grava todas as páginas que estavam sujas. Quando termina, registra que tudo o que veio antes daquela posição está nos arquivos das tabelas.
+
+<Diagram id="pg-checkpoint">
+Um checkpoint seguido de uma queda. A recuperação começa na posição em que o checkpoint começou, e não na que ele terminou.
+</Diagram>
+
+A posição é a do início porque o servidor continua trabalhando durante a gravação. Uma página alterada nesse intervalo pode ter sido gravada antes da alteração.
+
+Um checkpoint acontece a cada 5 minutos, ou antes, se o WAL se aproximar de `max_wal_size`, que é de 1 GB por padrão. Para não sobrecarregar o disco, as gravações são espalhadas por 90% do intervalo até o próximo.
+
+## Derrubando o servidor
+
+Para ver a recuperação, o teste a seguir insere mil linhas e encerra todos os processos com `SIGKILL`, sem dar ao servidor a chance de gravar nada:
+
+```text
+CREATE TABLE duravel (n int);
+INSERT INTO duravel SELECT generate_series(1, 1000);
+-- todos os processos são encerrados aqui
+```
+
+Ao ser iniciado de novo, o servidor percebe que não foi desligado corretamente e escreve isto no log:
+
+```text
+LOG:  database system was not properly shut down; automatic recovery in progress
+LOG:  redo starts at 0/1BDE5438
+LOG:  invalid record length at 0/1BE16D20: expected at least 24, got 0
+LOG:  redo done at 0/1BE16CF0
+LOG:  checkpoint starting: end-of-recovery immediate wait
+LOG:  database system is ready to accept connections
+```
+
+A posição `0/1BDE5438` é o *redo point* do último checkpoint. A mensagem `invalid record length` não é um erro: é assim que o servidor descobre o fim do WAL. Um `SELECT count(*) FROM duravel` devolve mil.
+
+## Aplicar só o que falta
+
+A recuperação lê os registros em ordem e os aplica. Algumas páginas podem já ter a mudança, se tiverem sido gravadas antes da queda. O LSN que cada página guarda no cabeçalho resolve a dúvida:
+
+```c pg="backend/access/transam/xlogutils.c:444,445,446,447" {1}
+if (lsn <= PageGetLSN(BufferGetPage(*buf)))
+    return BLK_DONE;
+else
+    return BLK_NEEDS_REDO;
+```
+
+Se a página tem um LSN igual ou maior que o do registro, a mudança já está lá. Assim, se o servidor cair durante a própria recuperação, basta começar de novo.
+
+As transações que não tinham sido confirmadas não precisam ser desfeitas. As versões que elas criaram estão nas páginas, mas, sem um registro de `COMMIT`, são tratadas como canceladas.
+
+## Páginas pela metade
+
+O PostgreSQL grava 8 kB de uma vez, mas muitos discos só garantem a gravação de 4 kB ou menos. Uma queda no momento errado deixa a página com uma parte nova e outra antiga. Os registros do WAL descrevem mudanças pequenas e não servem para consertar uma página assim.
+
+A proteção é gravar no WAL a página inteira na primeira vez em que ela é alterada depois de um checkpoint. A decisão compara o LSN da página com o *redo point*:
+
+```c pg="backend/access/transam/xloginsert.c:618,0,620" {3}
+XLogRecPtr  page_lsn = PageGetLSN(regbuf->page);
+// ...
+needs_backup = (page_lsn <= RedoRecPtr);
+```
+
+Na recuperação, a cópia substitui a página do disco, qualquer que seja o estado dela, e os registros seguintes são aplicados sobre a cópia. O espaço livre do meio da página é omitido, de modo que a da tabela `conta`, quase vazia, gerou um registro de 561 bytes.
+
+Esse mecanismo explica por que o volume de WAL aumenta logo depois de um checkpoint. Também é a razão para evitar checkpoints frequentes demais: com `max_wal_size` pequeno, as mesmas páginas são copiadas inteiras muitas vezes. Em servidores com muita escrita, aumentar esse valor costuma reduzir o total gravado. Em troca, a recuperação demora mais.
+
+<Sources>
+<Src p="backend/access/transam/xlog.c#L6923-L7400">O checkpoint</Src>
+<Src p="backend/storage/buffer/bufmgr.c#L3367-L3629">A gravação das páginas sujas</Src>
+<Src p="backend/access/transam/xlogrecovery.c#L1686-L1937">A recuperação</Src>
+<Src p="backend/access/transam/xlogutils.c#L362-L452">A decisão de aplicar ou pular um registro</Src>
+</Sources>

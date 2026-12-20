@@ -1,0 +1,109 @@
+---
+title: "GIN, GiST, BRIN e os outros"
+part: 6
+order: 19
+description: "Uma B-tree serve para valores que podem ser colocados em ordem. Para buscar dentro de textos, listas, mapas e tabelas enormes, o PostgreSQL tem outros tipos de índice."
+quiz:
+  question: "Uma tabela de medições cresce sempre no fim e é consultada por data. Qual índice ocupa menos espaço e ainda ajuda?"
+  options:
+    - text: "GIN, porque há muitas datas repetidas."
+      correct: false
+      why: "O GIN serve para valores com várias partes, como listas e documentos. Uma data é um valor só."
+    - text: "BRIN, porque as datas seguem a ordem da tabela."
+      correct: true
+      why: "O BRIN guarda a menor e a maior data de cada grupo de páginas. Como linhas vizinhas têm datas próximas, os intervalos são curtos e quase tudo é descartado."
+    - text: "Hash, porque ele não guarda as chaves em ordem."
+      correct: false
+      why: "O índice hash só responde a comparações de igualdade. Ele não serve para intervalos de datas."
+---
+
+## GIN: procurar dentro do valor
+
+Uma coluna pode guardar vários elementos, como uma lista de etiquetas, um documento JSON ou um texto com centenas de palavras. A pergunta costuma ser sobre um elemento: quais artigos têm a etiqueta `t3`? Uma B-tree ordenaria as listas inteiras, o que não ajuda.
+
+O GIN, sigla para "índice invertido generalizado", funciona como o índice remissivo de um livro. Cada elemento aparece uma vez, seguido da lista das linhas que o contêm:
+
+```text
+CREATE INDEX ON artigo USING gin (tags);
+
+EXPLAIN ANALYZE SELECT * FROM artigo WHERE tags @> '{t3,u10}';
+ Bitmap Heap Scan on artigo (actual rows=15.00)
+   Recheck Cond: (tags @> '{t3,u10}'::text[])
+   ->  Bitmap Index Scan on artigo_tags (actual rows=15.00)
+ Execution Time: 0.101 ms
+```
+
+O operador `@>` significa "contém". O PostgreSQL busca a lista de `t3` e a de `u10` e fica com as linhas presentes nas duas. Na tabela de 100 mil artigos, isso levou um décimo de milissegundo.
+
+Alterar um GIN é caro, porque uma única linha pode afetar dezenas de entradas. Para diluir o custo, as mudanças vão primeiro para uma lista de pendências, que é incorporada ao índice de tempos em tempos. Enquanto isso, cada busca também precisa percorrer essa lista:
+
+```c pg="backend/access/gin/ginget.c:1960,0,1965,0,1969,1970,1971,1972" {1,3,7}
+scanPendingInsert(scan, tbm, &ntids);
+// ...
+startScan(scan);
+// ...
+for (;;)
+{
+    if (!scanGetItem(scan, iptr, &iptr, &recheck))
+        break;
+```
+
+## GiST: regiões que se contêm
+
+Pontos em um mapa não têm uma ordem única. O GiST organiza os valores em uma árvore de regiões, em que cada página descreve uma área que abrange tudo o que está abaixo dela. Uma busca descarta as áreas que não interessam. Diferentemente da B-tree, as áreas podem se sobrepor, e às vezes é preciso descer por mais de um caminho.
+
+Ele é usado pela extensão PostGIS e para intervalos. Também permite regras que um `UNIQUE` não consegue expressar, como impedir duas reservas da mesma sala em horários que se cruzam:
+
+```sql
+CREATE EXTENSION btree_gist;
+CREATE TABLE reserva (
+  sala int,
+  periodo tstzrange,
+  EXCLUDE USING gist (sala WITH =, periodo WITH &&)
+);
+```
+
+## BRIN: um resumo por trecho
+
+O BRIN guarda muito pouco: para cada grupo de 128 páginas, o menor e o maior valor. Se o valor procurado está fora desse intervalo, o grupo inteiro é ignorado.
+
+<Diagram id="pg-brin">
+O índice BRIN sobre a data dos pedidos, e a busca por um único dia.
+</Diagram>
+
+A consulta leu 128 das 7.353 páginas. Foi preciso conferir cada linha delas, porque o índice só diz que a data pode estar ali. A vantagem está no tamanho:
+
+```text
+    relname    | tamanho
+---------------+---------
+ pedido        | 57 MB
+ pedido_criado | 21 MB      -- B-tree sobre a mesma coluna
+ pedido_brin   | 24 kB
+```
+
+Isso só funciona quando a ordem das linhas no arquivo acompanha a coluna. Com valores espalhados, todo grupo teria um intervalo enorme, e nada seria descartado.
+
+## Os outros
+
+<Terms>
+<Term name="Hash">Guarda só um número de 32 bits calculado a partir da chave. Responde apenas a igualdades e pode ser menor que a B-tree quando a chave é longa.</Term>
+<Term name="SP-GiST">Uma árvore que divide o espaço em partes que não se sobrepõem. Serve para pontos, prefixos de texto e endereços IP.</Term>
+<Term name="HNSW">Não vem com o PostgreSQL, e sim com a extensão pgvector. Encontra vetores parecidos, de forma aproximada, e é usado em buscas por significado.</Term>
+</Terms>
+
+## Índices parciais
+
+Qualquer tipo pode cobrir apenas parte da tabela. Se as consultas procuram só os pedidos abertos, que são menos de 1% do total, basta indexar esses:
+
+```sql
+CREATE INDEX pedido_aberto ON pedido (id) WHERE situacao = 'aberto';
+```
+
+Esse índice ocupa 152 kB, contra 21 MB do índice completo. Linhas com outra situação não passam por ele, o que também barateia as escritas. Para ser usado, a consulta precisa trazer a mesma condição no `WHERE`.
+
+<Sources>
+<Src p="backend/access/gin/ginget.c#L1931-L1982">A busca em um GIN</Src>
+<Src p="backend/access/brin/brin.c#L567-L953">A busca em um BRIN</Src>
+<Src p="backend/access/gin/README">A estrutura do GIN</Src>
+<Src p="backend/access/gist/README">A estrutura do GiST</Src>
+</Sources>

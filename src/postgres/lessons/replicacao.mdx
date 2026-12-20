@@ -1,0 +1,98 @@
+---
+title: "Replicação"
+part: 5
+order: 17
+description: "Uma réplica é um servidor que recebe o WAL de outro e o aplica continuamente. Esta lição mostra o caminho desse registro, o que o primário pode esperar da réplica e como funciona a replicação lógica."
+quiz:
+  question: "Com a replicação assíncrona, uma leitura na réplica logo depois de um `COMMIT` no primário sempre mostra a mudança?"
+  options:
+    - text: "Sim, porque o `COMMIT` espera a réplica responder."
+      correct: false
+      why: "Isso só acontece na replicação síncrona. Na assíncrona, o primário responde ao cliente sem esperar."
+    - text: "Não, porque o WAL pode ainda não ter sido aplicado lá."
+      correct: true
+      why: "Há um atraso entre gravar no primário e aplicar na réplica. Ele costuma ser de milissegundos, mas pode crescer."
+    - text: "Não, porque a réplica só é atualizada a cada checkpoint."
+      correct: false
+      why: "O WAL é enviado continuamente, assim que é gravado no primário."
+---
+
+## Uma recuperação que não termina
+
+Depois de uma queda, o PostgreSQL lê o WAL e refaz as mudanças. Uma réplica faz a mesma coisa, com duas diferenças: o WAL vem de outro servidor pela rede, e o trabalho não tem fim.
+
+Tudo começa com uma cópia dos arquivos do primário, o servidor que aceita escritas. A partir daí, a réplica aplica cada registro sobre a sua cópia. Como os registros descrevem mudanças em páginas, os arquivos dos dois servidores ficam praticamente idênticos. Essa é a replicação **física**.
+
+<Diagram id="pg-replica">
+O caminho do WAL. O primário tem um walsender para cada réplica. O que está na coluna da direita acontece na réplica.
+</Diagram>
+
+O `walsender` lê o WAL e o envia em mensagens. Ele procura primeiro na memória e só lê do arquivo o que já não estiver lá:
+
+```c pg="backend/replication/walsender.c:3375,3376,3377,3378,3379,0,3382,3383" {1,7,8}
+rbytes = WALReadFromBuffers(&output_message.data[output_message.len],
+                            startptr, nbytes, xlogreader->seg.ws_tli);
+output_message.len += rbytes;
+startptr += rbytes;
+nbytes -= rbytes;
+// ...
+if (nbytes > 0 &&
+    !WALRead(xlogreader,
+```
+
+Na réplica, o `walreceiver` grava o que chega, e o processo `startup`, o mesmo que cuida da recuperação depois de uma queda, aplica às páginas.
+
+## O que esperar no COMMIT
+
+Por padrão, a replicação é assíncrona: o primário confirma a transação sem saber se a réplica a recebeu. Se ele for destruído nesse instante, as últimas transações se perdem.
+
+Na replicação síncrona, o `COMMIT` espera. O parâmetro `synchronous_commit` define até onde:
+
+<Terms>
+<Term name="remote_write">A réplica recebeu o WAL e o entregou ao sistema operacional.</Term>
+<Term name="on">A réplica gravou o WAL no disco.</Term>
+<Term name="remote_apply">A réplica já aplicou a mudança, e ela aparece nas consultas.</Term>
+</Terms>
+
+A espera acontece depois que a transação já foi confirmada no primário. Se ela for cancelada, o aviso deixa isso claro:
+
+```c pg="backend/replication/syncrep.c:320,321,322" {3}
+ereport(WARNING,
+        (errmsg("canceling wait for synchronous replication due to user request"),
+         errdetail("The transaction has already committed locally, but might not have been replicated to the standby.")));
+```
+
+Uma consequência é que, com uma única réplica síncrona, o primário para de confirmar transações quando ela sai do ar. Por isso, quem usa esse modo costuma ter ao menos duas e exigir a resposta de qualquer uma delas.
+
+## Consultas na réplica
+
+Uma réplica aceita consultas de leitura, mas há um conflito possível. O VACUUM do primário remove linhas que ninguém lá está usando, e essa remoção chega pelo WAL. Uma consulta longa na réplica pode ainda precisar dessas linhas.
+
+A réplica espera até 30 segundos, o valor padrão de `max_standby_streaming_delay`, e depois cancela a consulta. Com `hot_standby_feedback` ligado, ela informa ao primário quais versões ainda usa, e o VACUUM as preserva. O preço é que uma consulta esquecida na réplica passa a inchar as tabelas do primário.
+
+## Não perder o WAL
+
+O primário apaga os arquivos de WAL de que não precisa mais. Se uma réplica ficar desligada por muito tempo, o trecho seguinte pode não existir quando ela voltar, e será preciso copiar tudo de novo.
+
+Um *replication slot* evita isso. Ele registra até onde a réplica leu, e o primário guarda o que vem depois. É preciso vigiá-lo: se a réplica nunca voltar, o WAL se acumula até encher o disco. O parâmetro `max_slot_wal_keep_size` define um limite.
+
+## Replicação lógica
+
+A replicação física copia o servidor inteiro e exige a mesma versão principal nos dois lados. A **lógica** traduz o WAL de volta para mudanças em linhas. Um `UPDATE` na tabela `conta` fica assim depois da tradução:
+
+```text
+BEGIN 839
+table public.conta: UPDATE: id[integer]:2 dono[text]:'bia' saldo[integer]:7
+COMMIT 839
+```
+
+Com isso, é possível copiar só algumas tabelas, enviar dados para outra versão do PostgreSQL ou alimentar outro sistema, como uma fila de mensagens. A tradução precisa saber as colunas que cada tabela tinha no momento da mudança, e isso exige que o servidor use `wal_level = logical`.
+
+Comandos como `CREATE TABLE` e `ALTER TABLE` não são replicados por esse caminho. Quem altera o esquema precisa fazê-lo nos dois lados.
+
+<Sources>
+<Src p="backend/replication/walsender.c#L3150-L3454">O envio do WAL</Src>
+<Src p="backend/replication/walreceiver.c#L976-L1062">A gravação na réplica</Src>
+<Src p="backend/replication/syncrep.c#L148-L363">A espera na replicação síncrona</Src>
+<Src p="backend/replication/logical/decode.c#L88-L123">A tradução do WAL</Src>
+</Sources>
